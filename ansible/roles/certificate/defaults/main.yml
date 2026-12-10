@@ -7,10 +7,10 @@ maildivvy_cert_mode: acme
 
 # lego from the upstream release, pinned by version and sha256 per architecture, and
 # checked against the release's checksums file with an anchored match.
-maildivvy_lego_version: 5.7.0
+maildivvy_lego_version: 5.9.0
 maildivvy_lego_sha256:
-  amd64: ffc7f0d75810a70affffb10fc20a8db4d6dd4917f8f88cda9b54fb08c82a1967
-  arm64: e160829c92883a198adefc055b317b2200f5e11cd2ab8ec3e44aa9d6e12c9186
+  amd64: 996d191bd3684e812df703d8dd72cf4f8afe8965f41c5bf49da1f2df9904a793
+  arm64: 3bce4a80ae89416ce3f31dc661e2a6e3c1e98e2c96217091f20bee46a9647dcc
 maildivvy_lego_release_url: https://github.com/go-acme/lego/releases/download
 
 # DNS-01: lego's code for the DNS provider; its credential names are read from

@@ -136,6 +136,11 @@ def test_every_act_journals_a_declared_name_and_queues_a_kind_the_schema_allows(
             ("/mailboxes/{olga_sales}/top-up", {"choice": "all"}),
             ("/mailboxes/{olga_sales}/deliver-one", {"message_id": "{delivered}"}),
             ("/mailboxes/{petr_sales}/delete", {}),
+            # a new POP3 host, the same mailbox: its list goes with it (`0101`)
+            ("/external/{office_external}/servers", {"pop3_host": "pop2.example.org",
+                                                     "pop3_port": "995",
+                                                     "smtp_host": "smtp.example.org",
+                                                     "smtp_port": "587", "uid_list": "carry"}),
             ("/external/{office_external}/settings", {"protocol": "imap",
                                                       "keep_at_provider": "yes",
                                                       "pop3_login": "o", "smtp_login": "s",

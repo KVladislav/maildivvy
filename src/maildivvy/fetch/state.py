@@ -15,7 +15,16 @@ runner then believes a message it has already seen is new. `uidls.c:313` splits 
 ⛔ A FILE WITH NO HEADER LINE IS VALID: mpop that has retrieved nothing
 writes the comment block and nothing else, which is exactly the mailbox stopped on its
 very first message. The header is then written from the host and login the runner
-rendered, never guessed. A missing file, or more than one header, is an error.
+rendered, never guessed. A missing file is an error.
+
+⛔ THE FILE HOLDS ONE LIST PER HOST AND LOGIN (`0101`). mpop picks the list whose header
+names the host and login it was given, starts an empty one when none does, and writes
+every list that is not empty back (`mpop.c:868-875`, `uidls.c:430-450`): after a new host
+or login the old list stays in the file for good. A skip goes into the list of the host
+and login the runner rendered, and every other list is written back as it was. A new
+server for the same mailbox carries the old list to the new host and login (`carry`), on
+the person's word alone: a different mailbox whose identifiers happened to match would
+have those messages never delivered.
 
 ⛔ ONLY THE UIDL BLOCK OF A LISTING IS READ. LIST's answer has the same
 `<-- n value` shape and comes first, so grepping the whole conversation mixes sizes in
@@ -31,6 +40,7 @@ from pathlib import Path
 LISTING_LINE = re.compile(r"^<-- (\d+) (\S.*)$")
 UIDL_COMMAND = "--> UIDL"
 END_OF_BLOCK = "<-- ."
+NEVER = float("inf")   # no first sighting written: as late as any
 
 
 class StateError(Exception):
@@ -111,6 +121,44 @@ def listing_copy(state):
             copy.unlink()
 
 
+def read_lists(path):
+    """(comments, lists) of a state file: its comment block, then `[host, user, lines]`
+    for each list in the file's order, `lines` its identifier lines as written."""
+    comments, lists = [], []
+    for line in Path(path).read_text().splitlines():
+        if not line:
+            continue
+        if line.startswith(" "):
+            parts = line.split()
+            if len(parts) != 3 or not parts[0].isdigit():
+                raise StateError(f"{path}: header {line!r} does not parse")
+            lists.append([parts[1], parts[2], []])
+        elif line.startswith("#") and not lists:
+            comments.append(line)
+        elif lists:
+            lists[-1][2].append(line)
+        else:
+            raise StateError(f"{path}: {line!r} comes before any UID list header")
+    return comments, lists
+
+
+def write_lists(state, path, comments, lists):
+    """The file again, each list not empty under its own header, its lines sorted by
+    IDENTIFIER, which is how mpop's own qsort will rewrite them."""
+    lines = list(comments)
+    for host, user, entries in lists:
+        if entries:
+            lines.append(f" {len(entries)} {host} {user}")
+            lines.extend(sorted(entries, key=identifier_of))
+    _replace(state, path, lines)
+
+
+def first_seen(line):
+    """The first-sighting time of one identifier line, or None in mpop 1.4.21's format."""
+    _identifier, space, seen = line.rpartition(" ")
+    return int(seen) if space and seen.isdigit() else None
+
+
 def record_skip(state, identifier, host, user, now=None):
     """Write one identifier into the state file as if it had been retrieved.
 
@@ -120,37 +168,58 @@ def record_skip(state, identifier, host, user, now=None):
     see which and when. A sentinel far in the future would spare it for ever and would
     put a value in mpop's state that is not a first-sighting time.
 
+    It goes into the list of the host and login the runner rendered, which is the one
+    mpop reads, and a file with no such list gains one (`0101`).
+
     The write is atomic: a 0600 temporary file in the same directory, fsynced, then
-    renamed over the real one. Returns False when the file already held
+    renamed over the real one. Returns False when the list already held
     the identifier.
     """
     path = path_of(state)
     if not path.exists():
         raise StateError(f"{path} does not exist; mpop has never written it")
-    lines = path.read_text().splitlines()
-    headers = [i for i, line in enumerate(lines) if line.startswith(" ")]
-    if len(headers) > 1:
-        raise StateError(f"{path} carries {len(headers)} UID list headers, not one")
+    comments, lists = read_lists(path)
     entry = f"{identifier} {int(time.time() if now is None else now)}"
-
-    if not headers:
-        # the mailbox stopped on its very first message.
-        comments = [line for line in lines if line.startswith("#")]
-        _replace(state, path, [*comments, f" 1 {host} {user}", entry])
-        return True
-
-    at = headers[0]
-    parts = lines[at].split()
-    if len(parts) != 3 or not parts[0].isdigit():
-        raise StateError(f"{path}: header {lines[at]!r} does not parse")
-    identifiers = [line for line in lines[at + 1:] if line and not line.startswith("#")]
-    if identifier in {identifier_of(line) for line in identifiers}:
+    mine = next((found for found in lists if found[:2] == [host, user]), None)
+    if mine is None:
+        lists.append([host, user, [entry]])
+    elif identifier in {identifier_of(line) for line in mine[2]}:
         return False
-    # Sorted by IDENTIFIER, which is how mpop's own qsort will rewrite the file.
-    identifiers = sorted([*identifiers, entry], key=identifier_of)
-    header = f" {len(identifiers)} {parts[1]} {parts[2]}"
-    _replace(state, path, [*lines[:at], header, *identifiers])
+    else:
+        mine[2].append(entry)
+    write_lists(state, path, comments, lists)
     return True
+
+
+def carry(state, before, after):
+    """Move the list of `before`'s host and login to `after`'s, both `(host, user)`, and
+    return how many identifiers the list of `after` holds from it (`0101`).
+
+    An identifier both lists hold keeps its earlier first sighting, which is when mpop's
+    deletion window started for it. Nothing to carry, a missing file included, is 0 and
+    writes nothing. The write is the skip's, atomic.
+    """
+    path = path_of(state)
+    if tuple(before) == tuple(after) or not path.exists():
+        return 0
+    comments, lists = read_lists(path)
+    old = next((found for found in lists if tuple(found[:2]) == tuple(before)), None)
+    if old is None or not old[2]:
+        return 0
+    lists.remove(old)
+    new = next((found for found in lists if tuple(found[:2]) == tuple(after)), None)
+    if new is None:
+        new = [after[0], after[1], []]
+        lists.append(new)
+    held = {identifier_of(line): line for line in new[2]}
+    for line in old[2]:
+        there = held.get(identifier_of(line))
+        # a line in mpop 1.4.21's format has no time; mpop gives it the session's own
+        if there is None or (first_seen(line) or NEVER) < (first_seen(there) or NEVER):
+            held[identifier_of(line)] = line
+    new[2] = list(held.values())
+    write_lists(state, path, comments, lists)
+    return len(old[2])
 
 
 def _replace(state, path, lines):

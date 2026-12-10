@@ -237,6 +237,9 @@ def read_env(config):
 # --- lego ---------------------------------------------------------------------------
 
 
+KEY_TYPE = "EC256"   # P-256: lego's default up to 5.8, so the key installed machines hold
+
+
 def lego_argv(config):
     argv = [config["lego"], "--log.format", "text", "run", "--accept-tos", "--server", config["server"]]
     if config.get("email") and config["email"] != "-":
@@ -248,6 +251,9 @@ def lego_argv(config):
              "--dns.propagation.disable-rns",
              "--domains", config["cert_name"], "--path", config["lego_path"],
              "--deploy-hook", config["deploy_hook"]]
+    # The key type named, not lego's default: 5.9.0 moved it from EC256 to EC384, and a
+    # repin would otherwise change every installed machine's key at its next renewal.
+    argv += ["--key-type", KEY_TYPE]
     return argv
 
 

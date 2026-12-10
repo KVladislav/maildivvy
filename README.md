@@ -91,8 +91,8 @@ repository's root is used when it is there:
 
 ```
 python3.14 -m venv .venv
-.venv/bin/pip install pytest==9.0.2 pyyaml==6.0.3 flask==3.1.3 jinja2==3.1.6 \
-    ansible-core==2.20.1 ansible-lint==26.9.0 ruff==0.17.4
+.venv/bin/pip install pytest==9.2.0 pyyaml==6.0.3 flask==3.1.3 jinja2==3.1.6 \
+    ansible-core==2.20.1 ansible-lint==26.11.1 ruff==0.17.6
 make test-unit
 make lint
 ```

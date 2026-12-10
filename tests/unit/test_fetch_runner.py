@@ -124,6 +124,23 @@ def test_a_mailbox_deactivated_after_the_listing_is_not_fetched_once_more(monkey
     assert not any(sql.startswith("UPDATE") for sql, _ in cur.statements), "a status was written"
 
 
+def test_a_pop3_mailbox_whose_list_waits_to_be_carried_is_not_fetched(monkeypatch, tmp_path):
+    """Under a new host or login mpop's list is empty until the carry has moved the old
+    one, so a run then would take the whole mailbox again: it collects nothing, writes
+    nothing on the row, and lets the lock go."""
+    monkeypatch.setattr(runner.render, "write_config", lambda *a: pytest.fail("rendered"))
+    monkeypatch.setattr(runner, "run_mpop", lambda *a, **k: pytest.fail("mpop started"))
+    # try-lock taken; the re-read finds the row; a carry waits; unlock
+    cur = Cursor([(True,), ROW, (1,), (True,)])
+    args = runner.parse_args(["--state-dir", str(tmp_path)])
+    assert runner.run_one(Conn(cur), render.Mailbox(*ROW), args) == runner.BUSY
+    assert cur.statements[2] == (" ".join(runner.CARRY_WAITING.split()), (7,))
+    assert "kind = 'carry_uid_list'" in cur.statements[2][0]
+    assert "state IN ('queued', 'running')" in cur.statements[2][0]
+    assert not any(sql.startswith("UPDATE") for sql, _ in cur.statements), "a status was written"
+    assert "pg_advisory_unlock" in cur.statements[-1][0]
+
+
 # --- the command line -------------------------------------------------------------
 
 

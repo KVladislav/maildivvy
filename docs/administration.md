@@ -656,6 +656,35 @@ or 60). Before you raise the frequency against a
 provider, read the provider's declared login delay (`LOGIN-DELAY` in its POP3
 capabilities). An enforced delay shows as refused logins in the `collection` subsystem.
 
+### A new host or login for a POP3 mailbox
+
+The POP3 fetcher keeps its list of the messages it has already collected under the host
+and the login it presents (the mailbox's login, or its address when that is empty). Under
+a host or login it has not seen, the list is empty, so the next fetch takes every message
+the provider holds and each reaches every person of the domain again; a list left under
+the old pair stays in the fetcher's state and is used again only if the mailbox goes back
+to that host and login.
+
+So once a POP3 mailbox has been collected, its servers form and its settings form ask,
+with no default, what a new host or login means, and refuse a save that changes either
+without an answer:
+
+- **The same mailbox at a new server name**: the provider renamed its server, or the
+  mailbox moved within one provider that keeps its message identifiers. The list goes to
+  the new host and login, and the fetch waits until it has: the next fetch collects only
+  what is new. The journal records `carry_uid_list` with how many identifiers moved.
+- **A mailbox to collect anew**: another provider, or one that numbers its messages
+  afresh. The next fetch collects everything the provider holds, which is what a list
+  that does not match would lead to anyway; carrying a list that matches by chance would
+  instead leave those messages uncollected, with nothing to say so.
+
+Disable the mailbox before such a change, and enable it after the new password is in:
+the carry then has nothing to wait for. If the carry fails, the request says why on the
+mailbox's page and in the journal, and the next fetch collects anew. The journal's
+`set_provider_servers` and `set_pop3_login` rows record the answer as `uid_list`
+(`carry` or `anew`). Switching between POP3 and IMAP asks nothing: IMAP keeps no such
+list, and switching back to POP3 is described [below](#when-an-imap-mailbox-stops-with-mark).
+
 ## 6. Collection over IMAP and snapshots
 
 An external mailbox collected over IMAP

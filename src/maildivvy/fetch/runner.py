@@ -160,6 +160,13 @@ TO_SNAPSHOT = SNAPSHOTS + " ORDER BY e.id"
 TO_SNAPSHOT_ONE = SNAPSHOTS + " AND e.id = %s"
 
 
+# `0101`: a carry of this mailbox's list to its new server, still to be done. The kind and
+# the id are the interface's, as `requests.carry_uid_list` reads them.
+CARRY_WAITING = ("SELECT 1 FROM request WHERE kind = 'carry_uid_list' "
+                 "AND state IN ('queued', 'running') "
+                 "AND (payload ->> 'external_mailbox_id')::bigint = %s LIMIT 1")
+
+
 def rows_to_fetch(cursor):
     cursor.execute(TO_FETCH)
     return [render.Mailbox(*row) for row in cursor.fetchall()]
@@ -599,6 +606,16 @@ def run_one(conn, mailbox, args):
                                  "within the hour - not asked again yet\n")
                 return outcome.ERROR
             return record(conn, mailbox, args, folder, None, result)
+        with conn.cursor() as cur:
+            cur.execute(CARRY_WAITING, (mailbox_id,))
+            waiting = cur.fetchone() is not None
+        if waiting:
+            # ⛔ `0101`: under the new server mpop's list is empty until the carry has moved
+            # the old one, and a fetch now would take the whole mailbox again. Nothing is
+            # written on the row: the next run after the carry collects.
+            sys.stderr.write(f"maildivvy-fetch: {mailbox.target} waits for its list of "
+                             "collected messages to be carried to its new server - skipped\n")
+            return BUSY
         try:
             path = render.write_config(
                 render.render(mailbox, args.state_dir, args.bindir, args.hold_bound_seconds),

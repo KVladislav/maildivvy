@@ -118,6 +118,7 @@ from typing import NamedTuple
 from maildivvy.backup import status as backup_status
 from maildivvy.fanout import ledger
 from maildivvy.fetch import locks, runner, snapshot
+from maildivvy.fetch import state as state_file
 from maildivvy.lib import adminlock, doveadm, fetchpaths, store
 
 INBOX = ledger.INBOX
@@ -164,7 +165,7 @@ PAGE = 100_000
 # The kinds that wait on a provider: they run the fetch runner, or take its lock or the
 # snapshot's blocking. Drained beside the pass, never by it.
 PROVIDER = frozenset({"refetch", "test_credential", "activate_external_mailbox",
-                      "delete_external_mailbox", "discard_snapshot"})
+                      "delete_external_mailbox", "discard_snapshot", "carry_uid_list"})
 
 
 class RequestFailed(Exception):
@@ -1185,6 +1186,48 @@ def discard_snapshot(cur, request, context):
             f"{canonical} had no snapshot on disk; none is asked for any more")
 
 
+def pair(payload, key):
+    """`(host, login)` of a carry's payload, `{"host": ..., "login": ...}` under `key`."""
+    value = payload.get(key)
+    if not (isinstance(value, dict) and all(isinstance(value.get(name), str) and value[name]
+                                            for name in ("host", "login"))):
+        raise RequestFailed(f"the request names no {key} host and login")
+    return value["host"], value["login"]
+
+
+def carry_uid_list(cur, request, context):
+    """A POP3 mailbox's list of collected messages moved to its new host and login (`0101`).
+
+    The person said the new server is the same mailbox. mpop keeps one list per host and
+    login and starts an empty one for a pair it has not seen, so without this the next
+    fetch takes everything the provider holds again. The fetch's own lock is taken
+    blocking and held until this drain commits, as a deletion holds it: no
+    run reads the file half moved, and the runner collects nothing of the mailbox while
+    this request waits. The file is mpop's, written by `fetch/state.py`'s rules.
+    """
+    rid = need_int(request.payload, "external_mailbox_id")
+    before, after = pair(request.payload, "before"), pair(request.payload, "after")
+    wait_for(cur, partial(locks.xact_lock, mailbox_id=rid), FETCH_WAIT,
+             "a collection of this mailbox holds the fetch's lock for longer than one may run")
+    (canonical,) = one(cur, "SELECT address_canonical FROM external_mailbox WHERE id = %s",
+                       (rid,), f"no external mailbox {rid}")
+    # The move is the one the person named, whatever the row says now: a second new
+    # server saved since has its own request, which carries on from `after` in turn.
+    try:
+        carried = state_file.carry(fetchpaths.state_dir(context.fetch_state_root, rid),
+                                   before, after)
+    except (OSError, state_file.StateError) as err:
+        raise RequestFailed(f"the list of {canonical} could not be carried: {err}") from None
+    journal(cur, request, "carry_uid_list", canonical,
+            {"before": {"host": before[0], "login": before[1]},
+             "after": {"host": after[0], "login": after[1]}, "carried": carried})
+    if not carried:
+        return (f"{canonical} had no list of collected messages for {before[0]} as "
+                f"{before[1]}; the next fetch collects everything the provider offers")
+    return (f"carried {carried} identifier(s) of {canonical} from {before[0]} to {after[0]}; "
+            "the next fetch collects only what is new")
+
+
 def delete_domain(cur, request, context):
     """A domain, its mailboxes, its ledger rows and its directories; the archive last.
 
@@ -1446,6 +1489,7 @@ HANDLERS = {
     "test_credential": test_credential,
     "activate_external_mailbox": activate_external_mailbox,
     "discard_snapshot": discard_snapshot,
+    "carry_uid_list": carry_uid_list,
 }
 
 

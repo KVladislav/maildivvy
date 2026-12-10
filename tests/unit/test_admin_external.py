@@ -119,9 +119,12 @@ def test_the_settings_form_saves_together_and_asks_a_check_for_a_new_login_or_pa
     assert redirected(browser.post(f"{path}/settings", unchanged), path, "settings_saved")
     assert journal_rows(database)[-1][1] == "create_mailbox" and not requests(database,
                                                                           "test_credential")
-    answer = browser.post(f"{path}/settings", {**unchanged, "pop3_login": "office-pop"})
-    assert redirected(answer, path, "settings_saved_login")
-    assert journal_rows(database, "set_pop3_login")[0][3] == {"before": None, "after": "office-pop"}
+    # it has been collected, so a new login says what becomes of mpop's list (`0101`)
+    answer = browser.post(f"{path}/settings", {**unchanged, "pop3_login": "office-pop",
+                                               "uid_list": "anew"})
+    assert redirected(answer, path, "settings_saved_login_anew")
+    assert journal_rows(database, "set_pop3_login")[0][3] == {"before": None, "after": "office-pop",
+                                                              "uid_list": "anew"}
     answer = browser.post(f"{path}/settings", {**unchanged, "pop3_login": "office-pop",
                                                "credential": "a-new-one"})
     assert redirected(answer, path, "settings_saved_password")
@@ -155,12 +158,64 @@ def test_a_new_host_or_pin_clears_the_stored_password_and_a_port_keeps_it(browse
                  (external_id,))
     browser.post(f"{path}/servers", {**SERVERS, "smtp_port": "465",
                                      "pop3_cert_fingerprint": SAME_PIN,
-                                     "pop3_host": "mail.example.net"})
+                                     "pop3_host": "mail.example.net", "uid_list": "anew"})
     assert credential(database, external_id) is None
     # nothing to check once the password is gone
     assert len(requests(database, "test_credential")) == 1
     assert [row[3]["credential_cleared"] for row in journal_rows(database, "set_provider_servers")] \
         == [False, True, True]
+
+
+def test_a_new_pop3_host_or_login_says_whether_the_list_of_what_was_collected_goes_with_it(
+        browser, ids, database):
+    """mpop keeps one list per host and login, so a new one would take the whole mailbox
+    again. With no answer the save is refused and writes nothing; "carry" queues the move
+    in the save's own transaction, and "anew" queues nothing. The login is the one mpop
+    presents: the address when the field is empty."""
+    external_id = ids["office_external"]
+    path = f"/external/{external_id}"
+    page = main_of(browser.get(path))
+    assert page.count('name="uid_list"') == 4          # two choices on each form, no default
+    assert 'name="uid_list" value="carry" checked' not in page
+    before = counts(database)
+    for form, fields in (("servers", {**SERVERS, "pop3_host": "pop2.example.org"}),
+                         ("settings", {"pop3_login": "office-pop", "window": "14"})):
+        answer = browser.post(f"{path}/{form}", fields)
+        assert answer.status_code == 400
+        assert "same mailbox at a new server name" in main_of(answer)
+        assert counts(database) == before
+    assert redirected(browser.post(f"{path}/servers", {**SERVERS, "pop3_host": "pop2.example.org",
+                                                       "uid_list": "carry"}),
+                      path, "servers_saved_list_carry")
+    assert redirected(browser.post(f"{path}/settings", {"pop3_login": "office-pop",
+                                                        "window": "14", "uid_list": "carry"}),
+                      path, "settings_saved_login_carry")
+    office = {"external_mailbox_id": external_id}
+    assert [(row[0], row[2]) for row in requests(database, "carry_uid_list")] == [
+        ("carry_uid_list", {**office,
+                            "before": {"host": "pop.example.org", "login": "office@example.org"},
+                            "after": {"host": "pop2.example.org", "login": "office@example.org"}}),
+        ("carry_uid_list", {**office,
+                            "before": {"host": "pop2.example.org", "login": "office@example.org"},
+                            "after": {"host": "pop2.example.org", "login": "office-pop"}})]
+    assert journal_rows(database, "set_provider_servers")[-1][3]["uid_list"] == "carry"
+    assert journal_rows(database, "set_pop3_login")[-1][3]["uid_list"] == "carry"
+    assert redirected(browser.post(f"{path}/settings", {"pop3_login": "office@example.org",
+                                                        "window": "14", "uid_list": "anew"}),
+                      path, "settings_saved_login_anew")
+    assert journal_rows(database, "set_pop3_login")[-1][3]["uid_list"] == "anew"
+    # an empty login presents the address typed there just now: nothing to ask
+    assert redirected(browser.post(f"{path}/settings", {"pop3_login": "", "window": "14"}),
+                      path, "settings_saved_login")
+    assert "uid_list" not in journal_rows(database, "set_pop3_login")[-1][3]
+    assert len(requests(database, "carry_uid_list")) == 2
+    # never collected, a POP3 mailbox has no list and its forms ask nothing
+    database.sql("UPDATE external_mailbox SET last_fetch_at = NULL WHERE id = %s",
+                 (external_id,))
+    assert 'name="uid_list"' not in main_of(browser.get(path))
+    assert redirected(browser.post(f"{path}/servers", {**SERVERS, "pop3_host": "pop3.example.org"}),
+                      path, "servers_saved_password_cleared")
+    assert len(requests(database, "carry_uid_list")) == 2
 
 
 def test_check_and_enable_are_requests_asked_once_and_disable_acts_at_once(browser, ids,
@@ -769,7 +824,9 @@ def test_the_same_act_posted_twice_queues_one_request_and_says_it_is_already_ask
     ({}, {"smtp_cert_fingerprint": PIN}, True),                      # an SMTP pin set
     ({"pop3_cert_fingerprint": PIN}, {"pop3_cert_fingerprint": OTHER_PIN}, True),
     ({"smtp_cert_fingerprint": PIN}, {"smtp_cert_fingerprint": OTHER_PIN}, True),
-    ({}, {"pop3_host": "pop2.example.org", "smtp_cert_fingerprint": PIN}, True),
+    # never collected, so its new host asks nothing of mpop's list (`0101`)
+    ({"last_fetch_at": None}, {"pop3_host": "pop2.example.org", "smtp_cert_fingerprint": PIN},
+     True),
     # back to the trust store and the host name, the check every unpinned mailbox has
     ({"pop3_cert_fingerprint": PIN, "smtp_cert_fingerprint": PIN}, {}, False),
     # the pins as they were, a port moved: the control

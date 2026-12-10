@@ -53,6 +53,7 @@ PIPELINE_ACTS = (
     "create_domain", "create_mailbox", "connect", "top_up", "deliver_one", "release",
     "delete_account", "delete_mailbox", "delete_external_mailbox", "delete_domain",
     "transfer", "refetch", "test_credential", "activate_external_mailbox", "discard_snapshot",
+    "carry_uid_list",
 )
 # Written by the fetch runner, whose actor is the fetcher itself: the bounded retry's two,
 # the IMAP mark an activation's check set or reset, and a message passed over the

@@ -160,11 +160,39 @@ def test_a_missing_state_file_is_an_error_naming_it(tmp_path):
     assert str(tmp_path / "uidls") in str(raised.value)
 
 
-def test_more_than_one_header_is_an_error(tmp_path):
-    uidls(tmp_path, HEADER, "abc 1", " 1 other other", "def 2")
-    with pytest.raises(state.StateError) as raised:
-        state.record_skip(tmp_path, "zzz", "h", "u")
-    assert "2 UID list headers" in str(raised.value)
+def test_a_skip_goes_into_the_list_of_the_rendered_host_and_login_and_keeps_the_others(
+        tmp_path):
+    """mpop keeps the list of an old host or login for good (`uidls.c:430-450`), so a file
+    with two lists is one a new server leaves, and a skip must still be written."""
+    path = uidls(tmp_path, " 1 old.example.org ivan", "abc 1", " 1 h u", "def 2")
+    assert state.record_skip(tmp_path, "zzz", "h", "u", now=3)
+    assert path.read_text().splitlines()[2:] == [" 1 old.example.org ivan", "abc 1",
+                                                 " 2 h u", "def 2", "zzz 3"]
+    # a file whose only list is another server's gains one for the rendered pair
+    other = tmp_path / "other"
+    other.mkdir()
+    uidls(other, " 1 old.example.org ivan", "abc 1")
+    assert state.record_skip(other, "abc", "h", "u", now=4)
+    assert (other / "uidls").read_text().splitlines()[2:] == [
+        " 1 old.example.org ivan", "abc 1", " 1 h u", "abc 4"]
+
+
+def test_a_carry_moves_the_old_list_under_the_new_host_and_login(tmp_path):
+    path = uidls(tmp_path, " 2 old.example.org ivan", "def 20", "abc 10", " 1 h u", "abc 30")
+    assert state.carry(tmp_path, ("old.example.org", "ivan"), ("h", "u")) == 2
+    # one list: the earlier first sighting of an identifier both held, sorted as mpop does
+    assert path.read_text().splitlines() == [*COMMENT, " 2 h u", "abc 10", "def 20"]
+
+
+def test_a_carry_with_nothing_to_carry_writes_nothing(tmp_path):
+    assert state.carry(tmp_path, ("a", "u"), ("b", "u")) == 0       # no file at all
+    path = uidls(tmp_path, " 1 h u", "abc 1")
+    before = path.read_text()
+    assert state.carry(tmp_path, ("old", "u"), ("h", "u")) == 0     # no such list
+    assert state.carry(tmp_path, ("h", "u"), ("h", "u")) == 0       # the same pair
+    assert path.read_text() == before
+    assert state.carry(tmp_path, ("h", "u"), ("new", "v")) == 1
+    assert path.read_text().splitlines()[2:] == [" 1 new v", "abc 1"]
 
 
 def test_a_header_that_does_not_parse_is_an_error(tmp_path):

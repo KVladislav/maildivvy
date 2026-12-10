@@ -257,7 +257,7 @@ def schema_kinds():
 
 def test_every_kind_the_schema_allows_has_a_handler_and_every_handler_a_kind():
     kinds = schema_kinds()
-    assert "discard_snapshot" in kinds  # the control: the newest list, 0008's
+    assert "carry_uid_list" in kinds  # the control: the newest list, 0013's (`0101`)
     assert kinds == set(requests.HANDLERS), "the queue's kinds and its handlers disagree"
 
 
@@ -1017,6 +1017,74 @@ def test_deleting_a_provider_mailbox_waits_for_the_fetcher_and_unmaps_before_it_
     assert '"snapshot_removed": true' in cursor.statements[-1][1][3]
 
 
+def test_a_carry_waits_for_the_fetch_then_moves_the_list_to_the_new_host_and_login(
+        tmp_path, database):
+    """The person said the new server is the same mailbox: the list of the old host and
+    login goes under the new pair's header, under the fetch's own lock taken blocking, so
+    no run reads the file half moved. On the real queue, row and lock, as the pipeline's
+    role; the file is mpop's format."""
+    rid = database.value(
+        "INSERT INTO external_mailbox (address, address_canonical, pop3_host, smtp_host) "
+        "VALUES ('ivan.p@example.org', 'ivan.p@example.org', 'pop2.example.org', "
+        "'smtp.example.org') RETURNING id")
+    move = {"external_mailbox_id": rid,
+            "before": {"host": "pop.example.org", "login": "ivan.p@example.org"},
+            "after": {"host": "pop2.example.org", "login": "ivan.p@example.org"}}
+    asked = database.value(
+        "INSERT INTO request (kind, target, payload, asked_by) VALUES ('carry_uid_list', "
+        "'ivan.p@example.org', %s, 'olga') RETURNING id", (json.dumps(move),))
+    folder = tmp_path / str(rid)
+    folder.mkdir()
+    uidls = folder / "uidls"
+    uidls.write_text("# mpop\n 2 pop.example.org ivan.p@example.org\nabc 1\ndef 2\n")
+    context = requests.Context(fetch_state_root=tmp_path)
+    waiting = ("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted "
+               "AND classid = %s AND objid = %s")
+    a_fetch, drainer = database.connect("pipeline"), database.connect("pipeline")
+    try:
+        with a_fetch.cursor() as cur:
+            assert locks.try_lock(cur, rid)                   # a collection is running
+        a_fetch.commit()
+        assert requests.drain(drainer, context) == (0, 0)   # the pass leaves it
+        drained = []
+        worker = threading.Thread(
+            target=lambda: drained.append(requests.drain(drainer, context, provider=True)))
+        worker.start()
+        for _ in range(100):
+            if database.value(waiting, (locks.NAMESPACE, rid)):
+                break
+            time.sleep(0.1)
+        assert database.value(waiting, (locks.NAMESPACE, rid)) == 1, "the carry did not wait"
+        assert drained == [] and "pop.example.org" in uidls.read_text()
+        with a_fetch.cursor() as cur:
+            assert locks.unlock(cur, rid)                     # the collection ends
+        a_fetch.commit()
+        worker.join(30)
+        assert drained == [(1, 0)]
+    finally:
+        a_fetch.close()
+        drainer.close()
+    assert uidls.read_text().splitlines() == ["# mpop", " 2 pop2.example.org ivan.p@example.org",
+                                              "abc 1", "def 2"]
+    assert database.one("SELECT state, result FROM request WHERE id = %s", (asked,)) == \
+        ("done", "carried 2 identifier(s) of ivan.p@example.org from pop.example.org to "
+                 "pop2.example.org; the next fetch collects only what is new")
+    assert database.one("SELECT actor, action, detail->>'carried' FROM audit WHERE "
+                        "request_id = %s", (asked,)) == ("olga", "carry_uid_list", "2")
+
+    # asked again, there is nothing left under the old pair: done, and nothing written
+    again = database.value("INSERT INTO request (kind, target, payload, asked_by) VALUES "
+                           "('carry_uid_list', 'ivan.p@example.org', %s, 'olga') RETURNING id",
+                           (json.dumps(move),))
+    drainer = database.connect("pipeline")
+    try:
+        assert requests.drain(drainer, context, provider=True) == (1, 0)
+    finally:
+        drainer.close()
+    assert "had no list of collected messages" in database.value(
+        "SELECT result FROM request WHERE id = %s", (again,))
+
+
 def test_a_discard_waits_beside_the_pass_for_the_slice_that_holds_the_snapshots_lock(
         tmp_path, database):
     """Slices run back to back, so a discard that took the lock only while it was free would
@@ -1372,7 +1440,8 @@ def test_a_refetch_that_found_a_collection_already_running_fails_and_never_says_
 
 def test_the_requests_that_wait_on_a_provider_are_drained_beside_the_pass_and_never_by_it():
     assert requests.PROVIDER == {"refetch", "test_credential", "activate_external_mailbox",
-                                 "delete_external_mailbox", "discard_snapshot"}
+                                 "delete_external_mailbox", "discard_snapshot",
+                                 "carry_uid_list"}
     assert requests.PROVIDER <= set(requests.HANDLERS)
     # the kinds that select message rows stay behind the fan-out
     assert not requests.PROVIDER & {"connect", "top_up", "deliver_one", "release"}

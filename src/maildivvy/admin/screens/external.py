@@ -49,7 +49,7 @@ SMTP_PORT = 587
 # `request_kind_target_idx` finds the rows; the payload's id stays the test, because an
 # address can come back on a later external mailbox.
 KINDS = ("test_credential", "activate_external_mailbox", "delete_external_mailbox", "refetch",
-         "discard_snapshot")
+         "discard_snapshot", "carry_uid_list")
 THIS = ("r.target = e.address_canonical "
         "AND (r.payload ->> 'external_mailbox_id')::bigint = e.id")
 
@@ -171,6 +171,18 @@ applies.</span></div></label>
 <div class="field"><span class="lbl">Deletion at the provider</span><p>None. Nothing collected over IMAP
 is ever deleted, moved or marked as read at the provider: every message stays there until its owner
 removes it.</p></div>
+{%- endmacro -%}
+{#- a POP3 mailbox that has been collected: what a new host or login means for mpop's list of
+    the messages it collected, which belongs to one host and login (`0101`). No default:
+    asked only when a save changes one of them, and refused without an answer. -#}
+{%- macro list_choice(chosen, what, warn=none) -%}
+<div class="field"><span class="lbl">If the {{ what }} changes</span>
+<label class="choice"><input type="radio" name="uid_list" value="carry"{{ ' checked' if chosen == 'carry' }}><div><b>The same mailbox at a new server name</b><span>The fetcher's list of the messages it has
+already collected goes to the new {{ what }} before the next fetch, which collects only new mail.</span></div></label>
+<label class="choice"><input type="radio" name="uid_list" value="anew"{{ ' checked' if chosen == 'anew' }}><div><b>A mailbox to collect anew</b><span>The next fetch takes every message the provider
+holds, and each reaches every person of the domain again, even one collected here before.</span></div></label>
+{%- if warn %}<p class="help warn">{{ warn }}</p>{% endif -%}
+</div>
 {%- endmacro -%}
 {%- macro others(addresses) -%}
 {%- for address in addresses %}{{ ', ' if not loop.first }}<code>{{ address }}</code>{% endfor -%}
@@ -299,9 +311,11 @@ ADD_PAGE = """{% extends "app.SHELL" %}
 ITEM_PAGE = """{% extends "app.SHELL" %}
 {%- from "common.SHAPES" import csrf, flash, refused, pipeline_flash, field, danger_zone %}
 {%- from "external.STATE_BOX" import provider_icon, state_words, switch, way, smtp_login_help, pin_help, smtp_pin_help, others, keep_box,
-    protocol_field, imap_keeps %}
+    protocol_field, imap_keeps, list_choice %}
 {%- from "external.SNAPSHOT" import snapshot_box, discard_row %}
 {%- set imap = row.protocol == 'imap' %}
+{#- a POP3 mailbox that has been collected asks what a new host or login means (`0101`) -#}
+{%- set asks_list = row.protocol == 'pop3' and row.last_fetch_at %}
 {#- an enabled IMAP mailbox: a new host or login clears where its collection starts -#}
 {%- set waits = imap and row.state == 'active' %}
 {%- set heading %}<code>{{ row.address }}</code>{% endset %}
@@ -382,6 +396,9 @@ as this address.</span>{% endif %}</div></div>
 {%- if waits %} A new IMAP host also clears the starting point in the provider's INBOX: nothing is
   collected until the mailbox is disabled and enabled again.{% endif %}{% endset %}
 {{ flash('attn', 'alert', clears) }}
+{%- if asks_list %}
+{{ list_choice(uid_list, word ~ ' host', warn=refusal if form == 'servers' and fault == 'uid_list') }}
+{%- endif %}
 <div class="form-foot"><button class="btn" type="submit">Save the servers</button></div>
 </form>
 </div></section>
@@ -389,6 +406,8 @@ as this address.</span>{% endif %}</div></div>
 {%- set login_help %}Empty means the address itself.
 {%- if imap %} Changing it clears the starting point in the provider's INBOX, which enabling the
   mailbox sets{% if waits %}: nothing is collected until it is disabled and enabled again{% endif %}.
+{%- elif asks_list %} A new login asks below whether the list of the messages already collected
+  goes with it.
 {%- else %} Changing a working login makes the fetcher treat the mailbox as new and collect its
   whole window again.{% endif %}{% endset %}
 {#- a disabled IMAP mailbox: POP3 has no record of what IMAP collected -#}
@@ -403,6 +422,9 @@ as this address.</span>{% endif %}</div></div>
                   warn=refusal if fault == 'protocol' else back_to_pop3) }}
 {{ field(word ~ ' login', 'pop3_login', settings.pop3_login, class_='mono-input', help=login_help,
          warn=refusal if fault == 'pop3_login') }}
+{%- if asks_list %}
+{{ list_choice(uid_list, 'login', warn=refusal if form == 'settings' and fault == 'uid_list') }}
+{%- endif %}
 {{ field('SMTP login', 'smtp_login', settings.smtp_login, class_='mono-input',
          help=smtp_login_help(word), warn=refusal if fault == 'smtp_login') }}
 {{ field('New provider password', 'credential', type='password', autocomplete='new-password',
@@ -754,6 +776,27 @@ def servers_of(row):
             "smtp_cert_fingerprint": row["smtp_cert_fingerprint"]}
 
 
+# `0101`: what a new POP3 host or login means for mpop's list of what it collected
+UID_LIST = ("carry", "anew")
+NO_LIST_CHOICE = ("Say whether this is the same mailbox at a new server name or one to collect "
+                  "anew: the fetcher's list of the messages it has collected belongs to the old "
+                  "host and login.")
+
+
+def list_move(row, protocol, host, login):
+    """`{"before", "after"}`, each `{"host", "login"}`, when a save gives a POP3 mailbox
+    that has been collected a new host or presents a new login, else None (`0101`).
+
+    The login is the one mpop presents and names its list by: the stored one, or the
+    address when it is empty. A switch of protocol asks nothing: IMAP keeps no such list.
+    """
+    if row["protocol"] != "pop3" or protocol != "pop3" or row["last_fetch_at"] is None:
+        return None
+    before = {"host": row["pop3_host"], "login": row["pop3_login"] or row["address"]}
+    after = {"host": host, "login": login or row["address"]}
+    return None if before == after else {"before": before, "after": after}
+
+
 def settings_of(row):
     """What the settings form shows: the stored logins, never the password."""
     return {"protocol": row["protocol"],
@@ -770,7 +813,8 @@ def item(conn, row, status=200, form=None, refusal=None, fault=None,
                       row=row, form=form, refusal=refusal, fault=fault,
                       word=validate.PROTOCOLS[row["protocol"]],
                       servers=servers or servers_of(row),
-                      settings=settings or settings_of(row))
+                      settings=settings or settings_of(row),
+                      uid_list=request.form.get("uid_list"))
 
 
 def check_servers(form, defaults, word):
@@ -901,6 +945,13 @@ def register(app_):
         except validate.Refused as refused:
             return item(conn, row, 400, "settings", str(refused), "smtp_login",
                         settings=settings)
+        # ⛔ `0101`: a new login on a POP3 mailbox that has been collected names a new list
+        # in mpop's state, so the save says whether the old one goes with it
+        move = list_move(row, chosen, row["pop3_host"], login)
+        uid_list = request.form.get("uid_list") if move else None
+        if move and uid_list not in UID_LIST:
+            return item(conn, row, 400, "settings", NO_LIST_CHOICE, "uid_list",
+                        settings=settings)
 
         credential = request.form.get("credential") or None
         before_login = row["pop3_login"] or None
@@ -931,7 +982,9 @@ def register(app_):
                    {"credential_set": True})
         if login_changed:
             record(conn, "set_pop3_login", row["address_canonical"],
-                   {"before": before_login, "after": login, **marked(cleared)})
+                   {"before": before_login, "after": login, **marked(cleared),
+                    **chose(uid_list)})
+        carry(conn, row, move, uid_list)
         if smtp_login != before_smtp:
             # a login is not a secret; nothing at the provider is asked, because
             # the password check is POP3 alone
@@ -949,7 +1002,7 @@ def register(app_):
                        {"external_mailbox_id": external_id}, g.identity)
         return common.acted("external_mailbox", settings_key(
             chosen, row["state"], protocol_changed, login_changed, cleared is not None,
-            credential is not None), external_id=external_id)
+            credential is not None, uid_list), external_id=external_id)
 
     @app_.post("/external/<int:external_id>/servers")
     def external_servers(external_id):
@@ -985,6 +1038,12 @@ def register(app_):
         # in any state: an enabled one collects nothing until a person disables and enables
         # it, and a disabled one, enabled, starts where the INBOX then stands
         cleared = mark_of(row) if before["pop3_host"] != values["pop3_host"] else None
+        # ⛔ and a new POP3 host names a new list in mpop's state: the save says whether the
+        # old one goes with it (`0101`)
+        move = list_move(row, row["protocol"], values["pop3_host"], row["pop3_login"])
+        uid_list = request.form.get("uid_list") if move else None
+        if move and uid_list not in UID_LIST:
+            return item(conn, row, 400, "servers", NO_LIST_CHOICE, "uid_list", servers=typed)
         with conn.cursor() as cursor:
             cursor.execute("UPDATE external_mailbox SET pop3_host = %s, pop3_port = %s, "
                            "smtp_host = %s, smtp_port = %s, pop3_cert_fingerprint = %s, "
@@ -997,11 +1056,13 @@ def register(app_):
         # credential
         record(conn, "set_provider_servers", row["address_canonical"],
                {"before": before, "after": values, "credential_cleared": clears,
-                **marked(cleared)})
+                **marked(cleared), **chose(uid_list)})
+        carry(conn, row, move, uid_list)
         if clears:
             # the credential is gone, so there is nothing to check; the settings form
             # below now asks for the password again
-            said = ("servers_saved_password_cleared" if cleared is None
+            said = (f"servers_saved_list_{uid_list}" if uid_list
+                    else "servers_saved_password_cleared" if cleared is None
                     else "servers_saved_mark_cleared" if row["state"] == "active"
                     else "servers_saved_mark_cleared_disabled")
             return common.acted("external_mailbox", said, external_id=external_id)
@@ -1133,7 +1194,22 @@ def marked(cleared):
     return {} if cleared is None else {"mark_cleared": cleared}
 
 
-def settings_key(chosen, state, protocol_changed, login_changed, mark_cleared, password_set):
+def chose(uid_list):
+    """A journal row's record of what a new POP3 server meant for the list (`0101`)."""
+    return {} if uid_list is None else {"uid_list": uid_list}
+
+
+def carry(conn, row, move, uid_list):
+    """The request that carries the list, in the save's own transaction (`0101`): the
+    runner collects nothing of the mailbox while it waits, so no fetch falls between the
+    new server and its list."""
+    if move and uid_list == "carry":
+        common.ask(conn, "carry_uid_list", row["address_canonical"],
+                   {"external_mailbox_id": row["id"], **move}, g.identity)
+
+
+def settings_key(chosen, state, protocol_changed, login_changed, mark_cleared, password_set,
+                 uid_list=None):
     """The sentence a settings save returns with: what it asked of the provider, and a mark
     a new IMAP login cleared: an enabled mailbox collects nothing until it is
     disabled and enabled again, and a disabled one, enabled, starts where the INBOX then
@@ -1147,7 +1223,7 @@ def settings_key(chosen, state, protocol_changed, login_changed, mark_cleared, p
         return ("settings_saved_imap_login_waits" if state == "active"
                 else "settings_saved_imap_login_cleared")
     if login_changed:
-        return "settings_saved_login"
+        return f"settings_saved_login_{uid_list}" if uid_list else "settings_saved_login"
     return "settings_saved_password" if password_set else "settings_saved"
 
 

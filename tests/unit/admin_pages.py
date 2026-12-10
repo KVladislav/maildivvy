@@ -308,6 +308,12 @@ REFUSALS = [
                                 "domain_choice": "free", "domain_id": "{sales}"}),
     ("plain", "/external/{office_external}/settings", {"pop3_login": "re cent",
                                                        "window": "14"}),
+    # a new host or login on a POP3 mailbox that has been collected, with no word on what
+    # becomes of mpop's list of what it collected (`0101`)
+    ("plain", "/external/{office_external}/servers", {**SERVERS,
+                                                      "pop3_host": "pop2.example.org"}),
+    ("plain", "/external/{office_external}/settings", {"pop3_login": "office-pop",
+                                                       "window": "14"}),
     # collection over IMAP: the protocol changed on an enabled mailbox, an IMAP
     # mailbox that does not keep its mail, and a protocol that is neither
     ("imap", "/external/{imap_on}/settings", {"protocol": "pop3", "keep_at_provider": "yes"}),

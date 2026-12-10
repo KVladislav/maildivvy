@@ -75,7 +75,7 @@ def test_the_pipelines_act_names_are_the_request_kinds_the_schema_declares():
     for path in sorted(SCHEMA.parent.glob("[0-9][0-9][0-9][0-9]_*.sql")):  # the newest list
         for listed in re.findall(r"CHECK \(kind IN \((.*?)\)\)", path.read_text(), re.S):
             kinds = set(re.findall(r"'([a-z_]+)'", listed))
-    assert "discard_snapshot" in kinds  # the control: the newest list, 0008's
+    assert "carry_uid_list" in kinds  # the control: the newest list, 0013's (`0101`)
     assert kinds == set(journal.PIPELINE_ACTS)
 
 

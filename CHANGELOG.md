@@ -5,6 +5,38 @@ in 0.x, a minor version may change settings or behaviour, and says how here.
 
 ## Unreleased
 
+## 0.5.0 - 2026-12-09
+
+### Changed
+
+- rspamd is repinned to 4.3.2 from 4.3.1, by digest, with its tag. Scoring is unchanged
+  but for fewer `PDF_SUSPICIOUS` hits on font names with escaped characters and a DKIM
+  body-hash fix for bodies ending in spaces; its one new rule (BSNREP) is off by default.
+  It fixes a memory-safety defect in its HTTP parser, refuses ambiguous HTTP framing,
+  which the delivery filter's request never has, and restarts a worker that stops
+  answering its heartbeats.
+- lego is repinned to 5.9.0 from 5.7.0, by version and the sha256 of both architectures.
+  It changes nothing Maildivvy uses but the default key type, now EC384: the certificate
+  program names EC256, the key every installation was issued, so a renewal keeps it.
+
+### Fixed
+
+- A new host or login on a POP3 mailbox no longer delivers the provider's whole mailbox
+  again without warning. The fetcher keeps its list of what it collected under the host
+  and login, so under a new one the next fetch took every message the provider held (all
+  of it for a mailbox kept at the provider) and filed each for every person of the domain
+  a second time. Once a POP3 mailbox has been collected, its servers and settings forms now
+  ask whether it is the same mailbox at a new server name, which carries the list to the
+  new host and login before the next fetch, or one to collect anew. A stuck message can
+  also be skipped again after such a change: a skip refused while the fetcher's state held
+  the old server's list beside the new one. Migration 0013 adds the request kind.
+- An upgrade no longer stops at its health step on a failure the release it installs
+  fixes. While an upgrade runs, the fetch, the fan-out pass and the requests wait, so the
+  last run of each that health reads is the replaced release's: a pass that had been
+  failing on what the new release fixes stopped the installer there, and it had to be
+  run a second time. Such a run now reads WARN, is printed and the upgrade goes on; the
+  next run, on the new release, is read as before.
+
 ## 0.4.2 - 2026-11-24
 
 ### Fixed

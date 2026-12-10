@@ -850,6 +850,32 @@ def test_an_upgrades_pause_is_read_as_the_pause_it_is(monkeypatch, tmp_path):
     assert (runs.state, runs.problem) == (WARN, why)
 
 
+def test_a_run_that_failed_before_an_upgrade_is_the_replaced_releases_and_warns(monkeypatch, tmp_path):
+    """Measured, 0.4.1 to 0.4.2: the pass had failed for 20 hours on what 0.4.2 fixes, and
+    step 17 read the old release's last run, taken before the pause, and stopped the
+    upgrade. Under an upgrade's record no run of the new release can exist, so a failed one
+    reads WARN, which step 17 prints and accepts; with no record it is a FAIL as ever."""
+    monkeypatch.setattr(data, "UPGRADE_PAUSE", tmp_path / "upgrade-paused.json")
+    assert data.upgrading() is False
+    data.UPGRADE_PAUSE.write_text("{}")
+    assert data.upgrading() is True
+    failed = {"ActiveState": "inactive", "Result": "exit-code", "ExecMainStatus": "1",
+              "ExecMainExitTimestamp": "Wed 2026-09-23 11:59:02 UTC", "ExecMainStartTimestamp": ""}
+    why = "paused by an upgrade"
+    bound = datetime.timedelta(minutes=30)
+    for found, unit in ((data.judge_fanout(False, why, failed, NOW, CONF, replaced=True)[1], data.PASS_UNIT),
+                        (data.judge_fetch_runs(failed, NOW, bound, why, replaced=True), data.FETCH_UNIT),
+                        (data.judge_provider_requests(failed, replaced=True), data.REQUESTS_UNIT)):
+        assert found.state == WARN, found
+        assert "before the upgrade's pause" in found.problem and f"journalctl -u {unit}" in found.problem
+    assert data.judge_fanout(False, why, failed, NOW, CONF)[1].state == FAIL
+    assert data.judge_fetch_runs(failed, NOW, bound, why).state == FAIL
+    assert data.judge_provider_requests(failed).state == FAIL
+    # a renumbering still stops it: its way out is the previous release's --renumber
+    unnamed = [f"{pass_.UNNAMED} alpha INBOX: the archive's UIDVALIDITY is 222, ..."]
+    assert data.judge_fanout(False, why, failed, NOW, CONF, unnamed, replaced=True)[1].state == FAIL
+
+
 def test_a_recorded_pause_holds_collection_whatever_the_timer_reads(monkeypatch, tmp_path):
     """The units refuse to start while a pause is recorded, so a timer a reboot started runs
     nothing: an active timer reads WARN under the record, which names its holder."""

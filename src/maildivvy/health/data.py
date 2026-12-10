@@ -53,6 +53,21 @@ BACKUP_PAUSE_RECORD = backup_status.STATUS.parent / backup_run.PAUSED
 BACKUP_PAUSE = "paused while the backup runs"
 
 
+def upgrading():
+    """Whether an upgrade's pause is recorded. ⛔ A FAILED RUN UNDER IT IS THE REPLACED
+    RELEASE'S. The fetch, the pass and the requests refuse to start under the record,
+    so the last run of each ended before the upgrade began, on the code it
+    replaces: when the release fixes that very failure, a FAIL of it stopped step 17 of the
+    upgrade that installs the fix (measured 0.4.1 to 0.4.2, 2026-11-25). It reads WARN,
+    printed, and the first run after the upgrade, the new release's, is judged as ever."""
+    return UPGRADE_PAUSE.exists()
+
+
+def failed_before_upgrade(what, unit):
+    return (f"{what}'s last run failed before the upgrade's pause, on the release the upgrade "
+            f"replaces; the first run after it judges the new one: read `journalctl -u {unit}`")
+
+
 def pause_reason():
     """Why collection and fan-out are paused on purpose, or "" when they are not.
 
@@ -185,10 +200,11 @@ def mailboxes(ctx):
                            collection_bound(ctx.settings, timer.timer_period()), quiet)
 
 
-def judge_fetch_runs(shown, now, bound, paused):
+def judge_fetch_runs(shown, now, bound, paused, replaced=False):
     """The fetch unit's own last run, as the fan-out's is read: a run that fails as a
     whole - a unit that will not start, a configuration the runner refuses, an exception
-    before any row - touches no row, so the rows alone would keep their last `ok`."""
+    before any row - touches no row, so the rows alone would keep their last `ok`.
+    `replaced`: the last run is of the release an upgrade replaces (`upgrading`)."""
     ended = probe.timestamp(shown["ExecMainExitTimestamp"])
     reading = (f"last run {ended.isoformat(timespec='seconds') if ended else 'never since the boot'}: "
                f"{shown['Result']}, status {shown['ExecMainStatus']}")
@@ -203,6 +219,8 @@ def judge_fetch_runs(shown, now, bound, paused):
     if ended is None:
         return Check("fetch runs", UNKNOWN, reading, "the fetch has not run since the boot")
     if shown["Result"] != "success" or shown["ExecMainStatus"] != "0":
+        if replaced:
+            return Check("fetch runs", WARN, reading, failed_before_upgrade("the fetch", FETCH_UNIT))
         return Check("fetch runs", FAIL, reading, f"the fetch's last run failed (a mailbox's own "
                                                   f"failure is named on its row): read "
                                                   f"`journalctl -u {FETCH_UNIT}`")
@@ -242,7 +260,7 @@ def fetch_runs(ctx):
     shown = probe.show(FETCH_UNIT, "ActiveState", "Result", "ExecMainStatus", "ExecMainExitTimestamp",
                        "ExecMainStartTimestamp")
     return judge_fetch_runs(shown, ctx.now, collection_bound(ctx.settings, timer.timer_period()),
-                            pause_reason())
+                            pause_reason(), upgrading())
 
 
 def judge_windows(rows, state):
@@ -647,9 +665,11 @@ def going_too_long(started, now, conf):
     return started is not None and now - started > datetime.timedelta(minutes=conf.fanout_minutes)
 
 
-def judge_fanout(active, paused, shown, now, conf, lines=(), previous=None):
+def judge_fanout(active, paused, shown, now, conf, lines=(), previous=None, replaced=False):
     """`lines` are the pass's own lines of the window, read when its last run failed;
-    `previous` is the run before one going (`running_since`)."""
+    `previous` is the run before one going (`running_since`); `replaced`, that the last run
+    is of the release an upgrade replaces (`upgrading`). A renumbering still stops it: its
+    way out is the previous release's."""
     found = [judge_timer("fan-out timer", PASS_TIMER, active, paused)]
     going = running_since(shown, previous)
     if going is not None:
@@ -675,6 +695,8 @@ def judge_fanout(active, paused, shown, now, conf, lines=(), previous=None):
                            "go back to the previous release and run its `maildivvy-pass "
                            f"--renumber`, as `journalctl -u {PASS_UNIT} -g '{pass_.UNNAMED}'` "
                            "says, then upgrade again"))
+    elif not succeeded(shown) and replaced:
+        found.append(Check("fan-out", WARN, reading, failed_before_upgrade("the pass", PASS_UNIT)))
     elif not succeeded(shown):
         found.append(Check("fan-out", FAIL, reading, f"the pass's last run failed: read "
                                                      f"`journalctl -u {PASS_UNIT}`"))
@@ -716,10 +738,10 @@ def fanout(ctx):
     if not succeeded(last) and (going or probe.timestamp(shown["ExecMainExitTimestamp"])):
         lines = probe.journal(ctx.ago(minutes=ctx.settings.fanout_minutes), f"--unit={PASS_UNIT}")
     return judge_fanout(probe.is_active(PASS_TIMER), pause_reason(), shown, ctx.now, ctx.settings,
-                        lines, previous)
+                        lines, previous, upgrading())
 
 
-def judge_provider_requests(shown, previous=None, now=None, conf=None):
+def judge_provider_requests(shown, previous=None, now=None, conf=None, replaced=False):
     """The last run of the requests that wait on a provider, which every pass starts
     beside it: a run that failed leaves them `queued`. No staleness bound of its
     own: it runs with every pass, whose bound is the fan-out's, and so is a run's going."""
@@ -737,6 +759,9 @@ def judge_provider_requests(shown, previous=None, now=None, conf=None):
         ended, reading = last_run(shown)
     if ended is None:
         return Check("provider requests", UNKNOWN, reading, f"{REQUESTS_UNIT} has not run yet")
+    if not succeeded(shown) and replaced:
+        return Check("provider requests", WARN, reading,
+                     failed_before_upgrade("the requests that wait on a provider", REQUESTS_UNIT))
     if not succeeded(shown):
         return Check("provider requests", FAIL, reading,
                      "the last run of the requests that wait on a provider failed, and they "
@@ -747,7 +772,7 @@ def judge_provider_requests(shown, previous=None, now=None, conf=None):
 @check("provider requests")
 def provider_requests(ctx):
     shown, previous = show_run(REQUESTS_UNIT)
-    return judge_provider_requests(shown, previous, ctx.now, ctx.settings)
+    return judge_provider_requests(shown, previous, ctx.now, ctx.settings, upgrading())
 
 
 def judge_skipped(lines, hours):

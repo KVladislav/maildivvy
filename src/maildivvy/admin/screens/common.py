@@ -112,6 +112,21 @@ DONE = {
                                             "point where the INBOX then stands, so mail that "
                                             "arrived since the last fetch comes in only "
                                             "through a snapshot."),
+    # a new POP3 host or login on a mailbox that has been collected, and what the person
+    # said it means for the list of what was collected (`0101`)
+    "servers_saved_list_carry": ("Servers saved. The new host cleared the stored provider "
+                                 "password; enter it again in Settings, below. The list of the "
+                                 "messages already collected goes to the new host before the "
+                                 "next fetch."),
+    "servers_saved_list_anew": ("Servers saved. The new host cleared the stored provider "
+                                "password; enter it again in Settings, below. The next fetch "
+                                "collects every message the provider holds anew."),
+    "settings_saved_login_carry": ("Settings saved, and a check of the stored password with "
+                                   "the new POP3 login asked. The list of the messages already "
+                                   "collected goes to the new login before the next fetch."),
+    "settings_saved_login_anew": ("Settings saved, and a check of the stored password with the "
+                                  "new POP3 login asked. The next fetch collects every message "
+                                  "the provider holds anew."),
     "servers_same": "Nothing changed: the servers are as they were.",
     "check_asked": "Check asked.",
     "enable_asked": "Enable asked.",
@@ -294,6 +309,7 @@ VERBS = {
     "test_credential": "check the password",
     "activate_external_mailbox": "enable",
     "discard_snapshot": "discard the snapshot",
+    "carry_uid_list": "carry the list of collected messages",
 }
 
 # Enabling says what the pipeline does first, because the provider decides it, not us.

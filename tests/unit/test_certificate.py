@@ -263,7 +263,7 @@ def test_lego_is_run_with_the_credential_files_never_the_values(tmp_path):
         values["lego"], "--log.format", "text", "run", "--accept-tos", "--server", "letsencrypt",
         "--dns", "desec", "--dns.resolvers", "1.1.1.1:53,8.8.8.8:53", "--dns.propagation.disable-rns",
         "--domains", NAME, "--path", values["lego_path"],
-        "--deploy-hook", values["deploy_hook"],
+        "--deploy-hook", values["deploy_hook"], "--key-type", "EC256",
     ]
     assert env == {
         "PATH": "/usr/bin",  # an inherited credential variable is dropped
