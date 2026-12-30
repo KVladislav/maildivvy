@@ -7,6 +7,8 @@ import base64
 import hashlib
 import hmac
 import importlib.util
+import io
+import json
 import os
 import stat
 from pathlib import Path
@@ -120,6 +122,32 @@ def test_a_break_glass_password_over_256_bytes_is_never_hashed_as_its_start():
     with pytest.raises(pg.PgError, match="256 bytes"):
         pg.openssl_sha512_crypt("я" * 129)
     assert pg.BREAK_GLASS_HASH.fullmatch(pg.openssl_sha512_crypt("x" * 256))
+
+
+def test_a_refused_break_glass_hash_says_why_and_shows_neither_it_nor_the_password(
+        database, tmp_path, monkeypatch, capsys):
+    """The install prints what this says when it fails, and PostgreSQL names the row it
+    refused with everything in it."""
+    server = database.cluster
+    (tmp_path / "runuser").write_text(   # `runuser -u postgres -- psql ...`, with no root here
+        f"#!/bin/sh\nshift 3\nPGHOST={server.root} PGUSER=postgres "
+        f"PGPASSWORD={server.passwords['postgres']} exec \"$@\"\n")
+    (tmp_path / "runuser").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+
+    def stores(password):
+        monkeypatch.setattr(pg.sys, "stdin", io.StringIO(password + "\n"))
+        return pg.main(["breakglass", "--db", database.name])
+
+    assert stores("the-password-that-was") == 0   # the control: it reaches the database
+    assert json.loads(capsys.readouterr().out) == {"changed": True}
+    held = database.value("SELECT password_hash FROM break_glass")
+    database.sql("ALTER TABLE break_glass ADD CONSTRAINT nothing_new CHECK (false) NOT VALID")
+    assert stores("the-password-to-be") == 1
+    said = "".join(capsys.readouterr())
+    assert 'violates check constraint "nothing_new"' in said
+    assert "$6$" not in said and "the-password" not in said, said
+    assert database.value("SELECT password_hash FROM break_glass") == held
 
 
 def test_the_salt_is_read_from_a_stored_hash():

@@ -16,10 +16,9 @@ A run, as root, from its daily timer or by hand:
 4. the operator's store-copy command runs, if one is set: after the dump, so the copy is
    never older than the dump it pairs with, and still inside the pause. One that exits 0
    marks the run `store-copied`;
-5. collection and fan-out resume, whatever happened above; while an upgrade's pause is
-   recorded (`/etc/maildivvy/upgrade-paused.json`), they are the upgrade's to start, and
-   a run, or its unit's `--resume`, starts none and keeps its own record for a later run;
-   a run that stopped none keeps no record.
+5. the pause ends, whatever happened above: its record is removed. An upgrade's pause has a
+   record of its own (`/etc/maildivvy/upgrade-paused.json`), which holds collection for as
+   long as that upgrade needs, a run inside it or not.
 
 A failed store copy fails the run, and keeps the dump: the database and the state are
 good, and it is the store's half of the pair that is missing.
@@ -37,7 +36,7 @@ one and checked, swapped in, and only then is the database restored, in one tran
 leaves the state older than the database, never newer: an older state fetches a window of
 mail again, a newer one skips what came after the run. A database that is known
 to have restored nothing gets the live state back; one that may have committed keeps the
-run's state and leaves collection stopped until the restore is run again: until then a
+run's state and keeps collection paused until the restore is run again: until then a
 run, and the unit's `--resume`, refuse and name it, since the newest run would pair a
 database the restore may not have reached with the run's state, and collection would
 fetch over that pair. The message store is not touched: its copy, and putting it back,
@@ -47,6 +46,7 @@ dump go too (`Database.restore` says why not `pg_restore --clean`).
 # The record behind it.
 
 import argparse
+import contextlib
 import datetime
 import fcntl
 import json
@@ -63,20 +63,17 @@ from pathlib import Path
 from maildivvy.backup import archive, pause, status
 from maildivvy.backup.archive import BackupError
 from maildivvy.fetch import render
-from maildivvy.lib import schema
+from maildivvy.lib import schema, store
 
 CONF = Path("/etc/maildivvy/backup.conf")
 BACKUPS = Path("/var/backups/maildivvy")
 KEEP = 8                                         # the predecessor kept 8
 STORE_COPY_UNIT = "maildivvy-store-copy.service"
 LOCK = ".lock"
-PAUSED = "paused.json"                           # beside status.json: the timers a run stopped
+PAUSED = "paused.json"                           # beside status.json: a run's or a restore's pause
 # the run a failed upgrade took before its migrations, written by maildivvy-install
 # (installer/upgrade.py) until an upgrade finishes: the old version's only way back
 HELD = Path("/etc/maildivvy/upgrade-held")
-# maildivvy-install's record of an upgrade's pause: while it is there, collection is the
-# upgrade's to start (installer/upgrade.py)
-UPGRADE_PAUSED = Path("/etc/maildivvy/upgrade-paused.json")
 # the installed release, written by maildivvy-install once every step passed (installer/upgrade.py)
 VERSION = Path("/etc/maildivvy/version")
 
@@ -85,30 +82,57 @@ class NotRestored(BackupError):
     """The restore's transaction is known not to have committed: the database is as it was."""
 
 
+class Running(BackupError):
+    """Another maildivvy-backup holds the lock: it runs, and the pause is its own."""
+
+
 def unfinished_restore(record):
     """Why a run must not go on because a restore did not complete, or None. Its pause's
     record outlives it only when it may have committed, or was killed: the state is the
-    run's, the database may not be, and collection stays stopped until it is run again."""
+    run's, the database may not be, and collection stays paused until it is run again."""
     found = pause.read(record)
     if not found or found.get("by") != "restore":
         return None
     stamp = found.get("stamp")
-    return (f"a restore of {stamp} did not complete and left collection stopped: the fetch "
+    return (f"a restore of {stamp} did not complete and left collection paused: the fetch "
             f"state is its, the database may not be. Run `maildivvy-backup --restore {stamp}` "
             "again first")
 
 
-def resume(systemd, paths, say):
-    """The unit's ExecStopPost: start what its run recorded and did not start itself,
-    unless a restore that did not complete, or an upgrade, holds collection."""
-    refused = unfinished_restore(paths.status.parent / PAUSED)
-    if refused:
-        say(f"maildivvy-backup: {refused}")
-        return 1
-    if paths.upgrade_paused.exists():
-        say(f"started nothing: an upgrade's pause holds collection ({paths.upgrade_paused})")
+def stop_abandoned_copy(systemd, say):
+    """Called with the lock held, so no run is behind a store copy that still goes on.
+
+    ⛔ THE COPY OUTLIVES A RUN THAT WAS KILLED: its unit is its own. Left to go on past the end
+    of that run's pause, it would copy mail the dump beside it does not know."""
+    if systemd.busy_with(STORE_COPY_UNIT):
+        say(f"stopping {STORE_COPY_UNIT}: the run that started it is gone")
+        systemd.stop(STORE_COPY_UNIT)
+
+
+def resume(systemd, backups, record, say):
+    """End the pause of a run that is gone, unless it is a restore's that did not complete: the
+    unit's ExecStopPost, and an installer's run that ends (installer/upgrade.py).
+
+    ⛔ NOTHING WHILE ANOTHER RUN HOLDS THE LOCK in `backups`. The unit's own run is over by
+    now, so a lock held is a run by hand, and the record is that run's: the unit it refused
+    at midnight would start collection in the middle of its store copy, and the copy, marked
+    as paired, would hold mail its dump does not."""
+    if not record.exists():
         return 0
-    return pause.resume_recorded(systemd, paths.status.parent / PAUSED, say)
+    try:
+        with Lock(backups / LOCK):
+            refused = unfinished_restore(record)
+            if refused:
+                say(f"maildivvy-backup: {refused}")
+                return 1
+            stop_abandoned_copy(systemd, say)
+            pause.end(systemd, record, say)
+    except Running as err:
+        say(f"collection stays paused: {err}, and ends its pause itself")
+    except pause.SystemdError as err:
+        say(f"collection stays paused, until a backup runs: {err}")
+        return 1
+    return 0
 
 
 def installed_release(path=VERSION):
@@ -119,17 +143,18 @@ def installed_release(path=VERSION):
         return None
 
 
-def not_restorable(stamp, manifest, installed, shipped):
+def not_restorable(stamp, manifest, installed, shipped, way_back):
     """Why run `stamp` must not be restored on this machine, or None.
 
     It may be when its schema is the one the installed programs ship, whichever release
-    took it, or when the release that took it is the release installed: the way back from a
-    failed upgrade, whose version file still names the release it came from, while the
-    programs in place may be the new release's. ⛔ NOT A RUN TAKEN WHILE A FAILED UPGRADE
+    took it, or when the release that took it is the release installed: the version file of
+    a failed upgrade still names the release it came from, while the programs in place may
+    be the new release's. And always when it is `way_back`, the run that upgrade holds: a
+    first install that never finished names no release, on the machine or in its runs. ⛔ NOT A RUN TAKEN WHILE A FAILED UPGRADE
     HELD COLLECTION: its database already holds that upgrade's migrations, ahead of the
     release the version file names."""
     release, migrations, held = manifest.get("release"), manifest["migrations"], manifest.get("upgrade_held")
-    if migrations == shipped:
+    if migrations == shipped or stamp == way_back:
         return None
     if held:
         return (f"run {stamp} was taken while a failed upgrade held run {held} as its way back: its "
@@ -166,9 +191,12 @@ class Paths:
     fetch: Path = render.DEFAULT_STATE_DIR
     status: Path = field(default=status.STATUS)
     held: Path = HELD
-    upgrade_paused: Path = UPGRADE_PAUSED
     version: Path = VERSION
     schema: Path = schema.DEFAULT_DIR      # the migrations the installed programs ship
+
+    @property
+    def paused(self):
+        return self.status.parent / PAUSED
 
 
 def read_settings(path=CONF):
@@ -330,10 +358,22 @@ def _last(done):
     return lines[-1] if lines else "no message"
 
 
+NO_COPY = "none configured"   # what the status says of the store copy when there is none
+
+
 def store_copy(command, stamp, run=subprocess.run):
-    """The operator's command, as root in a transient unit of its own; returns its exit."""
-    argv = ["systemd-run", "--wait", "--pipe", "--quiet", "--collect",
+    """The operator's command, as root in a transient unit of its own; returns its exit.
+
+    ⛔ Every `$` in it is the shell's: systemd expands a `${name}` in a unit's command from
+    the unit's own environment first, so a copy into `/copies/${day}/` went to `/copies//`
+    and was reported a success.
+
+    ⛔ Not without the store's disk, which a boot goes on without: a copy that
+    deletes what the source no longer has would empty the operator's copy too.
+    """
+    argv = ["systemd-run", "--wait", "--pipe", "--quiet", "--collect", "--expand-environment=no",
             f"--unit={STORE_COPY_UNIT}", "--description=Maildivvy: the operator's store copy",
+            f"--property=RequiresMountsFor={store.STORE_ROOT}",
             f"--setenv=MAILDIVVY_BACKUP_STAMP={stamp}", "--", "/bin/sh", "-c", command]
     try:
         return run(argv, stdin=subprocess.DEVNULL).returncode
@@ -368,17 +408,12 @@ class Backup:
         self.sleep = sleep
         self.say = say
 
-    @property
-    def paused_record(self):
-        """What the pause stopped, beside the status: the unit's ExecStopPost resumes from it
-        when a run is killed inside the pause."""
-        return self.paths.status.parent / PAUSED
-
     # --- the two acts, each returning the program's exit code -----------------------------------
 
     def take(self):
         try:
             with self._locked():
+                stop_abandoned_copy(self.systemd, self.say)
                 return self._take()
         except Exception as err:  # noqa: BLE001 - one line for the operator, and exit 1
             self.say(f"maildivvy-backup: {err}")
@@ -387,6 +422,7 @@ class Backup:
     def restore(self, stamp):
         try:
             with self._locked():
+                stop_abandoned_copy(self.systemd, self.say)
                 self._restore(stamp)
             return 0
         except Exception as err:  # noqa: BLE001 - one line for the operator, and exit 1
@@ -396,15 +432,15 @@ class Backup:
     # --- a run --------------------------------------------------------------------------------
 
     def _take(self):
-        refused = unfinished_restore(self.paused_record)
+        refused = unfinished_restore(self.paths.paused)
         if refused:
             raise BackupError(refused)
         backups = self.paths.backups
         for name in os.listdir(backups):   # what a run that was killed left
             if name.startswith(".") and name.endswith(".partial"):
                 shutil.rmtree(backups / name)
-        with pause.paused(self.systemd, self.sleep, self.say, record=self.paused_record,
-                          owner={"by": "backup"}, keep=self._handed_to_upgrade):
+        with pause.paused(self.systemd, self.sleep, self.say, self.paths.paused, {"by": "backup"},
+                          writers=self.paths.fetch):
             # the run's name is the moment of the dump, after any wait for a run going
             moment = self.now()
             stamp = archive.stamp_of(moment)
@@ -421,30 +457,18 @@ class Backup:
                     shutil.rmtree(partial)
             self.say(f"backup {stamp}: {held['tables']} tables, {held['rows']} rows, "
                      f"{held['state_entries']} fetch state entries")
-            self._retain()
+            # ⛔ Before the copy, not only after it: a run ended in its copy, by its unit's
+            # timeout, a kill or the power, left the status naming the run before.
+            self._write_status(held, status.UNFINISHED if self.settings.store_copy else NO_COPY, moment)
+            self._retain(moment)
             copied = self._copy_store(stamp)
-            # health names the restore point from it: the runs are root's alone
-            status.write(self.paths.status, {**held, "store_copy": copied, "newest_store_copied":
-                                             archive.newest_paired(self.paths.backups)})
-        return 0 if copied in ("ok", "none configured") else 1
+            self._write_status(held, copied, moment)
+        return 0 if copied in ("ok", NO_COPY) else 1
 
-    def _handed_to_upgrade(self):
-        """While an upgrade's pause is recorded, the timers are the upgrade's to start: this
-        run starts none, and leaves what it stopped recorded as a backup's, which the
-        upgrade that finishes, or a later run, starts. A run that stopped none (the upgrade's
-        own backup: the upgrade had stopped them all) hands nothing over and leaves no
-        record: one naming no timer would still read as a pause to whatever finds it."""
-        if not self.paths.upgrade_paused.exists():
-            return False
-        self.say(f"an upgrade's pause holds collection ({self.paths.upgrade_paused}): "
-                 "it starts the timers, this run none")
-        stopped = pause.read_record(self.paused_record)
-        # ⛔ Made a backup's first, and removed only as one: a restore's record that could not
-        # be replaced (this run never began its pause) keeps refusing until it is run again.
-        pause.write_record(self.paused_record, stopped, {"by": "backup"})
-        if not stopped:
-            self.paused_record.unlink()
-        return True
+    def _write_status(self, held, copied, moment):
+        # health names the restore point from it: the runs are root's alone
+        status.write(self.paths.status, {**held, "store_copy": copied, "newest_store_copied":
+                                         archive.newest_paired(self.paths.backups, moment)})
 
     def _dump_and_state(self, partial, stamp, moment):
         dump = partial / archive.DUMP
@@ -473,20 +497,27 @@ class Backup:
         manifest = partial / archive.MANIFEST
         fd = os.open(manifest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as handle:
-            json.dump({**held, **written_by, "rows_per_table": expected}, handle, indent=2,
-                      sort_keys=True)
+            json.dump({**held, **written_by, "rows_per_table": expected,
+                       "sha256": archive.digests(partial)}, handle, indent=2, sort_keys=True)
             handle.write("\n")
         for name in (archive.DUMP, archive.STATE, archive.MANIFEST):
             _fsync(partial / name)
         _fsync(partial)
         return held
 
-    def _retain(self):
+    def _retain(self, moment):
+        """The runs are ordered as of `moment`, this run's own: read again here, a clock set
+        back meanwhile would make this very run the oldest."""
         held = held_stamp(self.paths.held)
         if held and (self.paths.backups / held).is_dir():
             self.say(f"kept {held} beside the count: a failed upgrade holds it as its way back")
-        paired = archive.newest_paired(self.paths.backups)
-        for name in archive.beyond_keep(os.listdir(self.paths.backups), self.settings.keep, held=held):
+        for name in archive.complete_runs(os.listdir(self.paths.backups)):
+            if archive.dated_ahead(name, moment):
+                self.say(f"{name} is dated ahead of the clock, which was wrong when it was taken or is "
+                         "wrong now: it counts as the oldest run, and is restored only if you name it")
+        paired = archive.newest_paired(self.paths.backups, moment)
+        for name in archive.beyond_keep(os.listdir(self.paths.backups), self.settings.keep, moment,
+                                        held=held):
             if name == paired:
                 self.say(f"kept {paired} beside the count: the newest run with a store copy")
                 continue
@@ -495,7 +526,7 @@ class Backup:
 
     def _copy_store(self, stamp):
         if not self.settings.store_copy:
-            return "none configured"
+            return NO_COPY
         code = self.store_copy(self.settings.store_copy, stamp)
         if code != 0:
             self.say(f"maildivvy-backup: the store copy exited {code}; the dump {stamp} is "
@@ -521,46 +552,66 @@ class Backup:
                      "from before 0.3.0): restore it only on the release that took it")
         else:
             refused = not_restorable(stamp, manifest, installed_release(self.paths.version),
-                                     [m.version for m in schema.migrations(self.paths.schema)])
+                                     [m.version for m in schema.migrations(self.paths.schema)],
+                                     held_stamp(self.paths.held))
             if refused:
                 raise BackupError(refused)
+        damaged = archive.damage(taken, manifest)
+        if damaged:
+            raise BackupError(f"run {stamp} is damaged, and nothing was changed: " + "; ".join(damaged)
+                              + ". Copy it back again, or restore another run")
         live = self.paths.fetch
         staging = live.parent / f".{live.name}.restore"
         previous = live.parent / f".{live.name}.previous"   # the live state, until the commit
-        torn = False   # the state is the run's, the database may not be: collection stays stopped
+        # The run the live fetch state is of, while the database may not be: collection stays
+        # paused. ⛔ An earlier restore that did not complete left it so, and only one that
+        # commits ends it: a second one that fails early, on a full disk or a database that
+        # is down, changed nothing, and would start collection on the first one's torn state.
+        earlier = torn = (pause.read(self.paths.paused)["stamp"]
+                          if unfinished_restore(self.paths.paused) else None)
         try:
             for leftover in (staging, previous):
                 if leftover.exists():
                     shutil.rmtree(leftover)
-            with pause.paused(self.systemd, self.sleep, self.say, record=self.paused_record,
-                              owner={"by": "restore", "stamp": stamp},
-                              keep=lambda: torn or self._handed_to_upgrade()):
+            with pause.paused(self.systemd, self.sleep, self.say, self.paths.paused,
+                              {"by": "restore", "stamp": stamp}, keep=lambda: self._left_torn(torn),
+                              writers=self.paths.fetch):
                 staged = archive.extract_state(taken / archive.STATE, staging)
                 problems = archive.state_problems(archive.tar_entries(taken / archive.STATE),
                                                   archive.state_entries(staged))
                 if problems:
                     raise BackupError("the state did not unpack as taken: " + "; ".join(problems))
-                torn = True
+                torn = stamp
                 self._swap_state(staged, live, previous)
                 try:
                     self.database.restore(taken / archive.DUMP)
                 except NotRestored:
                     self._swap_state(previous, live, staged)
-                    torn = False
+                    torn = earlier
                     raise
-                torn = False
+                torn = None
                 self.say(f"restored {stamp}: the database and the fetch state")
         except Exception as err:
             if torn:
                 raise BackupError(
-                    f"{err}; the fetch state is {stamp}'s and the database may not be: "
-                    f"collection is left stopped until `maildivvy-backup --restore {stamp}` "
+                    f"{err}; the fetch state is {torn}'s and the database may not be: "
+                    f"collection is left paused until `maildivvy-backup --restore {torn}` "
                     "is run again") from err
             raise
         finally:
             for leftover in (staging, previous):
                 if leftover.exists():
                     shutil.rmtree(leftover)
+
+    def _left_torn(self, of):
+        """Whether collection stays paused, on the state of run `of`; the record then names
+        that run, whichever this restore was asked for. On a disk too full to write it again
+        it names the other run, whose restore ends the hold as well."""
+        found = pause.read(self.paths.paused)
+        if of and found and found.get("stamp") != of:
+            with contextlib.suppress(OSError):
+                pause.write_record(self.paths.paused, {"by": "restore", "stamp": of})
+        return of is not None
 
     @staticmethod
     def _swap_state(incoming, live, aside):
@@ -587,10 +638,13 @@ class Backup:
     # --- one at a time ------------------------------------------------------------------------
 
     def _locked(self):
-        return _Lock(self.paths.backups / LOCK)
+        return Lock(self.paths.backups / LOCK)
 
 
-class _Lock:
+class Lock:
+    """One backup or restore at a time, and nobody else ends its pause: taken
+    without waiting, `Running` when another holds it. The kernel drops a killed run's."""
+
     def __init__(self, path):
         self.path = path
 
@@ -600,12 +654,15 @@ class _Lock:
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(self.fd)
-            raise BackupError("another maildivvy-backup is running") from None
+            raise Running("another maildivvy-backup is running") from None
         return self
 
     def __exit__(self, *exc):
         os.close(self.fd)
         return False
+
+
+STOPS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
 
 
 class Terminated(Exception):
@@ -614,15 +671,21 @@ class Terminated(Exception):
 
 
 def _terminated(signum, frame):
+    # ⛔ One is enough. A terminal that closes sends two or three, milliseconds apart, and a
+    # second ended what the first unwinds: the stop of the store copy, or a restore's way back.
+    for told in STOPS:
+        signal.signal(told, signal.SIG_IGN)
     raise Terminated(f"told to stop (signal {signum})")
 
 
 def stop_on_signals():
     """⛔ SIGHUP AND SIGINT TOO. A run from a shell has no unit's ExecStopPost behind it,
     and SIGHUP's default ends the process without its `finally`: an SSH session that
-    dropped would leave collection stopped until the next run read the record."""
-    for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
-        signal.signal(signum, _terminated)
+    dropped would leave collection paused until the next run ended it. One ignored from the
+    start stays so: `nohup` asks for a run that outlives its session by exactly that."""
+    for signum in STOPS:
+        if signal.getsignal(signum) != signal.SIG_IGN:
+            signal.signal(signum, _terminated)
 
 
 def parser():
@@ -630,8 +693,8 @@ def parser():
     p.add_argument("--conf", type=Path, default=CONF, help="the settings file")
     p.add_argument("--restore", metavar="STAMP", help="restore this run instead of taking one")
     p.add_argument("--resume", action="store_true",
-                   help="start the timers a run that was stopped inside its pause left stopped "
-                        "(the unit's ExecStopPost)")
+                   help="end the pause a run that was killed inside it left behind (the unit's "
+                        "ExecStopPost)")
     return p
 
 
@@ -642,8 +705,8 @@ def say(line):
 def main(argv=None):
     args = parser().parse_args(argv)
     if args.resume:
-        # a run SIGKILLed, or stopped inside its own resume, never reached its `finally`
-        return resume(pause.Systemd(), Paths(), say)
+        # a run SIGKILLed, or stopped as it unwound, never removed its record
+        return resume(pause.Systemd(), Paths().backups, Paths().paused, say)
     stop_on_signals()
     try:
         settings = read_settings(args.conf)

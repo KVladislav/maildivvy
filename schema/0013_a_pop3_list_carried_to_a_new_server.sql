@@ -1,4 +1,4 @@
--- 0013: a POP3 mailbox's list of collected messages carried to its new server (`0101`).
+-- 0013: a POP3 mailbox's list of collected messages carried to its new server.
 --
 -- mpop keeps one list per host and login, so a new host or login starts from an empty
 -- one and the next fetch delivers the provider's whole mailbox again. When the person

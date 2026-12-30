@@ -10,26 +10,32 @@ dots and `+tags` are compared as entered. The scan is the design's (amended by
 ).
 """
 
+import time
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
-from maildivvy.lib import scan
+from maildivvy.lib import headers, scan
 from maildivvy.milter import decision
 from maildivvy.milter.decision import (CONTINUE, REJECT, TEMPFAIL, LookupUnavailable, Sender,
                                        decide, decide_scan)
 
 ALLOWED = "Ivan.P@example.org"
 LOGIN = "ivan@alpha"
+HASH = "{SHA512-CRYPT}$6$x$" + "x" * 85
+SET = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)   # when the person's password was set
+BEGAN = SET + timedelta(days=1)                         # and when the connection began
 
 
-def lookup_of(address=ALLOWED, outbound_unscanned="send"):
+def lookup_of(address=ALLOWED, outbound_unscanned="send", password_set_at=SET):
     """A `lookup` that answers for LOGIN alone, as the view does."""
     def lookup(login):
-        return Sender(address, outbound_unscanned) if login == LOGIN else None
+        return Sender(address, outbound_unscanned, password_set_at) if login == LOGIN else None
     return lookup
 
 
 def unreachable(_login):
-    raise LookupUnavailable("could not connect to server")
+    raise LookupUnavailable()
 
 
 def header(address, display=""):
@@ -37,7 +43,7 @@ def header(address, display=""):
 
 
 def answer(from_headers, login=LOGIN, lookup=None):
-    return decide(login, from_headers, lookup or lookup_of())
+    return decide(login, from_headers, lookup or lookup_of(), BEGAN)
 
 
 # --- the address that is allowed through -------------------------
@@ -116,6 +122,18 @@ def test_a_From_header_with_no_parseable_address_is_its_own_refusal(value):
     assert "no parseable address" in refusal.text
 
 
+def test_a_From_too_long_to_read_is_refused_at_once_and_never_cut():
+    """A group of 100 KB, about the most Postfix passes on, took the parser four seconds. Cut
+    instead, a From could bind another address than the one its readers are shown."""
+    began = time.process_time()
+    refusal = answer(["g:" + "a," * 50_000])
+    assert time.process_time() - began < 1
+    assert (refusal.action, refusal.code, refusal.dsn) == (REJECT, "550", "5.7.1")
+    assert "too long" in refusal.text
+    long = header(ALLOWED) + "," + " " * headers.SENDER_READ + "stranger@example.net"
+    assert answer([long]).action == REJECT
+
+
 @pytest.mark.parametrize("login", ["", None])
 def test_a_connection_with_no_authenticated_login_is_refused(login):
     refusal = answer([header(ALLOWED)], login=login)
@@ -136,7 +154,7 @@ def test_an_unreachable_database_is_temporary_and_never_permanent():
     # would bounce it for ever
     refusal = answer([header(ALLOWED)], lookup=unreachable)
     assert (refusal.action, refusal.code, refusal.dsn) == (TEMPFAIL, "451", "4.3.0")
-    assert "could not connect to server" in refusal.text
+    assert "cannot reach the sender directory" in refusal.text
 
 
 def test_the_lookup_is_never_reached_for_a_message_that_is_already_refused():
@@ -146,11 +164,11 @@ def test_the_lookup_is_never_reached_for_a_message_that_is_already_refused():
 
     def lookup(login):
         asked.append(login)
-        return Sender(ALLOWED, "send")
+        return Sender(ALLOWED, "send", SET)
 
-    assert decide(LOGIN, [], lookup).code == "550"
-    assert decide("", [header(ALLOWED)], lookup).code == "550"
-    assert decide(LOGIN, ["Ann Example"], lookup).code == "550"
+    assert decide(LOGIN, [], lookup, BEGAN).code == "550"
+    assert decide("", [header(ALLOWED)], lookup, BEGAN).code == "550"
+    assert decide(LOGIN, ["Ann Example"], lookup, BEGAN).code == "550"
     assert asked == []
 
 
@@ -173,13 +191,29 @@ def test_the_answer_can_only_refuse_or_continue_and_never_change_a_message():
     ("connection refused\n\tIs the server running?", "connection refused Is the server running?"),
     ("a%b@example.net may not send", "a%%b@example.net may not send"),
     ("  spaced   out  ", "spaced out"),
+    # a byte that is no UTF-8 is a surrogate here, as pymilter hands a header over
+    ("<caf\udce9@example.net>", "<caf\\xe9@example.net>"),
+    ("<caf\u00e9@example.net>", "<caf\\xc3\\xa9@example.net>"),
+    ("<a\x01b\x7f@example.net>", "<a\\x01b\\x7f@example.net>"),
 ])
 def test_a_refusals_words_are_flattened_because_the_library_will_not_carry_them(text, flat):
     # ⛔ measured: `smfi_setreply` refuses a text with a newline in it, and one with a
     # `%` in it, and pymilter then raises `milter.error: cannot set reply`. The whole
     # decision is lost and the client is told `451 4.3.0 untrapped exception`, which
-    # names nothing and turns a permanent refusal into a temporary one.
+    # names nothing and turns a permanent refusal into a temporary one. A byte that is no
+    # UTF-8 raises UnicodeEncodeError there, to the same end (measured 2026-12-24).
     assert decision.refusal("550", "5.7.1", text).text == flat
+
+
+def test_a_From_address_outside_ascii_is_refused_for_good_and_named():
+    refusal = answer(["Ann <caf\udce9@example.net>"])
+    assert (refusal.action, refusal.code, refusal.dsn) == (REJECT, "550", "5.7.1")
+    assert "<caf\\xe9@example.net>" in refusal.text and ALLOWED in refusal.text
+
+
+def test_a_refusal_is_cut_to_its_length_with_its_escapes_counted():
+    long = decision.refusal("550", "5.7.1", "\u0436" * 5000).text
+    assert len(long) <= decision.REPLY_LIMIT and long.isascii() and long.endswith("...")
 
 
 def test_a_refusal_that_runs_away_is_cut_short_rather_than_dropped():
@@ -206,7 +240,7 @@ def test_the_code_decides_whether_a_refusal_is_permanent_or_temporary():
 def test_what_is_compared_is_the_internal_login_against_the_external_address():
     # the SMTP client's generic rewrite happens after the queue; by then this
     # information is gone, which is why the check is the server's
-    sender = decide(LOGIN, [header(ALLOWED)], lookup_of()).sender
+    sender = decide(LOGIN, [header(ALLOWED)], lookup_of(), BEGAN).sender
     assert (sender.address, sender.outbound_unscanned) == (ALLOWED, "send")
     assert "@" in LOGIN and LOGIN != ALLOWED
 
@@ -247,15 +281,16 @@ def test_the_lookup_reads_one_view_and_opens_a_connection_for_each_message():
     made = []
 
     def connect():
-        made.append(FakeConnection(("Ivan.P@example.org", "refuse")))
+        made.append(FakeConnection(("Ivan.P@example.org", "refuse", SET)))
         return made[-1]
 
     lookup = decision.sender_lookup("/etc/maildivvy/milter/db.conf", connect=connect)
-    assert lookup(LOGIN) == Sender("Ivan.P@example.org", "refuse")
-    assert lookup(LOGIN) == Sender("Ivan.P@example.org", "refuse")
+    assert lookup(LOGIN) == Sender("Ivan.P@example.org", "refuse", SET)
+    assert lookup(LOGIN) == Sender("Ivan.P@example.org", "refuse", SET)
     assert len(made) == 2 and all(conn.closed for conn in made)
     [(statement, parameters)] = made[0].statements
-    assert statement == "SELECT sender, outbound_unscanned FROM milter_sender WHERE login = %s"
+    assert statement == ("SELECT sender, outbound_unscanned, password_set_at FROM milter_sender "
+                         "WHERE login = %s")
     assert parameters == (LOGIN,)
 
 
@@ -274,13 +309,15 @@ def test_a_login_the_view_does_not_carry_is_no_address():
     assert lookup("nobody@alpha") is None
 
 
-def test_a_connect_failure_and_a_query_failure_are_both_the_temporary_refusal():
+def test_a_connect_failure_and_a_query_failure_are_both_the_temporary_refusal_and_say_why_in_the_journal(capsys):
     def refusing_connect():
         raise OSError("no such file or directory")
 
     lookup = decision.sender_lookup("/etc/maildivvy/milter/db.conf", connect=refusing_connect)
-    with pytest.raises(LookupUnavailable, match="no such file"):
+    with pytest.raises(LookupUnavailable):
         lookup(LOGIN)
+    assert capsys.readouterr().err == ("maildivvy-milter: cannot reach the sender directory: "
+                                       "OSError: no such file or directory\n")
 
     class Failing(FakeConnection):
         def cursor(self):
@@ -288,9 +325,47 @@ def test_a_connect_failure_and_a_query_failure_are_both_the_temporary_refusal():
 
     broken = Failing(None)
     lookup = decision.sender_lookup("/etc/maildivvy/milter/db.conf", connect=lambda: broken)
-    with pytest.raises(LookupUnavailable, match="server closed"):
-        lookup(LOGIN)
+    refused = decide(LOGIN, [header(ALLOWED)], lookup, BEGAN)
+    # the client is told what it can act on, and nothing of the database
+    assert (refused.code, refused.text) == ("451", "cannot reach the sender directory, try again later")
+    assert "server closed the connection" in capsys.readouterr().err
     assert broken.closed  # the connection is given back even when the query raised
+
+
+# --- a password set since the connection began -------------------------------------------
+
+def test_a_connection_older_than_the_persons_password_is_told_to_sign_in_again():
+    refused = decide(LOGIN, [header(ALLOWED)], lookup_of(password_set_at=BEGAN + timedelta(seconds=1)), BEGAN)
+    # 421 and no other: it is the one answer after which Postfix ends the session
+    assert (refused.action, refused.code, refused.dsn) == (TEMPFAIL, "421", "4.7.0")
+    assert "sign in again" in refused.text
+    # before the From is looked at, so a client that has it wrong is let go too
+    stale = lookup_of(password_set_at=BEGAN + timedelta(seconds=1))
+    assert decide(LOGIN, [header("stranger@example.net")], stale, BEGAN).code == "421"
+
+
+def test_the_view_says_when_the_password_was_set_and_a_new_one_moves_it(database):
+    database.sql("""
+        WITH e AS (INSERT INTO external_mailbox (address, address_canonical, credential, pop3_host,
+                                                 smtp_host, state)
+                   VALUES (%s, 'ivanp@example.org', 'secret', 'pop.example.org', 'smtp.example.org', 'active')
+                   RETURNING id),
+             d AS (INSERT INTO domain (label, archive_password_hash, external_mailbox_id)
+                   SELECT 'alpha', %s, id FROM e RETURNING id),
+             a AS (INSERT INTO account (login, password_hash) VALUES ('ivan', %s) RETURNING id)
+        INSERT INTO mailbox (account_id, domain_id) SELECT a.id, d.id FROM a, d""",
+                 (ALLOWED, HASH + "a", HASH + "b"))
+    lookup = decision.sender_lookup("unused", connect=lambda: database.connect("milter"))
+    began = datetime.now(timezone.utc)
+    assert decide(LOGIN, [header(ALLOWED)], lookup, began).action == CONTINUE
+
+    database.sql("UPDATE account SET comment = 'the password is as it was'")
+    assert decide(LOGIN, [header(ALLOWED)], lookup, began).action == CONTINUE
+
+    database.sql("UPDATE account SET password_hash = %s", (HASH + "c",))
+    assert decide(LOGIN, [header(ALLOWED)], lookup, began).code == "421"
+    # the next connection is the person's own again
+    assert decide(LOGIN, [header(ALLOWED)], lookup, datetime.now(timezone.utc)).action == CONTINUE
 
 
 # --- the scan at submission -----------------------------------------------------

@@ -64,15 +64,15 @@ def test_a_header_section_starts_the_file_and_ends_at_its_first_empty_line():
         assert source.header_section(head) is None, head
 
 
-def test_the_message_id_is_its_first_occurrence_unfolded_as_the_pass_stores_it():
+def test_the_message_id_is_its_first_occurrence_unfolded_as_the_pass_stores_it(tmp_path):
     section = source.header_section(
         b"message-id:\r\n  <folded@example.org>\r\nMessage-ID: <second@example.org>\r\n")
     assert source.first_value(section, "Message-ID") == "<folded@example.org>"
     assert source.first_value(section, "Date") == ""
     # a Message-ID past the ledger's bound is deduplicated in the form the ledger stores
     long = "<" + "x" * 600 + "@example.org>"
-    record = source.read(eml_corpus.write(Path(os.environ.get("TMPDIR", "/tmp")) / "eml-long",
-                                          "long.eml", eml_corpus.message(1, message_id=long)),
+    record = source.read(eml_corpus.write(tmp_path, "long.eml",
+                                          eml_corpus.message(1, message_id=long)),
                          "long.eml", INCOMING)
     assert record.message_id == messageid.stored(long) and record.message_id.startswith("sha256:")
 
@@ -283,6 +283,24 @@ def test_a_manifest_row_that_disagrees_with_its_file_or_is_malformed_refuses_tha
     assert twice[0].refused is None and "named twice" in twice[1].refused
 
 
+def test_a_manifest_row_that_goes_through_a_linked_directory_refuses_that_file(tmp_path):
+    made = eml_corpus.corpus(tmp_path / "src", n=1, refusals=False)[0]
+    outside = eml_corpus.write(tmp_path / "elsewhere", "box/1.eml", eml_corpus.message(2))
+    (tmp_path / "src" / "out").symlink_to(tmp_path / "elsewhere")
+    (tmp_path / "src" / "within").symlink_to(made.path.parent)
+    (tmp_path / "linked").symlink_to(tmp_path / "src")
+
+    def row(path, file):
+        return path, hashlib.sha256(file.read_bytes()).hexdigest(), file.stat().st_size, "", "S"
+    rows = [row("out/box/1.eml", outside), row(f"within/{made.path.name}", made.path),
+            row(made.path.relative_to(tmp_path / "src"), made.path)]
+    # the source itself may be reached through a link: it is what the operator named
+    for src in (tmp_path / "src", tmp_path / "linked"):
+        found = list(source.records(src, INCOMING, manifest(tmp_path, rows)))
+        assert [r.refused for r in found] == [
+            "under a symlinked directory, which is never followed"] * 2 + [None]
+
+
 def test_a_source_or_manifest_that_cannot_be_read_stops_the_run_before_any_file(tmp_path):
     with pytest.raises(source.SourceError, match="not a directory"):
         source.records(tmp_path / "nothing", INCOMING)
@@ -325,6 +343,26 @@ def test_a_manifest_row_whose_file_was_renamed_by_an_earlier_run_is_imported(tmp
     assert source.Seen().judge(gone) == (source.REFUSED, "the manifest names it and it is not there")
 
 
+def test_a_message_id_two_files_of_the_run_share_is_counted_apart_from_the_archives():
+    """The first is a distinct message left out, or a miss of the source's own deduplication;
+    the second is the mail collected since the address was enabled, as it should be."""
+    def file(name, message_id):
+        return source.Record(Path(name), name, sha256=name * 64, message_id=message_id)
+
+    seen = source.Seen()
+    seen.add_ids([("<live@example.org>", 9)])
+    seen.took(file("a", "<constant@example.org>"))
+    # the pass records it between two slices: it is this run's all the same
+    seen.add_ids([("<constant@example.org>", 10)])
+    assert seen.judge(file("b", "<live@example.org>")) == (source.DUPLICATE,
+                                                           "the Message-ID of message 9")
+    assert seen.judge(file("a", "<constant@example.org>"))[1] == "the same bytes as a"
+    assert seen.repeated == 0
+    assert seen.judge(file("c", "<constant@example.org>")) == (source.DUPLICATE,
+                                                               "the Message-ID of a")
+    assert seen.repeated == 1
+
+
 # --- the result ---------------------------------------------------------------------------------
 
 
@@ -342,7 +380,8 @@ def test_the_result_is_a_line_per_file_then_the_totals(tmp_path):
         f"dir/a\\tb.eml\t{'a' * 64}\timported\tflags R dropped: an archive's name carries S alone",
         "b.eml\t\trefused\tempty",
         f"c.eml\t{'c' * 64}\tduplicate\tthe Message-ID of message 9",
-        "# total 3", "# imported 1", "# duplicate 1", "# refused 1", "# held before 3",
+        "# total 3", "# imported 1", "# duplicate 1", "# duplicate of this run 0", "# refused 1",
+        "# held before 3",
         "# stopped a backup paused the machine"]
     assert all(len(line.split("\t")) == 4 for line in out.getvalue().splitlines()[:3])
 
@@ -379,7 +418,7 @@ def test_a_dry_run_reads_a_read_only_tree_and_prints_its_results(tmp_path, monke
     try:
         with monkeypatch.context() as patched:
             refuse_writes(patched)
-            run = result.Result(out)
+            run = result.Result(out, held_before=0)
             seen = source.Seen()
             for record in source.records(tmp_path / "src", INCOMING):
                 verdict = seen.judge(record)
@@ -387,13 +426,16 @@ def test_a_dry_run_reads_a_read_only_tree_and_prints_its_results(tmp_path, monke
                     seen.took(record)
                     verdict = (source.IMPORTED, "")
                 run.line(record, *verdict)
+            run.repeated = seen.repeated
             run.totals()
     finally:
         for directory in [tmp_path / "src", *(tmp_path / "src").rglob("*")]:
             if directory.is_dir() and not directory.is_symlink():
                 directory.chmod(0o755)
-    assert out.getvalue().splitlines()[-5:] == [
-        "# total 11", "# imported 6", "# duplicate 2", "# refused 3", "# held before 0"]
+    # of the two duplicates one has the bytes of another file, the other its Message-ID alone
+    assert out.getvalue().splitlines()[-6:] == [
+        "# total 11", "# imported 6", "# duplicate 2", "# duplicate of this run 1", "# refused 3",
+        "# held before 0"]
 
 
 # --- `--scan`: clamd's answers, against the stand-in daemon of `test_scan.py` -------------------

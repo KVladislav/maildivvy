@@ -22,6 +22,7 @@ from maildivvy.fetch import imap, snapshot
 from maildivvy.lib import store
 from pop3 import served
 from stubserver import make_certificate, read_log, settled_length, write_control
+from test_fetch_imap import ODD_GREETINGS
 
 USER = "alice@example.test"
 PASSWORD = "app-pass word"
@@ -421,7 +422,7 @@ class Row:
     """The pipeline's connection as a slice uses it: the row's snapshot status and stored
     password, and every statement written."""
 
-    def __init__(self, status=None, secret=PASSWORD):
+    def __init__(self, status=snapshot.ASKED, secret=PASSWORD):
         self.status, self.secret = status, secret
         self.statements = []
 
@@ -446,10 +447,10 @@ class Row:
     def written(self):
         (written,) = [params for sql, params in self.statements
                       if sql == " ".join(snapshot.SLICE_ENDS.split())]
-        status, detail, finished, paused, refused, left_out, _ = written
+        status, detail, finished, paused, refused, left_out, gone, _ = written
         assert finished == (status in ("done", "failed"))
         assert paused == (status == "paused")
-        return status, detail, refused, left_out
+        return status, detail, refused, left_out, gone
 
     def ended(self):
         """(the status, the detail) the slice left on the row."""
@@ -462,6 +463,10 @@ class Row:
     def left_out(self):
         """How many folders the slice wrote the snapshot leaves out (`snapshot_left_out`)."""
         return self.written()[3]
+
+    def gone(self):
+        """How many folders the slice wrote the provider no longer had (`gone`)."""
+        return self.written()[4]
 
 
 class Fs:
@@ -516,7 +521,7 @@ def test_a_slice_starts_a_snapshot_asked_for_takes_it_whole_and_says_done(provid
                                                                            separate):
     put(provider, "INBOX", 1, 2)
     put(provider, "Archive", 1)
-    row = Row(status=None)
+    row = Row(status=snapshot.ASKED)
     assert take(provider, taken, row, mailbox_at(provider, last=2)) == "done"
     assert row.statements[0] == (snapshot.STATUS_OF, (42,))
     assert row.statements[1] == (" ".join(snapshot.SLICE_STARTS.split()), (42,))
@@ -525,8 +530,8 @@ def test_a_slice_starts_a_snapshot_asked_for_takes_it_whole_and_says_done(provid
                                         f"{sum(len(served(body(f, u))) for f, u in (('INBOX', 1), ('INBOX', 2), ('Archive', 1)))} bytes")
     assert sorted(copied(taken)) == [(".Archive", 1), ("INBOX", 1), ("INBOX", 2)]
     assert taken.read()["server"] == {"protocol": "imap", "host": HOST, "login": USER}
-    # the request is the interface's: the slice never writes it
-    assert not any("snapshot_requested_at" in sql for sql, _ in row.statements)
+    # when it was asked for is the interface's: the slice never writes it
+    assert not any("asked_at" in sql for sql, _ in row.statements)
 
 
 def test_the_reserve_pauses_a_slice_before_the_message_that_would_take_the_store_under_it(
@@ -538,7 +543,7 @@ def test_the_reserve_pauses_a_slice_before_the_message_that_would_take_the_store
     for uid in (1, 2, 3):
         (provider.account / "INBOX" / str(uid)).write_bytes(b"x" * 400 * 1024)
     full(monkeypatch, Fs(free=400, holding=taken.home))
-    row = Row(status=None)
+    row = Row(status=snapshot.ASKED)
     assert take(provider, taken, row, mailbox_at(provider, last=3)) == "paused"
     status, detail = row.ended()
     assert "paused before the store's filesystem goes under the 20% free health warns at with " \
@@ -575,7 +580,7 @@ def test_the_reserve_counts_inodes_as_well_and_is_the_disk_layouts_warn_level(pr
     assert snapshot.short_of(Fs(free=201)(None), 20, 4096) is None   # one: 20.0%, not under it
 
     put(provider, "INBOX", 1)
-    row = Row(status=None)
+    row = Row(status=snapshot.ASKED)
     # 201 inodes free and the manifest in one: the message's file would leave 19.9%
     full(monkeypatch, Fs(inodes=201, holding=taken.home))
     assert take(provider, taken, row, mailbox_at(provider, last=1)) == "paused"
@@ -594,7 +599,7 @@ def test_a_reserve_that_cannot_be_read_pauses_and_nothing_is_asked_of_the_provid
 
     monkeypatch.setattr(settings, "read", lambda path=None: settings.Settings())
     monkeypatch.setattr(system, "disk_mode", unread)
-    row = Row(status=None)
+    row = Row(status=snapshot.ASKED)
     assert take(provider, taken, row) == "paused"
     assert "the store's reserve cannot be known: /etc/maildivvy/disks.json is absent" in row.ended()[1]
     assert read_log(provider.log_path) == []
@@ -609,7 +614,7 @@ def test_a_slice_stops_at_its_end_and_the_next_goes_on_from_there(provider, take
             return len(list(store.mailbox_files(taken.home))) >= 3
 
     monkeypatch.setattr(snapshot, "Bounds", Ending)
-    row = Row(status=None)
+    row = Row(status=snapshot.ASKED)
     assert take(provider, taken, row, mailbox_at(provider, last=3)) == "pending"
     assert row.ended()[1].endswith("; the slice's time ran out, and the next goes on")
     assert len(copied(taken)) == 3
@@ -619,8 +624,10 @@ def test_a_slice_stops_at_its_end_and_the_next_goes_on_from_there(provider, take
     assert len(fetched(provider)) == len(EXPECTED)
 
 
-def test_a_folder_gone_at_the_provider_during_the_snapshot_is_left_out_and_never_retried(
+def test_a_folder_gone_at_the_provider_during_the_snapshot_is_left_out_once_that_lasts(
         provider, taken, separate):
+    """Refused and not listed: counted as any folder that will not open is, and `gone` at
+    the OPEN_REFUSED_MAX-th slice in a row, the others taken by the first."""
     put(provider, "INBOX", 1)
     put(provider, "Archive", 1, 2)
     put(provider, "Lists", 1)
@@ -629,22 +636,96 @@ def test_a_folder_gone_at_the_provider_during_the_snapshot_is_left_out_and_never
     for path in (provider.account / "Archive").iterdir():
         path.unlink()
     (provider.account / "Archive").rmdir()   # deleted at the provider, after the start
-    row = Row(status="pending")
-    assert take(provider, taken, row) == "done"
-    status, detail = row.ended()
-    assert "gone at the provider during the snapshot: Archive" in detail
+    before = len(read_log(provider.log_path))
+    statuses = []
+    for _ in range(snapshot.OPEN_REFUSED_MAX):
+        row = Row(status=statuses[-1] if statuses else "pending")
+        statuses.append(take(provider, taken, row))
+        if len(statuses) == 1:
+            assert sorted(copied(taken)) == [(".Lists", 1), ("INBOX", 1)]
+            assert "EXAMINE Archive: " in row.ended()[1] and "gone" not in row.ended()[1]
+            assert row.gone() == 0
+    assert statuses == ["paused"] * (snapshot.OPEN_REFUSED_MAX - 1) + ["done"]
+    assert "gone at the provider during the snapshot: Archive" in row.ended()[1]
+    assert (taken.read()["left_out"], row.left_out(), row.gone()) == ([], 0, 1)
     archive = [f for f in taken.read()["folders"] if f["name"] == "Archive"][0]
     assert archive["gone"] and archive["last"] == archive["target"] == 2
     assert sorted(copied(taken)) == [(".Lists", 1), ("INBOX", 1)]
     # the next request is a new snapshot; this one is done, and asks the provider nothing more
-    examined = [r["argument"] for r in read_log(provider.log_path) if r.get("command") == "EXAMINE"]
-    assert examined.count('"Archive"') == 2   # at the start, and once to find it gone
+    examined = [r["argument"] for r in read_log(provider.log_path)[before:]
+                if r.get("command") == "EXAMINE"]
+    assert examined.count('"Archive"') == snapshot.OPEN_REFUSED_MAX
+
+
+@pytest.mark.parametrize("slices", [1, snapshot.OPEN_REFUSED_MAX - 1])
+def test_a_folder_a_provider_does_not_list_for_a_while_is_taken_when_it_is_back(
+        provider, taken, separate, slices):
+    """A mount lost at the provider: LIST answers OK without the folder, its EXAMINE is
+    refused and the INBOX opens, as for a deleted one. Back within the bound, it is taken
+    whole and nothing calls it gone (one such slice lost it for good)."""
+    put(provider, "INBOX", 1)
+    put(provider, "Shared", 1, 2)
+    with logged_in(provider) as session:
+        taken.start(session, (UIDVALIDITY, 1), snapshot.server_of(mailbox_at(provider)), never)
+    away = provider.account.parent / "away"
+    (provider.account / "Shared").rename(away)
+    for _ in range(slices):
+        row = Row(status="pending")
+        assert take(provider, taken, row) == "paused"
+        assert "EXAMINE Shared: " in row.ended()[1] and "gone" not in row.ended()[1]
+    away.rename(provider.account / "Shared")
+    row = Row(status="paused")
+    assert take(provider, taken, row) == "done"
+    assert "gone" not in row.ended()[1]
+    assert [(f["gone"], f["open_refused"]) for f in taken.read()["folders"]] == [(False, 0)] * 2
+    assert sorted(copied(taken)) == [(".Shared", 1), (".Shared", 2), ("INBOX", 1)]
+
+
+def test_an_account_that_lists_no_folder_and_opens_none_leaves_none_out_however_long(
+        provider, taken, separate):
+    """The provider cannot read the account's mail: LIST answers OK without its folders, and
+    every EXAMINE is refused, the INBOX's too, which was taken before. The account's trouble:
+    nothing is counted (one such slice ended the snapshot `done` without them)."""
+    put(provider, "Archive", 1)
+    put(provider, "Lists", 1)
+    with logged_in(provider) as session:   # the INBOX has nothing to take: not asked first
+        taken.start(session, (UIDVALIDITY, 0), snapshot.server_of(mailbox_at(provider)), never)
+    away = provider.account.parent / "away"
+    provider.account.rename(away)
+    provider.account.mkdir()
+    rescript(provider, faults=[{"command": "EXAMINE", "action": "no",
+                                "text": "[SERVERBUG] Internal error occurred."}])
+    for _ in range(snapshot.OPEN_REFUSED_MAX + 1):
+        assert take(provider, taken, Row(status="pending")) == "paused"
+    assert [(f["gone"], f["open_refused"]) for f in taken.read()["folders"]] == [(False, 0)] * 3
+    provider.account.rmdir()
+    away.rename(provider.account)
+    rescript(provider)
+    assert take(provider, taken, Row(status="paused")) == "done"
+    assert sorted(copied(taken)) == [(".Archive", 1), (".Lists", 1)]
+
+
+def test_a_folder_refused_to_the_end_with_the_list_refused_too_is_left_out_not_gone(
+        provider, taken, separate):
+    """Without a LIST nothing says that the folder was deleted, so it is one the snapshot
+    could not take: counted on the row, where health sees it."""
+    put(provider, "Archive", 1)
+    with logged_in(provider) as session:
+        taken.start(session, (UIDVALIDITY, 0), snapshot.server_of(mailbox_at(provider)), never)
+    (provider.account / "Archive").rename(provider.account.parent / "away")
+    rescript(provider, faults=[{"command": "LIST", "action": "no", "text": "busy"}])
+    for _ in range(snapshot.OPEN_REFUSED_MAX):
+        row = Row(status="pending")
+        status = take(provider, taken, row)
+    assert (status, row.left_out()) == ("done", 1)
+    (left,) = taken.read()["left_out"]
+    assert left["name"] == "Archive" and left["why"].startswith("EXAMINE Archive: ")
 
 
 def test_a_folder_gone_at_the_provider_takes_its_refused_messages_out_of_the_count(
         provider, taken, separate):
-    """They can never be asked for again: the row stops counting them, and no round spends
-    an EXAMINE and a LIST on a folder no longer there."""
+    """They can never be asked for again: once the folder is `gone` the row stops counting
+    them, and no round spends an EXAMINE on a folder no longer there."""
     put(provider, "Archive", 1, 2, 3, 4)
     rescript(provider, faults=[{"command": "UID FETCH", "uid": 2, "folder": "Archive",
                                 "action": "no"}])
@@ -663,16 +744,17 @@ def test_a_folder_gone_at_the_provider_takes_its_refused_messages_out_of_the_cou
     (provider.account / "Archive").rmdir()   # deleted at the provider, before its end
     rescript(provider)
     before = len(read_log(provider.log_path))
-    row = Row(status="pending")
-    assert take(provider, taken, row) == "done"
-    assert row.refused() == 0
+    for _ in range(snapshot.OPEN_REFUSED_MAX):
+        row = Row(status="pending")
+        status = take(provider, taken, row)
+    assert (status, row.refused()) == ("done", 0)
     assert "gone at the provider during the snapshot: Archive" in row.ended()[1]
     archive = taken.read()["folders"][1]
     assert (archive["gone"], archive["refused"], archive["cut_off"], archive["messages"]) == \
         (True, [], None, 2)
     examined = [r["argument"] for r in read_log(provider.log_path)[before:]
                 if r.get("command") == "EXAMINE"]
-    assert examined.count('"Archive"') == 1   # to find it gone, and never again
+    assert examined.count('"Archive"') == snapshot.OPEN_REFUSED_MAX   # and never again
 
 
 @pytest.mark.parametrize("fault, said", [
@@ -783,6 +865,20 @@ def test_a_folder_a_slice_opens_between_its_refusals_is_never_left_out(provider,
     assert len(copied(taken)) == snapshot.OPEN_REFUSED_MAX + 2
 
 
+@pytest.mark.parametrize("faults", ODD_GREETINGS.values(), ids=ODD_GREETINGS)
+def test_an_odd_greeting_pauses_the_slice_and_the_next_one_goes_on(provider, taken, separate,
+                                                                   faults):
+    """It failed the snapshot, which is final: the whole copy had to start again."""
+    put(provider, "INBOX", 1)
+    rescript(provider, faults=faults)
+    row = Row(status=snapshot.ASKED)
+    assert take(provider, taken, row) == "paused"
+    assert f":{provider.port}: " in row.ended()[1]
+    rescript(provider)
+    assert take(provider, taken, Row(status="paused"), mailbox_at(provider, last=1)) == "done"
+    assert sorted(copied(taken)) == [("INBOX", 1)]
+
+
 @pytest.mark.parametrize("fault", [
     {"action": "no", "text": "[UNAVAILABLE] backend down"},
     {"action": "no", "text": "Server Unavailable. 15"},
@@ -797,7 +893,7 @@ def test_a_folder_refused_at_the_start_pauses_the_slice_and_is_taken_later(
     put(provider, "Archive", 1)
     put(provider, "Private", 1)
     rescript(provider, faults=[{"command": "EXAMINE", "folder": "Archive", **fault}])
-    row = Row(status=None)
+    row = Row(status=snapshot.ASKED)
     assert take(provider, taken, row) == "paused"
     assert "EXAMINE Archive" in row.ended()[1] and "the next slice tries again" in row.ended()[1]
     assert (taken.read()["left_out"], row.left_out()) == ([], 0)
@@ -925,7 +1021,7 @@ def test_a_message_refused_with_any_code_is_passed_when_the_server_hands_over_th
     the message's own: it is passed, holds up nothing, and is asked for again later."""
     put(provider, "Archive", 1, 2, 3)
     rescript(provider, faults=[{"command": "UID FETCH", "uid": 2, "folder": "Archive", **fault}])
-    row = Row(status=None)
+    row = Row(status=snapshot.ASKED)
     assert take(provider, taken, row) == "pending"   # every folder taken, one to ask again
     assert row.refused() == 1
     assert [f["refused"] for f in taken.read()["folders"]] == [[], [2]]
@@ -941,7 +1037,7 @@ def test_a_bye_while_the_server_answers_a_message_refuses_it_and_pauses_the_slic
     put(provider, "Archive", 1, 2, 3)
     rescript(provider, faults=[{"command": "UID FETCH", "uid": 2, "folder": "Archive",
                                 "action": "bye", "text": "FETCH failed: Internal error"}])
-    row = Row(status=None)
+    row = Row(status=snapshot.ASKED)
     assert take(provider, taken, row) == "paused"
     assert "message 2: the server ended the session: FETCH failed: Internal error" in \
         row.ended()[1]
@@ -1225,7 +1321,7 @@ def test_messages_refused_one_after_another_pause_the_slice_and_cost_it_only_tho
     many = snapshot.REFUSED_IN_A_ROW + 2
     put(provider, "Archive", *range(1, many + 1))
     rescript(provider, faults=[{"command": "UID FETCH", "folder": "Archive", "action": "no"}])
-    row = Row(status=None)
+    row = Row(status=snapshot.ASKED)
     assert take(provider, taken, row) == "paused"
     assert f"{snapshot.REFUSED_IN_A_ROW} messages in a row refused" in row.ended()[1]
     archive = taken.read()["folders"][1]
@@ -1245,7 +1341,7 @@ def test_a_message_the_provider_refuses_is_passed_and_asked_for_again_by_the_nex
     put(provider, "Archive", 1, 2, 3)
     rescript(provider, faults=[{"command": "UID FETCH", "uid": 2, "folder": "Archive",
                                 "action": "no"}])
-    row = Row(status=None)
+    row = Row(status=snapshot.ASKED)
     assert take(provider, taken, row) == "pending"
     assert row.ended()[1].endswith(
         "1 message(s) the provider refused to send, not copied, asked for again 0 of 6 times; "
@@ -1299,7 +1395,7 @@ def test_a_message_that_outlasts_the_slices_hard_bound_leaves_it_pending_not_pau
     (provider.account / "INBOX" / "1").write_bytes(b"Subject: slow\n\n" + b"y" * 200 + b"\n")
     rescript(provider, faults=[{"command": "UID FETCH", "uid": 1, "action": "trickle",
                                 "delay": 0.05}])
-    row = Row(status=None)
+    row = Row(status=snapshot.ASKED)
     started = time.monotonic()
     assert take(provider, taken, row, mailbox_at(provider, last=1), seconds=1) == "pending"
     assert time.monotonic() - started < 5
@@ -1320,7 +1416,7 @@ def test_a_message_no_whole_slice_can_download_is_refused_at_its_second_cut_off(
     put(provider, "INBOX", 2)
     rescript(provider, faults=[{"command": "UID FETCH", "uid": 1, "action": "trickle",
                                 "delay": 0.05}])
-    row = Row(status=None)
+    row = Row(status=snapshot.ASKED)
     assert take(provider, taken, row, mailbox_at(provider, last=2), seconds=1) == "pending"
     inbox = taken.read()["folders"][0]
     assert (inbox["cut_off"], inbox["refused"], row.refused()) == (1, [], 0)
@@ -1346,7 +1442,7 @@ def test_a_message_that_ends_the_session_twice_in_a_row_is_refused_and_once_is_f
     put(provider, "Archive", 1, 2, 3, 4)
     rescript(provider, faults=[{"command": "UID FETCH", "folder": "Archive", "uid": 2,
                                 "action": "drop"}])
-    row = Row(status=None)
+    row = Row(status=snapshot.ASKED)
     assert take(provider, taken, row) == "paused"
     assert "UID FETCH 2: the connection failed" in row.ended()[1]
     archive = taken.read()["folders"][1]
@@ -1381,7 +1477,7 @@ def test_a_store_that_refuses_a_write_pauses_the_slice_and_the_next_goes_on(
         return write(box, uidvalidity, message)
 
     monkeypatch.setattr(snapshot, "write", refusing)
-    row = Row(status=None)
+    row = Row(status=snapshot.ASKED)
     assert take(provider, taken, row, mailbox_at(provider, last=2)) == "paused"
     assert row.ended()[1].startswith("the store refused a write: [Errno 28] No space left")
     assert row.ended()[1].endswith("the next slice tries again")
@@ -1392,7 +1488,7 @@ def test_a_store_that_refuses_a_write_pauses_the_slice_and_the_next_goes_on(
 
 def test_a_refused_login_or_an_unreachable_provider_pauses_and_a_missing_password_asks_nothing(
         provider, taken, separate):
-    row = Row(status=None, secret="not the password")
+    row = Row(status=snapshot.ASKED, secret="not the password")
     assert take(provider, taken, row) == "paused"
     assert "the next slice tries again" in row.ended()[1]
     assert "not the password" not in row.ended()[1]
@@ -1431,7 +1527,7 @@ def test_a_detail_naming_many_folders_is_cut_to_a_fetch_details_bound(provider, 
     from maildivvy.fetch import outcome
     for n in range(40):
         put(provider, f"Тест{n:02}" + "ж" * 20, 1)   # sent in UTF-8: each left out, and named
-    row = Row(status=None)
+    row = Row(status=snapshot.ASKED)
     assert take(provider, taken, row) == "done"
     assert row.left_out() == 40
     detail = row.ended()[1]
@@ -1445,7 +1541,7 @@ def test_a_new_request_starts_over_and_a_fault_of_ours_fails_the_snapshot(provid
     collection's own fault: its words may hold anything the session held."""
     put(provider, "INBOX", 1)
     (taken.home / "Maildir" / ".Old" / "cur").mkdir(parents=True)  # a snapshot no row holds
-    assert take(provider, taken, Row(status=None), mailbox_at(provider, last=1)) == "done"
+    assert take(provider, taken, Row(status=snapshot.ASKED), mailbox_at(provider, last=1)) == "done"
     assert folders(taken) == []
 
     def broken(*args):
@@ -1468,15 +1564,15 @@ def test_a_discard_removes_the_whole_snapshot_and_nothing_beside_it(taken):
 def test_the_row_keeps_since_when_its_slices_have_left_the_snapshot_paused(database):
     """What health reads to warn of a snapshot paused for longer than a day: the first slice
     that leaves it paused sets the time, the `running` of a slice between two pauses keeps
-    it, and the first that leaves it otherwise clears it; a new snapshot and a discard start
+    it, and the first that leaves it otherwise clears it; one asked for after a discard starts
     with none. Each statement as the slice and the pass run it, as the pipeline's own role,
     one transaction each."""
-    from maildivvy.fanout import requests
+    from maildivvy.fanout import provider
     rid = database.value(
         "INSERT INTO external_mailbox (address, address_canonical, protocol, pop3_host, "
-        "smtp_host, keep_at_provider, state, snapshot_requested_at) VALUES ('box@example.org', "
-        "'box@example.org', 'imap', 'imap.example.org', 'smtp.example.org', true, 'active', "
-        "now()) RETURNING id")
+        "smtp_host, keep_at_provider, state) VALUES ('box@example.org', 'box@example.org', "
+        "'imap', 'imap.example.org', 'smtp.example.org', true, 'active') RETURNING id")
+    database.snapshot(rid)
     conn = database.connect("pipeline")
 
     def run(*statements):
@@ -1484,16 +1580,16 @@ def test_the_row_keeps_since_when_its_slices_have_left_the_snapshot_paused(datab
             for sql, params in statements:
                 cur.execute(sql, params)
         conn.commit()
-        return database.one("SELECT snapshot_status, snapshot_paused_since FROM "
-                            "external_mailbox WHERE id = %s", (rid,))
+        return database.one("SELECT status, paused_since FROM external_mailbox_snapshot "
+                            "WHERE external_mailbox_id = %s", (rid,))
 
     def a_slice(status, start=snapshot.SLICE_GOES_ON, manifest=None):
         return run((start, (rid,)),
                    (snapshot.SLICE_ENDS, snapshot.ending(status, "d", manifest, rid)))
 
     def missing():
-        return database.one("SELECT snapshot_refused, snapshot_left_out FROM external_mailbox "
-                            "WHERE id = %s", (rid,))
+        return database.one("SELECT refused, left_out, gone FROM external_mailbox_snapshot "
+                            "WHERE external_mailbox_id = %s", (rid,))
 
     try:
         first = a_slice("paused", snapshot.SLICE_STARTS)[1]
@@ -1505,19 +1601,18 @@ def test_the_row_keeps_since_when_its_slices_have_left_the_snapshot_paused(datab
         again = a_slice("paused")[1]
         assert again is not None and again > first
         for ended in ("done", "failed"):
-            database.sql("UPDATE external_mailbox SET snapshot_paused_since = now() WHERE id = %s",
-                         (rid,))
+            database.snapshot(rid, "paused_since = now()")
             assert a_slice(ended) == (ended, None)
-        database.sql("UPDATE external_mailbox SET snapshot_paused_since = now() WHERE id = %s",
-                     (rid,))
-        assert a_slice("paused", snapshot.SLICE_STARTS)[1] > again        # a new snapshot's own
-        # the messages the provider refused and the folders left out: written by every
-        # slice, none for a new snapshot or a discarded one
-        short = {"folders": [{"refused": [3, 4]}], "left_out": [{"name": "Private", "why": "w"}]}
-        assert a_slice("done", manifest=short) == ("done", None) and missing() == (2, 1)
-        run((snapshot.SLICE_STARTS, (rid,)))
-        assert missing() == (None, None)
-        a_slice("done", manifest=short)
-        assert run((requests.DISCARDED, (rid,))) == (None, None) and missing() == (None, None)
+        # the messages the provider refused, the folders left out and those gone: written by
+        # every slice, none for a snapshot asked for after a discard
+        short = {"folders": [{"refused": [3, 4]}, *[{"refused": [], "gone": True}] * 3],
+                 "left_out": [{"name": "Private", "why": "w"}]}
+        assert a_slice("done", manifest=short) == ("done", None) and missing() == (2, 1, 3)
+        database.snapshot(rid, "status = 'paused', paused_since = now()")
+        assert run((provider.DISCARDED, (rid,))) is None
+        database.snapshot(rid)
+        assert run((snapshot.SLICE_STARTS, (rid,))) == ("running", None)
+        assert missing() == (None, None, None)
+        assert a_slice("paused")[1] > again        # the new snapshot's own
     finally:
         conn.close()

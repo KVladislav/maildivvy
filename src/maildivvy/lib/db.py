@@ -68,6 +68,23 @@ def libpq_environment(consumer, etc=ETC, base=None):
     return environment
 
 
+def said(err):
+    """A failure in one line a log may keep: a database's error by its message, its SQLSTATE
+    and the constraint it broke, any other by its text; each after its type.
+
+    ⛔ NEVER A DATABASE ERROR'S WHOLE TEXT: its DETAIL quotes the row ("Failing row
+    contains ..."), and a message's row holds its sender and its subject. Which message it was
+    is for the caller to say, by its folder and UID or by its file.
+    """
+    text, code = str(err), getattr(err, "pgcode", None)
+    if code:   # none means the connection's own failure, whose text quotes nothing
+        diag = getattr(err, "diag", None)
+        broke = getattr(diag, "constraint_name", None)
+        text = (f"{getattr(diag, 'message_primary', None) or 'refused by the database'} "
+                f"(SQLSTATE {code}{f', constraint {broke}' if broke else ''})")
+    return " ".join(f"{type(err).__name__}: {text}".split())
+
+
 def connect(consumer, etc=ETC, autocommit=False, settings=None):
     return connect_at(db_conf_path(consumer, etc), autocommit=autocommit, settings=settings)
 
@@ -78,14 +95,18 @@ SETTING = re.compile(r"[a-z_]+")
 SETTING_VALUE = re.compile(r"[A-Za-z0-9_.]+")
 
 
+# ⛔ Every connection of ours reads and cuts days in UTC, whatever the server's zone, which is
+# the machine's: a day a person types is the one the screens print, and the screen
+# that counts and the pipeline that delivers cut it at the same moment.
+ALWAYS = {"timezone": "UTC"}
+
+
 def startup_options(settings):
-    """libpq's `options` for server settings made at connection start, or None.
+    """libpq's `options` for server settings made at connection start.
 
     A setting given here holds for the whole session: a transaction rolled back does not
     take it away, as it would a `SET` sent on a connection that is not in autocommit.
     """
-    if not settings:
-        return None
     for name, value in settings.items():
         if not SETTING.fullmatch(name) or not SETTING_VALUE.fullmatch(str(value)):
             raise ValueError(f"not a setting this helper sends: {name}={value!r}")
@@ -106,7 +127,6 @@ def connect_at(path, autocommit=False, settings=None):
 
     import psycopg2
 
-    options = startup_options(settings)
-    conn = psycopg2.connect(**info, **({"options": options} if options else {}))
+    conn = psycopg2.connect(**info, options=startup_options({**ALWAYS, **(settings or {})}))
     conn.autocommit = autocommit
     return conn

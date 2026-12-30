@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from maildivvy.deliver import filter as delivery
 from maildivvy.deliver import notice
 from maildivvy.lib import store
 
@@ -33,6 +34,11 @@ AGENT = textwrap.dedent("""\
     calls = json.loads(record.read_text()) if record.exists() else []
     calls.append({"argv": sys.argv[1:], "body": sys.stdin.buffer.read().decode("latin-1")})
     record.write_text(json.dumps(calls))
+    if os.environ.get("MAILDIVVY_TEST_AGENT_ENDS") == "slow":
+        import time
+        time.sleep(30)
+    if os.environ.get("MAILDIVVY_TEST_AGENT_ENDS") == "killed":
+        os.kill(os.getpid(), 9)
     sys.exit(int(os.environ.get("MAILDIVVY_TEST_AGENT_EXIT", "0")))
     """)
 
@@ -131,6 +137,32 @@ def test_the_delivery_agents_refusal_is_returned_as_it_is(run, agent_exit):
     code, calls, _, _, err = run(agent_exit=agent_exit)
     assert code == agent_exit and len(calls) == 1
     assert f"exit {agent_exit}" in err
+
+
+def test_a_notice_that_cannot_be_written_for_the_agent_stays_with_postfix(run, monkeypatch):
+    monkeypatch.setattr(delivery.os, "memfd_create", lambda name: os.open("/dev/full", os.O_RDWR))
+    code, calls, _, _, err = run()
+    assert code == notice.EX_TEMPFAIL and calls == []
+    assert "No space left on device" in err
+
+
+@pytest.mark.parametrize("ends, said", [
+    ("slow", "did not finish within 1 s"),
+    ("killed", "was killed by signal 9"),
+    ("missing", "could not be run"),
+])
+def test_an_agent_that_gave_no_answer_leaves_the_notice_with_postfix(
+        run, monkeypatch, tmp_path, ends, said):
+    """pipe(8) reads the exit 1 of a program that raised, and a signal's number passed on as an
+    exit, as a refusal for good, and Postfix discards a notice it cannot deliver: the person
+    never learns that their message bounced."""
+    monkeypatch.setenv("MAILDIVVY_TEST_AGENT_ENDS", ends)
+    monkeypatch.setattr(delivery, "LDA_TIMEOUT", 1)
+    if ends == "missing":
+        (tmp_path / "delivery-agent").unlink()
+    code, calls, _, _, err = run()
+    assert code == notice.EX_TEMPFAIL and len(calls) == (ends != "missing")
+    assert said in err and f"{store.ARCHIVE}@{LABEL}" in err and err.count("\n") == 1
 
 
 def test_the_entry_point_names_the_programs_main():

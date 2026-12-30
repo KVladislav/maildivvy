@@ -116,7 +116,6 @@
     owner: root
     group: root
     mode: "0644"
-  register: maildivvy_dovecot_sieve_written
 
 # Rendered into a copy of /etc/dovecot and parsed there first: a file that does not parse
 # never reaches the live tree, where the daemon's next start would read it. The copy's
@@ -131,9 +130,12 @@
       register: maildivvy_dovecot_staging
       changed_when: false
 
+    # Without the passfile, which the check reads by no more than its name: a run killed
+    # before the copy is removed leaves it in /tmp until the next boot
     - name: Copy the live tree into it
       ansible.builtin.command:
-        argv: [cp, -a, /etc/dovecot/., "{{ maildivvy_dovecot_staging.path }}"]
+        argv: [find, /etc/dovecot, -mindepth, "1", -maxdepth, "1", "!", -name, "{{ maildivvy_dovecot_passfile | basename }}*",
+               -exec, cp, -a, -t, "{{ maildivvy_dovecot_staging.path }}", "{}", +]
       changed_when: false
 
     - name: Write the configuration into the copy
@@ -185,11 +187,15 @@
     group: root
     mode: "0755"
 
-- name: Hide the pipeline's configuration from every Dovecot process
+- name: Hide the pipeline's configuration from Dovecot, and start it only with the mail disks
   ansible.builtin.copy:
     content: |
-      # Maildivvy, install step 8. Every IMAP process runs as vmail, the pipeline's reader
-      # too; this hides the pipeline's passfile from them and from the Sent hook.
+      # Maildivvy, install step 8. A boot goes on without a mail disk, and orders nothing
+      # after it: without this Dovecot would serve every mailbox empty.
+      [Unit]
+      RequiresMountsFor={{ maildivvy_store }} {{ maildivvy_index }}
+      # Every IMAP process runs as vmail, the pipeline's reader too; this hides the
+      # pipeline's passfile from them and from the Sent hook.
       [Service]
       InaccessiblePaths={{ maildivvy_dovecot_hidden }}
     dest: "{{ maildivvy_dovecot_dropin }}"
@@ -229,6 +235,46 @@
     state: started
     enabled: true
 
+# --- the guard of the index filesystem -------------------------------------------------
+
+# After the restart above: a Dovecot still on an older configuration may be copying a whole
+# index, and the guard counts on none doing so.
+- name: Install the index guard's unit
+  ansible.builtin.template:
+    src: "{{ maildivvy_dovecot_guard }}.service.j2"
+    dest: "{{ maildivvy_dovecot_guard_unit }}"
+    owner: root
+    group: root
+    mode: "0644"
+  register: maildivvy_dovecot_guard_written
+
+- name: Read whether systemd has loaded the guard's unit as written
+  ansible.builtin.command:
+    argv: [systemctl, show, -p, NeedDaemonReload, --value, "{{ maildivvy_dovecot_guard }}"]
+  register: maildivvy_dovecot_guard_unloaded
+  changed_when: false
+
+# It holds the code it imported at start, as the milter does (ansible/library/maildivvy_stale.py)
+- name: Is the guard's unit or its code newer than the running guard?
+  maildivvy_stale:
+    unit: "{{ maildivvy_dovecot_guard }}"
+    paths: ["{{ maildivvy_dovecot_guard_unit }}", "{{ maildivvy_opt }}/bin/{{ maildivvy_dovecot_guard }}",
+            "{{ maildivvy_opt }}/lib/maildivvy/lib"]
+  register: maildivvy_dovecot_guard_stale
+
+- name: Restart the guard for a unit or code that changed
+  ansible.builtin.systemd_service:
+    name: "{{ maildivvy_dovecot_guard }}"
+    state: restarted
+    daemon_reload: "{{ maildivvy_dovecot_guard_written.changed or maildivvy_dovecot_guard_unloaded.stdout == 'yes' }}"
+  when: maildivvy_dovecot_guard_stale.stale or maildivvy_dovecot_guard_unloaded.stdout == 'yes'
+
+- name: The guard runs and starts at boot
+  ansible.builtin.systemd_service:
+    name: "{{ maildivvy_dovecot_guard }}"
+    state: started
+    enabled: true
+
 # Read from inside the unit's own namespace, as the uid IMAP runs as: a transient unit
 # given the same property would prove the property, not this unit.
 - name: Read Dovecot's master process
@@ -258,22 +304,37 @@
 # place it knows neither `imapsieve` nor `vnd.dovecot.pipe` and refuses the script
 # (`unknown Sieve capability 'imapsieve'`, rc 89). On a machine this step has already
 # run on it compiles, which is exactly the shape of fault only a from-clean run shows.
-- name: Read whether the compiled script is there
-  ansible.builtin.stat:
-    path: "{{ maildivvy_dovecot_sent_binary }}"
-  register: maildivvy_dovecot_sieve_binary
+#
+# Not "this run wrote it": a run stopped between the script and its compilation leaves a new
+# script beside an old binary, and every later run finds the script already written. So the
+# files are asked what the last proof of this step asks them; a missing binary is not newer.
+- name: Is the compiled script newer than the script itself?
+  ansible.builtin.command:
+    argv: [test, "{{ maildivvy_dovecot_sent_binary }}", -nt, "{{ maildivvy_dovecot_sent_script }}"]
+  register: maildivvy_dovecot_sieve_newer
+  changed_when: false
+  failed_when: maildivvy_dovecot_sieve_newer.rc not in [0, 1]
 
 # ⛔ Plain `sievec <script> <out>`, no flags: `-x` REPLACES the extension
 # set rather than adding to it, which loses `imapsieve`, and `-P` hid that the plugins
 # were wrong. A warning naming a setting is the fault itself, so it fails this step.
+#
+# Beside its place, and into it only once it compiled clean: sievec writes the binary when it
+# warns too, and the next run would find that one newer than the script and ask no more.
 - name: Compile it with plain sievec, so the imap process never compiles it itself
   ansible.builtin.command:
-    argv: [sievec, "{{ maildivvy_dovecot_sent_script }}", "{{ maildivvy_dovecot_sent_binary }}"]
-  when: maildivvy_dovecot_sieve_written.changed or not maildivvy_dovecot_sieve_binary.stat.exists
+    argv: [sievec, "{{ maildivvy_dovecot_sent_script }}", "{{ maildivvy_dovecot_sent_binary }}.new"]
+  when: maildivvy_dovecot_sieve_newer.rc != 0
   register: maildivvy_dovecot_sievec
   changed_when: true
   failed_when: maildivvy_dovecot_sievec.rc != 0 or
                'warning' in (maildivvy_dovecot_sievec.stdout ~ maildivvy_dovecot_sievec.stderr) | lower
+
+- name: Put the clean one in its place
+  ansible.builtin.command:
+    argv: [mv, -f, "{{ maildivvy_dovecot_sent_binary }}.new", "{{ maildivvy_dovecot_sent_binary }}"]
+  when: maildivvy_dovecot_sieve_newer.rc != 0
+  changed_when: true
 
 - name: The compiled script is readable by the mail owner, which is what runs it
   ansible.builtin.file:
@@ -321,7 +382,7 @@
   register: maildivvy_dovecot_ports
   changed_when: false
 
-# IPv4 alone, as Postfix's 465 and the interface's 443 (0049): no [::]:993.
+# IPv4 alone, as Postfix's 465 and the interface's 443: no [::]:993.
 - name: Dovecot listens on 993 alone, over IPv4 alone; 143 is closed
   ansible.builtin.assert:
     that: maildivvy_dovecot_ports.stdout_lines == ['0.0.0.0:993']

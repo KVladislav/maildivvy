@@ -116,6 +116,8 @@ RESTARTS = {
     "postfix": "Restart Postfix for the new configuration",
     "rspamd": "Start the scanner, recreating it for a changed pin or a changed override tree",
     "interface": "Restart the proxy onto the new site",
+    "postgresql": "Restart PostgreSQL for the listen addresses",
+    "ban": "Restart fail2ban, so the running daemon has these files and not the package's",
 }
 
 
@@ -207,6 +209,31 @@ def test_a_helpers_socket_is_restarted_when_its_unit_is_newer_than_it():
     assert "item.stale" in state and "is changed" not in state and "_written.changed" not in state
 
 
+def test_postgresql_loads_its_access_rules_on_every_run_before_they_are_read_back():
+    # pg_hba_file_rules is the file, not what the server loaded: no read-back can tell
+    found = role_tasks("postgresql")
+    loads = next(i for i, task in enumerate(found) if systemd(task).get("state") == "reloaded")
+    reads = next(i for i, task in enumerate(found) if "pg_hba_file_rules" in json.dumps(task))
+    writes = next(i for i, task in enumerate(found)
+                  if task.get("ansible.builtin.blockinfile", {}).get("path", "").endswith("pg_hba.conf"))
+    assert writes < loads < reads and "when" not in found[loads]
+
+
+def test_clamd_and_its_socket_are_made_again_when_the_configuration_is_newer_than_either():
+    found = role_tasks("clamav")
+    check = next(i for i, task in enumerate(found) if "maildivvy_stale" in task)
+    units = ["clamav-daemon.service", "clamav-daemon.socket"]
+    assert found[check]["loop"] == units
+    assert found[check]["maildivvy_stale"] == {"unit": "{{ item }}", "paths": ["{{ maildivvy_clamav_conf }}"]}
+    decided = f"{found[check]['register']}.results | selectattr('stale') | list | length > 0"
+    reload = next(i for i, task in enumerate(found) if systemd(task).get("daemon_reload"))
+    stop = next(i for i, task in enumerate(found) if systemd(task).get("state") == "stopped")
+    start = next(i for i, task in enumerate(found)
+                 if systemd(task).get("state") == "started" and set(task.get("loop", [])) == set(units))
+    assert check < reload < stop < start
+    assert found[reload]["when"] == found[stop]["when"] == decided and found[stop]["loop"] == units
+
+
 def test_dovecots_files_reach_the_live_tree_only_after_doveconf_parsed_them_elsewhere():
     found = role_tasks("dovecot")
     parse = next(i for i, task in enumerate(found)
@@ -217,3 +244,18 @@ def test_dovecots_files_reach_the_live_tree_only_after_doveconf_parsed_them_else
             if str(task.get(module, {}).get("dest", "")).startswith("/etc/dovecot/conf.d/")]
     assert live and min(live) > parse
     assert found[min(live)]["ansible.builtin.copy"]["remote_src"] is True
+
+
+def test_the_sent_script_is_compiled_whenever_its_binary_is_not_newer_whichever_run_wrote_it():
+    found = role_tasks("dovecot")
+    argv = [task.get("ansible.builtin.command", {}).get("argv", [""]) for task in found]
+    compiled = next(i for i, words in enumerate(argv) if words[0] == "sievec")
+    asked = [i for i, words in enumerate(argv) if words[0] == "test" and "-nt" in words]
+    # asked before the compilation, which it alone decides, and once more as the step's proof
+    assert len(asked) == 2 and asked[0] < compiled < asked[1] and argv[asked[0]] == argv[asked[1]]
+    assert found[compiled]["when"] == f"{found[asked[0]]['register']}.rc != 0"
+    assert "failed_when" not in found[asked[1]]
+    # a compilation that failed for a warning wrote its binary all the same: not where it is asked for
+    binary, written = argv[asked[0]][1], argv[compiled][-1]
+    assert written != binary and argv[compiled + 1] == ["mv", "-f", written, binary]
+    assert found[compiled + 1]["when"] == found[compiled]["when"]

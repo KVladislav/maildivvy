@@ -177,6 +177,11 @@ def test_keep_and_only_new_are_rendered_for_every_account():
     assert line_starting(text, "only_new") == "only_new on"
 
 
+def test_a_message_of_the_cap_is_collected_and_one_byte_more_is_not():
+    """mpop skips a message of `skipsize` bytes itself, not only a larger one."""
+    assert line_starting(rendered(), "skipsize") == f"skipsize {render.POP3_CAP + 1}"
+
+
 def test_a_mailbox_kept_at_the_provider_renders_keep_on_whatever_its_window():
     for window in (14, 1000000):
         assert line_starting(rendered(keep=True, window=window), "keep") == "keep on"

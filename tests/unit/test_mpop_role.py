@@ -54,6 +54,19 @@ def test_the_download_is_checked_against_the_pin_before_it_is_unpacked():
     assert names.index(download["name"]) < unpack  # get_url removes a mismatch, never leaves it to unpack
 
 
+def test_our_change_is_applied_before_the_build_and_a_binary_without_it_is_built_again():
+    tasks = yaml.safe_load((ROLE / "tasks" / "main.yml").read_text())
+    build = next(t for t in tasks if "block" in t and t["name"].startswith("Build"))
+    steps = [t.get("ansible.builtin.command") for t in build["block"]]
+    patched = next(i for i, step in enumerate(steps)
+                   if isinstance(step, dict) and step.get("argv", [])[:3] == ["patch", "-p1", "--fuzz=0"])
+    built = next(i for i, step in enumerate(steps) if isinstance(step, dict) and step.get("cmd") == "make")
+    assert patched < built
+    line = yaml.safe_load((ROLE / "vars" / "main.yml").read_text())["maildivvy_mpop_patched"]
+    assert f'+        printf("{line}\\n");' in (ROLE / "files" / "maildivvy.patch").read_text()
+    assert "maildivvy_mpop_patched not in maildivvy_mpop_installed.stdout_lines" in build["when"]
+
+
 def test_ldd_gives_every_resolved_library_and_the_loader_but_not_the_vdso():
     paths, missing = library_paths(LDD)
     assert paths == ["/usr/lib/x86_64-linux-gnu/libgnutls.so.30", "/usr/lib/x86_64-linux-gnu/libgsasl.so.18",
@@ -221,9 +234,9 @@ def test_a_build_package_something_installed_since_needs_fails_the_proof_until_i
 
 
 def test_mpop_is_installed_before_the_step_that_renders_its_configuration():
-    steps = yaml.safe_load((ROOT / "ansible" / "site.yml").read_text())[0]["tasks"]
+    [steps] = yaml.safe_load((ROOT / "ansible" / "site.yml").read_text())[0]["tasks"]
     roles = [(s["ansible.builtin.import_role"]["name"], s["ansible.builtin.import_role"].get("tasks_from"))
-             for s in steps]
+             for s in steps["block"] if "ansible.builtin.import_role" in s]
     assert roles.index(("mpop", None)) < roles.index(("programs", "units"))
 
 

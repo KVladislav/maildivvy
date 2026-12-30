@@ -46,6 +46,7 @@ from maildivvy.lib.fetchpaths import STATE_DIR as DEFAULT_STATE_DIR
 # Whitespace, the C0 controls and DEL. Everything else a provider may want to be told.
 FIELD = re.compile(r"^[^\s\x00-\x1f\x7f]+\Z")
 
+CONFIG = "mpoprc"  # the rendered configuration, in the mailbox's state directory
 DEFAULT_HOLD_BOUND = 3600  # seconds; the hold's bound, and the delivery filter's default
 
 
@@ -54,6 +55,12 @@ class RenderError(Exception):
 
 
 POP3, IMAP = "pop3", "imap"  # `external_mailbox.protocol`
+# The largest message collected over POP3, in bytes: the most the units that run a
+# fetch can hold, whatever is in it. mpop passes a larger one by, records nothing of it and
+# leaves it at the provider. ⛔ Not the 50 MiB of IMAP: one between the two is filed, withheld
+# as unscanned, as it always was. ⛔ And not more: past the unit's limit the kernel ended the
+# filter while the delivery agent read from it, and the agent filed the part it had as whole.
+POP3_CAP = 256 * 1024 * 1024
 
 
 class Mailbox(NamedTuple):
@@ -95,6 +102,7 @@ TEMPLATE = (
     'passwordeval "{bindir}/maildivvy-credential {id}"',
     "keep {keep}",
     "only_new on",
+    "skipsize {skipsize}",
     "uidls_file {state}/uidls",
     'delivery mda "{delivery}"',
 )
@@ -155,7 +163,8 @@ def delivery_argv(mailbox, bindir, hold_bound=DEFAULT_HOLD_BOUND, retrieval=Fals
 
     `retrieval`: the filter reads a message mpop is still writing, so a pipe that never
     reached it is said, and recorded. The IMAP run hands it a message it
-    already holds whole, and passes no such flag.
+    already holds whole, and passes no such flag; it adds `--bytes`, each message's own
+    size, so that one cut by the run being killed is not filed (`imap_collect.deliver`).
     """
     if mailbox.threshold is None:
         raise RenderError(
@@ -203,6 +212,7 @@ def render(mailbox, state_root=DEFAULT_STATE_DIR, bindir=DEFAULT_BINDIR,
         account=account_name(mailbox.id), host=host, port=int(mailbox.pop3_port),
         user=user, bindir=bindir, id=mailbox.id, keep=keep_of(mailbox),
         state=state_dir(state_root, mailbox.id),
+        skipsize=POP3_CAP + 1,  # mpop skips a message of this size too
         delivery=delivery_command(mailbox, bindir, hold_bound), pin=pin) + "\n"
 
 
@@ -216,7 +226,7 @@ def write_config(text, state):
     """
     state = Path(state)
     os.makedirs(state, mode=0o700, exist_ok=True)  # the mode at creation here too
-    path = state / "mpoprc"
+    path = state / CONFIG
     handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(handle, "w") as out:
         out.write(text)

@@ -34,6 +34,8 @@ CONTROL = [chr(c) for c in (*range(0x00, 0x20), 0x7F, *range(0x80, 0xA0))]
 UNICODE = [" ", " ", " ", "​", "﻿", "‮", "́", "а",
            "е", "²", "٣", "１", "․", "。", "\U0001f600", "ß",
            "İ", "K"]
+# as long as an index cannot hold: letters that do not repeat, which it cannot compress either
+LONG = "".join(random.Random(SEED).choices(string.ascii_lowercase + string.digits, k=8000))
 CRAFTED = ["", " ", "\t", "-", ".", "..", "a", "a" * 64, "a" * 65, "a" * 300, "x" * 5000,
            "0", "-1", "+5", "1e3", "1E-2", "nan", "NaN", "inf", "-inf", "0x10", "1_000",
            "1,5", "1.005", "150.004", "150.005", "0.995", " 7 ", "７", "9" * 5000,
@@ -43,7 +45,7 @@ CRAFTED = ["", " ", "\t", "-", ".", "..", "a", "a" * 64, "a" * 65, "a" * 300, "x
            "pop.1example", "localhost", "AB:" * 31 + "AB", "ab:" * 31 + "ab",
            "AB" * 32, "SHA256:" + "AB:" * 31 + "AB", "2026-02-30", "2026-W45", "20261101",
            "2026-11-01T00:00", "0000-01-01", "9999-12-31", "a\nb", "a\rb", "a\x00b",
-           "аrchive", "Kelvin"]
+           "аrchive", "Kelvin", LONG, f"{LONG}@example.org", f"a@{LONG}.org"]
 
 
 def strings(count=400, seed=SEED):

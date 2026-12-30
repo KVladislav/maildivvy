@@ -26,14 +26,14 @@ and the result does not claim meanwhile what the ledger lacks.
 from maildivvy.importer import run, source
 from maildivvy.lib import doveadm, store
 
-# The domain's rows with an archive number, the ones incoming mail is deduplicated
-# against, above the last one read.
+# The domain's received messages, the ones incoming mail is deduplicated against, above
+# the last one read.
 ARCHIVED = """
     SELECT id, message_id_header FROM message
-     WHERE domain_id = %s AND archive_uid IS NOT NULL AND id > %s ORDER BY id
+     WHERE domain_id = %s AND state <> 'sent' AND id > %s ORDER BY id
 """
 CURSOR = "SELECT last_uid FROM pass_cursor WHERE domain_id = %s AND mailbox = 'INBOX'"
-# Of the imported names the pass passed, those a row holds, by base name (`0100`).
+# Of the imported names the pass passed, those a row holds, by base name.
 RECORDED = """
     SELECT archive_base FROM message
      WHERE domain_id = %s AND state = 'delivered' AND archive_base = ANY(%s)

@@ -17,15 +17,25 @@ Three rules are behind every test in this file:
 import base64
 import email
 import email.policy
+import io
+import os
 import quopri
+import subprocess
+import sys
+import time
+import tracemalloc
+from pathlib import Path
 
 import pytest
 
 from maildivvy.deliver import marks, report
+from maildivvy.lib import headers
 
 PREFIX = report.SPAM_SUBJECT_PREFIX.encode("ascii")
 NOTICE = "-- marked as spam --\n"
 NOTICE_HTML = "<div>marked as spam</div>\n"
+
+SRC = Path(marks.__file__).parents[2]
 
 PLAIN = (b"From: someone@example.org\r\n"
          b"Subject: an ordinary message\r\n"
@@ -224,12 +234,60 @@ def test_an_encoded_word_subject_keeps_its_raw_encoding_behind_a_plain_prefix():
     assert parse(out)["Subject"] == "[spam] téléphone"  # and it still decodes
 
 
+@pytest.mark.parametrize("last", [b"Subject: x\n", b"X-Last: x\n"], ids=["marked", "added"])
+def test_marking_the_subject_takes_no_more_for_a_header_of_very_short_lines(last):
+    """A list of its lines took 136 bytes for each: 68 times a header of lines of one letter."""
+    raw = b"a\n" * 500_000 + last + b"\nbody\n"
+    tracemalloc.start()
+    try:
+        marked = marks.mark_subject(raw, b"[SPAM] ")
+        assert tracemalloc.get_traced_memory()[1] < 4 * len(raw)
+    finally:
+        tracemalloc.stop()
+    assert len(marked) - len(raw) in (len(b"[SPAM] "), len(b"Subject: [SPAM]\n"))
+
+
 def test_a_message_with_no_subject_gains_one_without_a_trailing_space():
     raw = b"From: someone@example.org\r\nTo: nobody@example.org\r\n\r\nbody\r\n"
     out = marks.mark_subject(raw, PREFIX)
     assert b"Subject: [spam]\r\n\r\nbody\r\n" in out
     assert not out.count(b"[spam] ")  # the prefix's trailing space belongs to a value
     assert out.endswith(b"\r\nbody\r\n")
+
+
+@pytest.mark.parametrize("raw", [b"From: someone@example.org\r\n\r\nbody\r\n", b"\r\nbody\r\n"])
+def test_a_message_of_one_header_or_none_keeps_its_own_line_end(raw):
+    """Its header block holds no line end to read, and the mark, the notice and the filter's
+    block were written with bare line feeds."""
+    marked, detail = marks.mark_spam(raw, 9.0, 8.0)
+    assert detail is None
+    out = marks.insert_headers(marked, [(marks.SPAM_MARK_HEADER, "yes")])
+    assert out.count(b"\n") == out.count(b"\r\n") and out.endswith(b"body\r\n")
+
+
+HEAD = b"From: someone@example.org\r\n"
+
+
+@pytest.mark.parametrize("raw, shown", [
+    # spaces before the colon: every reader takes it for the Subject
+    (HEAD + b"Subject : cheap pills\r\n\r\nbody\r\n", "[spam] cheap pills"),
+    (HEAD + b"Subject\t: cheap pills\r\n\r\nbody\r\n", "[spam] cheap pills"),
+    # a bare CR ends no line: the first took the mark, and the second was shown without it
+    (HEAD + b"X-Note: a\rSubject: decoy\r\nSubject: cheap pills\r\n\r\nbody\r\n",
+     "[spam] cheap pills"),
+    # the two line ends around the blank line differ
+    (HEAD + b"X-Note: a\n\r\nSubject: in the body\r\n\r\nbody\r\n", "[spam]"),
+    # it begins with its blank line, and so has no header at all
+    (b"\r\nSubject: in the body\r\n\r\nbody\r\n", "[spam]"),
+    (b"\nSubject: in the body\n\nbody\n", "[spam]"),
+    # headers alone, the last of them ended or not
+    (HEAD, "[spam]"), (HEAD.rstrip(), "[spam]"), (b"", "[spam]"),
+])
+def test_the_mark_is_in_the_subject_a_reader_is_shown_however_the_header_is_written(raw, shown):
+    marked = marks.mark_subject(raw, PREFIX)
+    section = headers.section(io.BytesIO(marked))
+    assert headers.first_occurrence(headers.value(section, "subject")) == shown
+    assert marked.count(PREFIX.strip()) == 1
 
 
 # --- the body notice: per text leaf, in its own charset and encoding --------------
@@ -283,6 +341,26 @@ def test_a_base64_leaf_comes_back_base64_and_decodes_to_notice_then_original():
     assert b"Content-Transfer-Encoding: base64\r\n" in out  # never rewritten
     leaf = parse(out)
     assert leaf.get_payload(decode=True) == NOTICE.encode() + b"the original words\r\n"
+
+
+@pytest.mark.parametrize("encoded, declined", [
+    (b"dGhlIG9yaWdpbmFsIHdvcmQ=\r\n-- \r\na list's footer\r\n", True),
+    (b"dGhlIG9yaWdpbmFsIHdvcmRz\r\n____\r\nfooter\r\n", True),
+    (b"dGhlIG9yaWdpbmFsIHdvc\r\n", True),          # cut inside a group: nothing decodes it
+    (b"dGhlIG9yaWdpbmFsIHdvcmQ\r\n", False),       # its padding alone is missing
+], ids=["footer after padding", "footer", "cut", "no padding"])
+def test_a_base64_leaf_that_does_not_decode_whole_is_left_as_it_is(encoded, declined):
+    """The library hands the undecoded text back, or half of it: written under the notice, a
+    reader saw base64 where the message had been."""
+    raw = (b"From: a@example.org\r\nSubject: b64\r\n"
+           b"Content-Type: text/plain; charset=us-ascii\r\n"
+           b"Content-Transfer-Encoding: base64\r\n\r\n" + encoded)
+    out, detail = marked_body(raw)
+    if declined:
+        assert out == raw and detail == marks.DEFECTS
+    else:
+        assert detail is None
+        assert parse(out).get_payload(decode=True) == NOTICE.encode() + b"the original word"
 
 
 def test_a_quoted_printable_leaf_comes_back_quoted_printable():
@@ -355,6 +433,45 @@ def test_a_parse_fault_declines_and_returns_the_bytes_as_they_arrived(monkeypatc
     out, detail = marked_body(PLAIN)
     assert out == PLAIN
     assert detail.startswith(marks.PARSE_FAILED) and "RuntimeError" in detail
+
+
+def test_a_header_the_parser_is_quadratic_on_declines_in_time_with_the_subject_marked(monkeypatch):
+    """A `Content-Type` of 30,000 semicolons took the parser 24 s and the time grows with the
+    square of them: the filter was killed on such a message at every run, and nothing behind
+    it was collected."""
+    monkeypatch.setattr(marks, "PARSE_BOUND", 0.3)
+    raw = PLAIN.replace(b"Content-Type: text/plain", b"Content-Type: text/plain" + b";" * 240_000)
+    assert raw != PLAIN
+    began = time.monotonic()
+    out, detail = marks.mark_spam(raw, 9.0, 8.0)
+    assert time.monotonic() - began < 20
+    assert detail == f"{marks.PARSE_FAILED}: not done in 0.3 s"
+    assert out == raw.replace(b"Subject: ", b"Subject: [spam] ", 1)
+
+
+DECLINING = """
+import sys
+from maildivvy.deliver import marks
+marks.PARSE_MEMORY = 16 * 1024 * 1024
+raw = sys.stdin.buffer.read()
+out, detail = marks.mark_spam(raw, 9.0, 8.0)
+assert out == raw.replace(b"Subject: ", b"Subject: [spam] ", 1)
+print(detail)
+"""
+
+
+@pytest.mark.parametrize("raw", [
+    PLAIN + b"\r\n" * 1_000_000,
+    b'Subject: s\r\nContent-Type: multipart/mixed; boundary="b"\r\n\r\n'
+    + b"--b\r\n\r\nx\r\n" * 100_000 + b"--b--\r\n",
+], ids=["empty lines", "small parts"])
+def test_a_message_whose_parse_takes_too_much_memory_declines_with_the_subject_marked(raw):
+    """Its size says little: 2 MiB of parts of one letter took 744 MiB, 372 times their size.
+    In a process of its own, as the filter is: what this one has freed would be used first."""
+    done = subprocess.run([sys.executable, "-c", DECLINING], input=raw, capture_output=True,
+                          env={**os.environ, "PYTHONPATH": str(SRC)})
+    assert done.returncode == 0, done.stderr.decode()
+    assert done.stdout.decode().startswith(marks.PARSE_FAILED) and b"emory" in done.stdout
 
 
 def test_an_unequal_round_trip_declines():

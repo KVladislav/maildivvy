@@ -25,30 +25,7 @@
 # ⛔ NO GROUP FOR THE KEY: nginx's master reads the pair as root when it loads
 # the configuration, and its workers, which run as the proxy's user, never open it. So
 # the proxy's user is not put in `ssl-cert`, and the interface's user joins nothing at all
-# (read in the direction of). A machine an earlier version installed
-# has the proxy's user there; it leaves, and the proxy is restarted below while any of its
-# workers still holds the group, which a running one keeps from its start - read
-# from the processes, not from this run, so a run stopped between the two is finished by
-# the next.
-- name: Read who is in ssl-cert
-  ansible.builtin.command:
-    argv: [getent, group, ssl-cert]
-  register: maildivvy_interface_ssl_cert
-  changed_when: false
-
-- name: The account the proxy runs as leaves ssl-cert, which an earlier version gave it
-  ansible.builtin.command:
-    argv: [gpasswd, -d, "{{ maildivvy_interface_proxy_user }}", ssl-cert]
-  when: maildivvy_interface_proxy_user in maildivvy_interface_ssl_cert.stdout.split(':')[3].split(',')
-  changed_when: true
-
-# `ps` exits 1 when the account runs nothing
-- name: Read the groups the proxy's workers hold
-  ansible.builtin.command:
-    argv: [ps, -u, "{{ maildivvy_interface_proxy_user }}", -o, supgrp=]
-  register: maildivvy_interface_proxy_running_groups
-  changed_when: false
-  failed_when: maildivvy_interface_proxy_running_groups.rc not in [0, 1]
+# (read in the direction of).
 
 # --- the interface's socket directory, at every boot --------------------------
 
@@ -210,7 +187,6 @@
     name: "{{ maildivvy_interface_proxy_unit }}"
     state: restarted
   when: maildivvy_interface_proxy_stale.stale
-    or 'ssl-cert' in maildivvy_interface_proxy_running_groups.stdout | regex_findall('[^,\\s]+')
 
 # --- the step's own proofs ------------------------------------------------------------------
 

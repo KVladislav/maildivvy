@@ -33,7 +33,7 @@ from maildivvy.admin import validate
 # ⚠️ THE NAMES ARE THIS PRODUCT'S, NOT THE SOURCE'S. Every act that touches the mail
 # store is a request the pipeline performs, and the pipeline writes the
 # row when it performs it, in the administrator's name and against the request
-# (`fanout/requests.py`). So an act's name here is its REQUEST KIND, and the
+# (`fanout/handling.py`). So an act's name here is its REQUEST KIND, and the
 # source's `release_message`, `run_top_up`, `run_refetch`, `deliver_one_message`,
 # `transfer_mailbox` and `delete_real_mailbox` are `release`, `top_up`,
 # `refetch`, `deliver_one`, `transfer` and `delete_external_mailbox` here. A unit test
@@ -53,7 +53,7 @@ PIPELINE_ACTS = (
     "create_domain", "create_mailbox", "connect", "top_up", "deliver_one", "release",
     "delete_account", "delete_mailbox", "delete_external_mailbox", "delete_domain",
     "transfer", "refetch", "test_credential", "activate_external_mailbox", "discard_snapshot",
-    "carry_uid_list",
+    "carry_uid_list", "close_sessions",
 )
 # Written by the fetch runner, whose actor is the fetcher itself: the bounded retry's two,
 # the IMAP mark an activation's check set or reset, and a message passed over the
@@ -89,13 +89,16 @@ SELECT a.id, a.at, a.actor, a.action, a.target, a.detail, a.break_glass, a.reque
        r.state AS request_state, r.result AS request_result
   FROM audit a
   LEFT JOIN request r ON r.id = a.request_id
- WHERE a.actor = COALESCE(%s, a.actor)
-   AND a.action = COALESCE(%s, a.action)
-   AND a.target IS NOT DISTINCT FROM COALESCE(%s, a.target)
-   AND a.at >= COALESCE(%s::date, '-infinity')
-   AND a.at < COALESCE(%s::date + interval '1 day', 'infinity')
+ WHERE a.actor = COALESCE(%(who)s, a.actor)
+   AND a.action = COALESCE(%(action)s, a.action)
+   AND a.target IS NOT DISTINCT FROM COALESCE(%(target)s, a.target)
+   AND a.at >= COALESCE(%(since)s::date, '-infinity')
+   AND a.at < COALESCE(%(until)s::date + interval '1 day', 'infinity')
+   AND a.at <= COALESCE((SELECT o.at FROM audit o WHERE o.id = %(before)s), 'infinity')
+   AND (%(before)s IS NULL
+        OR (a.at, a.id) < (SELECT o.at, o.id FROM audit o WHERE o.id = %(before)s))
  ORDER BY a.at DESC, a.id DESC
- LIMIT %s
+ LIMIT %(limit)s
 """
 
 
@@ -185,10 +188,13 @@ def date_filter(text):
         raise validate.Refused("A date is written YYYY-MM-DD.") from None
 
 
-def rows(conn, who=None, action=None, target=None, since=None, until=None, limit=LIMIT):
-    """The journal, newest first, filtered by bound parameters alone."""
+def rows(conn, who=None, action=None, target=None, since=None, until=None, before=None,
+         limit=LIMIT):
+    """The journal, newest first, filtered by bound parameters alone; with `before`, the
+    rows older than that one."""
     with conn.cursor() as cursor:
-        cursor.execute(SELECT, (who or None, action or None, target or None,
-                                since or None, until or None, limit))
+        cursor.execute(SELECT, {"who": who or None, "action": action or None,
+                                "target": target or None, "since": since or None,
+                                "until": until or None, "before": before, "limit": limit})
         names = [column[0] for column in cursor.description]
         return [dict(zip(names, row)) for row in cursor.fetchall()]

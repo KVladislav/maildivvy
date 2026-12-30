@@ -5,7 +5,10 @@ the scanner's top band and a domain's threshold ceiling.
 The running container, its socket and its scores are proved on the test VM.
 """
 
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,6 +20,7 @@ from maildivvy.lib import scan
 ROOT = Path(__file__).resolve().parents[2]
 ROLE = ROOT / "ansible" / "roles" / "rspamd"
 SCHEMA = ROOT / "schema" / "0001_initial.sql"
+ANSIBLE_PLAYBOOK = Path(sys.executable).with_name("ansible-playbook")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
@@ -65,6 +69,53 @@ def test_the_image_is_pinned_by_a_digest_and_the_tag_it_was_read_from_is_beside_
     env = render("env.j2")
     assert env.strip().endswith(f"{d['maildivvy_rspamd_repository']}@{d['maildivvy_rspamd_digest']}")
     assert str(d["maildivvy_rspamd_tag"]) not in env.split("RSPAMD_IMAGE=")[1]
+
+
+FAKE_DOCKER = """#!/bin/sh
+echo "$*" >> "$DOCKER_LOG"
+case "$*" in
+    "image ls --all --quiet --no-trunc") printf 'sha256:i%s\\n' 1 2 3 4 5 1 ;;
+    "image inspect --format "*" sha256:i1 sha256:i2 sha256:i3 sha256:i4 sha256:i5") cat "$DOCKER_DIGESTS" ;;
+    "image rm "*oldest) echo "image is being used by running container 1" >&2; exit 1 ;;
+    "image rm "*) ;;
+    *) echo "unexpected: $*" >&2; exit 64 ;;
+esac
+"""
+
+
+@pytest.mark.skipif(not ANSIBLE_PLAYBOOK.exists(), reason="no ansible-playbook beside this python")
+@pytest.mark.parametrize("replaced, removed", [
+    ("docker.io/rspamd/rspamd@sha256:before", ["rspamd/rspamd@sha256:oldest", "rspamd/rspamd@sha256:older"]),
+    ("docker.io/rspamd/rspamd@sha256:pin", None),      # a run that repins nothing asks nothing
+    (None, None),                                      # nor does a first install
+])
+def test_a_repin_removes_the_scanners_older_images_but_the_one_it_replaced(tmp_path, replaced, removed):
+    """Every repin left the image before it on PostgreSQL's disk. The one just replaced is
+    what the way back to the release before starts, so it stays; no other image is touched,
+    and one that is still in use stops nothing."""
+    ours = [t for t in tasks() if t["name"].startswith(("Read the digests of the images", "Remove the scanner's images"))]
+    assert tasks()[-2:] == ours      # the last of the step, after its proof
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "docker").write_text(FAKE_DOCKER)
+    (tmp_path / "bin" / "docker").chmod(0o755)
+    (tmp_path / "log").write_text("")
+    (tmp_path / "digests").write_text("".join(f"{image}\n" for image in (
+        "rspamd/rspamd@sha256:pin", "rspamd/rspamd@sha256:before", "rspamd/rspamd@sha256:oldest", "",
+        "rspamd/rspamd@sha256:older", "someone/rspamd@sha256:other", "rspamd/rspamd-extra@sha256:other")))
+    pinned = {"maildivvy_rspamd_repository": "docker.io/rspamd/rspamd",
+              "maildivvy_rspamd_image": "docker.io/rspamd/rspamd@sha256:pin",
+              "maildivvy_rspamd_replaced": {"rc": 0 if replaced else 1, "stdout": replaced or ""}}
+    (tmp_path / "play.yml").write_text(yaml.safe_dump(
+        [{"hosts": "localhost", "gather_facts": False, "vars": pinned, "tasks": ours}]))
+    done = subprocess.run(
+        [str(ANSIBLE_PLAYBOOK), "-i", "localhost,", "-c", "local", "play.yml"], cwd=tmp_path, text=True,
+        capture_output=True, env={"PATH": f"{tmp_path}/bin:{os.environ['PATH']}", "HOME": str(tmp_path),
+                                  "DOCKER_LOG": f"{tmp_path}/log", "DOCKER_DIGESTS": f"{tmp_path}/digests",
+                                  "ANSIBLE_CONFIG": str(ROOT / "ansible" / "ansible.cfg")})
+    assert done.returncode == 0, done.stdout + done.stderr
+    asked = (tmp_path / "log").read_text().splitlines()
+    assert [line.removeprefix("image rm ") for line in asked if line.startswith("image rm")] == (removed or [])
+    assert bool(asked) == bool(removed)
 
 
 def test_an_unset_image_variable_is_a_refusal_rather_than_a_silent_latest():
@@ -227,7 +278,7 @@ def test_dnsbls_are_off_until_a_resolver_that_answers_them_is_chosen():
     # through a forwarding resolver every list reads "listed" (127.255.255.254)
     assert "maildivvy_rspamd_rbl_clean_probe" in task_text()
     gate = next(t for t in tasks() if t["name"].startswith("Refuse DNSBLs"))
-    assert gate["when"] == "maildivvy_rspamd_rbls | bool"
+    assert gate["when"] == ["maildivvy_rspamd_rbls | bool", "not maildivvy_mail_stopped | default(false)"]
 
 
 def test_each_module_that_would_call_out_is_off_by_name_in_its_own_file_and_read_back():
@@ -281,6 +332,15 @@ def test_the_rule_reads_the_provider_header_top_down_and_takes_the_address_from_
     body = rule.split("local function pin_sender", 1)[1]
     keep_looking = body.split("if literal then", 1)[0]
     assert "return" not in keep_looking  # a provider header with no address: keep looking below it
+    # the address is the connection's, never the HELO's, which the sender chose: read by a
+    # function of the text alone, and a header with no other stops the rule
+    assert "connection_address(written)" in keep_looking and "written:match('%[" not in body
+    assert "return false" in body.split("elseif senders_word then", 1)[1].split("\n      end\n", 1)[0]
+    # the hostname is the connection's name and the HELO the sender's word, never one for the
+    # other, and neither is made up when the header does not say
+    pinned = [line.strip() for line in body.splitlines()]
+    for given, setter in (("name", "task:set_hostname(name)"), ("helo", "task:set_helo(helo)")):
+        assert pinned[pinned.index(setter) - 1] == f"if {given} then"
     # a submission is not a delivery, and what one means is per provider
     assert "local submission = text:match" in rule
     assert "policy == JUDGE_PROVIDER" in rule and "task:set_user(" in rule

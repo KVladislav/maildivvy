@@ -14,16 +14,19 @@ recorded" check misses that one row, which can only record a sent message twice.
 """
 
 import hashlib
+import re
 
 # Characters: at four bytes each, 2048 bytes, under the index's 2704 with the domain's id.
 BOUND = 512
+HALF_A_PAIR = re.compile("[\ud800-\udfff]")
 
 
 def stored(header):
     """The header as it is up to BOUND characters, else `sha256:<hex>` of all of it; None
-    for none."""
+    for none. ⛔ Half a surrogate pair is a U+FFFD, as in a subject: the driver has no bytes
+    for one, and the message was never recorded, by the pass or by hand."""
     if not header:
         return None
     if len(header) <= BOUND:
-        return header
+        return HALF_A_PAIR.sub("\ufffd", header)
     return "sha256:" + hashlib.sha256(header.encode("utf-8", "surrogatepass")).hexdigest()

@@ -12,7 +12,8 @@ import pytest
 
 from maildivvy.fetch import state
 
-HEADER = " 2 pop.example.org ivan@example.org"
+PAIR = ("pop.example.org", "ivan@example.org")
+HEADER = " 2 " + " ".join(PAIR)
 COMMENT = ("# This file was written by mpop version 1.4.23.",
            "# Use 'mpop --help' for more information.")
 
@@ -48,12 +49,59 @@ def test_splitting_on_the_first_space_would_read_a_message_as_new():
 
 
 def test_the_identifiers_known_are_the_lines_that_are_neither_comment_nor_header(tmp_path):
-    path = uidls(tmp_path, HEADER, "abc 1757000000", "has a space 1757000001")
-    assert state.known_identifiers(path) == {"abc", "has a space"}
+    uidls(tmp_path, HEADER, "abc 1757000000", "has a space 1757000001")
+    assert state.known(tmp_path, *PAIR) == {"abc", "has a space"}
+
+
+DAY = 86400
+NOW = 1_757_000_000
+
+
+def test_what_mpop_forgot_is_put_back_with_its_first_sighting_until_its_window_has_passed(tmp_path):
+    """One empty session left mpop's list empty, and the next filed the mailbox again. What
+    mpop deleted at its window is not put back: a provider may give that identifier to
+    another message."""
+    before = [f"a {NOW - DAY}", f"has a space {NOW - 13 * DAY}", f"gone {NOW - 14 * DAY}", f"b {NOW - 9}"]
+    uidls(tmp_path, " 1 other.example.org x", f"y {NOW}", " 2 " + " ".join(PAIR), f"b {NOW - 9}", f"new {NOW}")
+    assert state.put_back(tmp_path, before, *PAIR, 14, now=NOW) == 2
+    assert state.lines_of(tmp_path, *PAIR) == [
+        f"a {NOW - DAY}", f"b {NOW - 9}", f"has a space {NOW - 13 * DAY}", f"new {NOW}"]
+    assert state.lines_of(tmp_path, "other.example.org", "x") == [f"y {NOW}"]
+    # the whole list gone, its header with it, as an empty session leaves it
+    uidls(tmp_path)
+    assert state.put_back(tmp_path, before, *PAIR, 14, now=NOW) == 3
+    assert state.known(tmp_path, *PAIR) == {"a", "b", "has a space"}
+
+
+def test_a_mailbox_kept_at_the_provider_forgets_only_past_a_bound_and_the_oldest_first(
+        tmp_path, monkeypatch):
+    before = [f"{name} {NOW - age * DAY}" for name, age in (("old", 900), ("older", 901), ("late", 1))]
+    uidls(tmp_path)
+    assert state.put_back(tmp_path, [*before, "untimed"], *PAIR, None, now=NOW) == 4
+    assert f"untimed {NOW}" in state.lines_of(tmp_path, *PAIR)   # as mpop reads such a line
+    monkeypatch.setattr(state, "KEPT_MOST", 2)
+    uidls(tmp_path)
+    assert state.put_back(tmp_path, before, *PAIR, None, now=NOW) == 2
+    assert state.known(tmp_path, *PAIR) == {"late", "old"}
+
+
+def test_a_run_that_forgot_nothing_leaves_the_file_as_mpop_wrote_it(tmp_path):
+    path = uidls(tmp_path, HEADER, f"a {NOW}", f"b {NOW}")
+    was = (path.stat().st_ino, path.read_bytes())
+    assert state.put_back(tmp_path, [f"a {NOW}"], *PAIR, 14, now=NOW) == 0
+    assert (path.stat().st_ino, path.read_bytes()) == was
+    assert state.put_back(tmp_path / "none", [], *PAIR, 14, now=NOW) == 0
+
+
+def test_what_another_servers_list_holds_is_not_known(tmp_path):
+    uidls(tmp_path, " 1 pop.old.example ivan@example.org", "old 1700000000", HEADER,
+          "abc 1757000000", "def 1757000001", " 1 pop.example.org olga@example.org", "hers 1")
+    assert state.known(tmp_path, *PAIR) == {"abc", "def"}
+    assert state.known(tmp_path, "pop.new.example", "ivan@example.org") == set()
 
 
 def test_a_state_file_that_does_not_exist_knows_nothing(tmp_path):
-    assert state.known_identifiers(tmp_path / "nothing") == set()
+    assert state.known(tmp_path, *PAIR) == set()
 
 
 # --- the listing's UIDL block -----------------------------------------------------
@@ -86,6 +134,12 @@ def test_the_list_answer_alone_yields_nothing():
 
 def test_a_second_uidl_block_replaces_the_first():
     assert state.parse_listing(LISTING + "--> UIDL\n<-- +OK\n<-- 1 zzz\n<-- .\n") == [(1, "zzz")]
+
+
+def test_the_sizes_are_the_list_blocks_and_never_an_identifier_that_is_a_number():
+    assert state.parse_sizes(LISTING) == {1: 4096, 2: 8192}
+    assert state.parse_sizes(LISTING.replace("<-- 1 abc", "<-- 1 99999999999")) == {1: 4096, 2: 8192}
+    assert state.parse_sizes(LISTING.split("--> LIST")[0]) == {}
 
 
 # --- choosing the stuck message ---------------------------------------------------
@@ -195,6 +249,17 @@ def test_a_carry_with_nothing_to_carry_writes_nothing(tmp_path):
     assert path.read_text().splitlines()[2:] == [" 1 new v", "abc 1"]
 
 
+def test_a_list_dropped_leaves_every_other_and_the_mailbox_is_new_to_its_server(tmp_path):
+    assert state.drop(tmp_path, ("h", "u")) == 0                    # no file at all
+    path = uidls(tmp_path, " 2 h u", "abc 1", "def 2", " 1 old.example.org ivan", "abc 1")
+    assert state.drop(tmp_path, ("h", "other")) == 0
+    assert state.known(tmp_path, "h", "u") == {"abc", "def"}
+    assert state.drop(tmp_path, ("h", "u")) == 2
+    assert path.read_text().splitlines() == [*COMMENT, " 1 old.example.org ivan", "abc 1"]
+    assert state.drop(tmp_path, ("old.example.org", "ivan")) == 1   # no list left: mpop's own empty file
+    assert path.read_text().splitlines() == [*COMMENT] and state.known(tmp_path, "h", "u") == set()
+
+
 def test_a_header_that_does_not_parse_is_an_error(tmp_path):
     uidls(tmp_path, " not a header", "abc 1")
     with pytest.raises(state.StateError):
@@ -211,13 +276,45 @@ def test_the_write_is_atomic_and_leaves_no_temporary_file_behind(tmp_path, monke
     assert sorted(p.name for p in tmp_path.iterdir()) == ["uidls"]
 
 
+def test_the_rename_is_on_disk_before_the_write_is_done(tmp_path, monkeypatch):
+    """The directory is fsynced after the rename: a power loss brought the old list back, and
+    its messages were fetched again."""
+    uidls(tmp_path, HEADER, "abc 1")
+    done = []
+    replace, fsync = os.replace, os.fsync
+    monkeypatch.setattr(os, "replace", lambda a, b: (done.append("rename"), replace(a, b))[1])
+    monkeypatch.setattr(os, "fsync", lambda fd: (done.append(os.readlink(f"/proc/self/fd/{fd}")),
+                                                 fsync(fd))[1])
+    state.record_skip(tmp_path, "zzz", "h", "u", now=2)
+    assert done[0].startswith(f"{tmp_path}/.uidls.") and done[1:] == ["rename", str(tmp_path)]
+
+
+@pytest.mark.parametrize("odd", [b"\x0b", b"\x0c", b"\x1c", b"\x1d", b"\x1e", b"\r",
+                                 "\x85".encode(), "\u2028".encode(), b"\xff"])
+def test_a_line_of_the_state_file_ends_at_a_newline_and_nowhere_else(tmp_path, odd):
+    """mpop reads it so; split at anything more, one identifier was two that are no message's,
+    and the file was written back with them."""
+    held = b"abc" + odd + b"def 1\n"
+    path = uidls(tmp_path, HEADER.replace("2", "1"))
+    path.write_bytes(path.read_bytes() + held)
+    assert len(state.known(tmp_path, *PAIR)) == 1
+    state.record_skip(tmp_path, "zzz", *PAIR, now=2)
+    assert path.read_bytes().endswith(f" 2 {' '.join(PAIR)}\n".encode() + held + b"zzz 2\n")
+
+
+@pytest.mark.parametrize("odd", ["\x0b", "\x0c", "\x1c", "\x85", "\u2028"])
+def test_a_line_of_the_listing_ends_at_a_newline_and_nowhere_else(odd):
+    said = f"--> UIDL\n<-- +OK\n<-- 1 abc{odd}def\n<-- .\n"
+    assert state.parse_listing(said) == [(1, f"abc{odd}def")]
+
+
 def test_the_temporary_file_is_created_0600(tmp_path, monkeypatch):
     uidls(tmp_path, HEADER, "abc 1")
     modes = []
     real = os.open
     monkeypatch.setattr(os, "open", lambda p, f, m=0o777, **k: (modes.append(m), real(p, f, m, **k))[1])
     state.record_skip(tmp_path, "zzz", "h", "u", now=2)
-    assert modes == [0o600]
+    assert modes[0] == 0o600 and (tmp_path / "uidls").stat().st_mode & 0o777 == 0o600
 
 
 def test_the_listings_copy_of_the_state_file_is_0600_and_is_removed(tmp_path):

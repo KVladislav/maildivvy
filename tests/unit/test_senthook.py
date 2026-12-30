@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -126,6 +127,17 @@ def test_a_failure_of_any_kind_below_is_an_exit_of_zero_and_one_counted_line(cap
     assert line.startswith(hook.FAILURE) and "the database fell over" in line
 
 
+def test_a_message_there_is_no_memory_to_read_is_a_counted_line_too(capsys, monkeypatch):
+    """Dovecot's own limit for the IMAP process holds for the program it starts."""
+    def read():
+        raise MemoryError
+
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=SimpleNamespace(read=read)))
+    assert hook.main(["Sent"], environ={"USER": "ivan@acme"}) == 0
+    (line,) = capsys.readouterr().err.splitlines()
+    assert line.startswith(hook.FAILURE) and "MemoryError" in line
+
+
 def test_the_counted_marker_is_the_hooks_own_name_so_a_reading_cannot_be_another_programs():
     assert hook.FAILURE.startswith(hook.PREFIX) and hook.PREFIX == "maildivvy-sent-hook"
     assert hook.FAILURE.endswith("failed:")
@@ -182,6 +194,18 @@ def test_a_folded_subject_is_unfolded_and_the_sender_is_the_pass_s_own_parse():
 def test_a_header_that_is_not_utf_8_is_read_without_raising():
     raw = message().replace(b"a sent message", b"caf\xe9 \xff\xfe")
     assert hook.read_message(raw).subject.startswith("caf")
+
+
+@pytest.mark.parametrize("line", [b"X-Note: a\rMessage-ID: <decoy@example.org>",
+                                  b"a line with no colon", b"My Header: a name with a space",
+                                  b"X-Note\0Subject: a NUL in a name"])
+def test_a_header_block_is_read_as_dovecot_reads_it(line):
+    """The `email` package ends a line at a bare CR, and the block at a line it cannot
+    read: the Message-ID looked up was then the decoy, or none, and so was the row's."""
+    read = hook.read_message(line + b"\r\n" + message())
+    assert (read.message_id, read.subject) == ("<sent-1@example.org>", "a sent message")
+    assert hook.read_message(message().replace(b"Message-ID:", b"Message-ID :")).message_id \
+        == "<sent-1@example.org>"
 
 
 # --- finding the file the client appended ---------------------------------------------------------
@@ -272,6 +296,48 @@ def test_a_storage_id_with_no_file_under_it_is_refused(monkeypatch, world):
                        root=world.root)
 
 
+@pytest.mark.parametrize("others", [[], [record(9, "1789000000.M2P2.host,S=9,W=9", size=5)]])
+def test_a_message_id_dovecots_search_does_not_match_falls_to_the_append_itself(
+        monkeypatch, world, others):
+    """An encoded word, a NUL, a bare CR in a Message-ID: Dovecot's search compares it
+    decoded and answers nothing, or another message whose own holds that text."""
+    asked = []
+
+    def fetch(login, mailbox, fields, *search):
+        asked.append(search[0])
+        return others if search[0] == "header" else [record(7, world.base, size=len(world.raw))]
+
+    monkeypatch.setattr(hook.doveadm, "fetch", fetch)
+    assert hook.source_of("ivan@acme", "acme", "ivan", world.raw, "=?utf-8?q?<e@x>?=",
+                          root=world.root) == world.sent / world.base
+    assert asked == ["header", "savedsince"]
+
+
+@pytest.mark.parametrize("letter, times, asked_by", [
+    ("x", hook.LOOKED_UP_MOST, "savedsince"), ("я", hook.LOOKED_UP_MOST // 2, "savedsince"),
+    ("x", hook.LOOKED_UP_MOST - 2, "header")])
+def test_a_message_id_no_argument_can_hold_is_found_by_the_append_itself(
+        monkeypatch, world, letter, times, asked_by):
+    """Linux refuses one argument over 128 KiB, and the hook ended in that refusal: the message
+    never reached the archive. It is counted in the bytes `doveadm` is handed."""
+    asked = []
+
+    def fetch(login, mailbox, fields, *search):
+        asked.append(search[0])
+        return [record(7, world.base, size=len(world.raw))]
+
+    monkeypatch.setattr(hook.doveadm, "fetch", fetch)
+    huge = f"<{letter * times}>"
+    assert hook.source_of("ivan@acme", "acme", "ivan", world.raw, huge,
+                          root=world.root) == world.sent / world.base
+    assert asked == [asked_by]
+    # none found: the log line says why and does not carry the identifier
+    monkeypatch.setattr(hook.doveadm, "fetch", lambda *a: [])
+    with pytest.raises(hook.Refused) as refused:
+        hook.source_of("ivan@acme", "acme", "ivan", world.raw, huge, root=world.root)
+    assert (len(str(refused.value)) < 1000) == (asked_by == "savedsince")
+
+
 # --- the archive's folder ---------------------------------------------
 
 
@@ -310,7 +376,7 @@ def test_the_hook_adds_a_name_and_never_moves_the_file(monkeypatch, world, capsy
     assert hook.FAILURE not in capsys.readouterr().err
 
 
-def test_its_row_has_no_archive_number_and_the_senders_own_copy_gets_the_delivery_row(
+def test_its_row_says_sent_and_the_senders_own_copy_gets_the_delivery_row(
         monkeypatch, world):
     monkeypatch.setattr(hook.doveadm, "fetch",
                         lambda *a, **k: [record(7, world.base, size=len(world.raw))])
@@ -319,8 +385,7 @@ def test_its_row_has_no_archive_number_and_the_senders_own_copy_gets_the_deliver
     monkeypatch.setattr(hook.db, "connect", lambda *a, **k: connection)
     hook.main(["Sent"], raw=world.raw, environ={"USER": "ivan@acme"})
 
-    # the message row carries NULL where the archive's UID would be
-    assert "archive_uid" in hook.RECORD and "NULL, 'delivered'" in hook.RECORD
+    assert "archive_base" not in hook.RECORD and "'sent'" in hook.RECORD
     recorded = [p for s, p in connection.cursor_.statements if "INSERT INTO message" in s]
     assert recorded == [(3, "<sent-1@example.org>", hook.read_message(world.raw).date,
                          "ivan@example.org", "a sent message")]
@@ -350,17 +415,54 @@ def test_a_message_id_past_the_bound_is_stored_and_looked_up_in_the_passs_own_fo
 
 
 def test_a_row_the_feed_already_recorded_does_not_stop_the_hook(monkeypatch, world):
-    """Open items § 5: the check matches only rows with NO archive number."""
-    assert "archive_uid IS NULL" in hook.RECORDED
+    """Open items § 5: the check matches only sent rows."""
+    assert "state = 'sent'" in hook.RECORDED
     monkeypatch.setattr(hook.doveadm, "fetch",
                         lambda *a, **k: [record(7, world.base, size=len(world.raw))])
     monkeypatch.setattr(hook.doveadm, "create_folder", lambda login, folder: None)
-    # the feed's copy carries an archive UID, so RECORDED does not answer it: the ledger
+    # the feed's copy is an incoming row, so RECORDED does not answer it: the ledger
     # stand-in answers None for the check and the hook writes its own row
     connection = Connection([(3,), (11,), None, (42,), None, None])
     monkeypatch.setattr(hook.db, "connect", lambda *a, **k: connection)
     assert hook.main(["Sent"], raw=world.raw, environ={"USER": "ivan@acme"}) == 0
     assert connection.committed == 1
+
+
+def test_a_second_persons_message_of_one_message_id_is_recorded_as_theirs(
+        database, monkeypatch, tmp_path):
+    """Whoever in the domain had sent that Message-ID first, a second person's own message was
+    logged as recorded already, which health does not count: no name in the archive and no
+    row, with nothing to find it by. On the real rows, as the hook's own role."""
+    hashed = "{SHA512-CRYPT}$6$x$" + "x" * 86
+    domain = database.value("INSERT INTO domain (label, archive_password_hash) VALUES ('acme', %s) "
+                            "RETURNING id", (hashed,))
+    monkeypatch.setattr(hook, "archive_folders", lambda label, account, root: store.maildir(
+        store.archive_home(label, root), f"Sent/{account}"))
+    monkeypatch.setattr(store, "mail_owner", lambda: (os.getuid(), os.getgid()))
+    outgoing, conn = hook.read_message(message()), database.connect("senthook")
+
+    def sends(who):
+        source = tmp_path / f"{who}.M1P1.host"
+        source.write_bytes(message())
+        return hook.record(conn, "acme", who, f"Sent/{who}", outgoing, source, tmp_path)
+
+    try:
+        for who in ("ivan", "olga"):
+            database.sql("INSERT INTO account (login, password_hash) VALUES (%s, %s)", (who, hashed))
+            database.sql("INSERT INTO mailbox (account_id, domain_id) SELECT id, %s FROM account "
+                         "WHERE login = %s", (domain, who))
+            assert sends(who) is not None, who
+            assert sends(who) is None, who   # the control: their own is recorded once
+            conn.rollback()
+    finally:
+        conn.close()
+    assert database.sql(
+        "SELECT a.login, m.message_id_header, m.state FROM message m "
+        "JOIN delivery d ON d.message_id = m.id JOIN mailbox b ON b.id = d.mailbox_id "
+        "JOIN account a ON a.id = b.account_id ORDER BY m.id") == [
+            (who, "<sent-1@example.org>", "sent") for who in ("ivan", "olga")]
+    assert [path.parent.parent.name for path in sorted(tmp_path.glob("acme/archive/**/new/*"))] == [
+        ".Sent.ivan", ".Sent.olga"]
 
 
 def test_a_message_already_recorded_without_an_archive_number_adds_nothing(monkeypatch, world,
@@ -440,7 +542,7 @@ def test_a_domain_or_a_mailbox_the_ledger_does_not_know_is_refused(monkeypatch, 
         assert capsys.readouterr().err.startswith(hook.FAILURE)
 
 
-def test_the_connection_is_closed_and_rolled_back_when_the_work_fails(monkeypatch, world, capsys):
+def test_the_connection_is_closed_with_nothing_committed_when_the_work_fails(monkeypatch, world, capsys):
     monkeypatch.setattr(hook.doveadm, "fetch",
                         lambda *a, **k: [record(7, world.base, size=len(world.raw))])
 
@@ -451,8 +553,41 @@ def test_the_connection_is_closed_and_rolled_back_when_the_work_fails(monkeypatc
     connection = Connection([(3,), (11,), None, (42,)])
     monkeypatch.setattr(hook.db, "connect", lambda *a, **k: connection)
     assert hook.main(["Sent"], raw=world.raw, environ={"USER": "ivan@acme"}) == 0
-    assert connection.rolled_back == 1 and connection.committed == 0 and connection.closed == 1
+    assert connection.committed == 0 and connection.closed == 1
     assert "Permission denied" in capsys.readouterr().err
+
+
+def test_a_sent_message_the_database_refuses_is_named_by_its_file_and_never_by_what_it_says(
+        database, monkeypatch, world, capsys):
+    """The hook's own line and PostgreSQL's log both held the sender and the subject: in the
+    statement, and in the DETAIL that quotes the row."""
+    hashed = "{SHA512-CRYPT}$6$x$" + "x" * 86
+    database.sql("INSERT INTO domain (label, archive_password_hash) VALUES ('acme', %s)", (hashed,))
+    database.sql("INSERT INTO account (login, password_hash) VALUES ('ivan', %s)", (hashed,))
+    database.sql("INSERT INTO mailbox (account_id, domain_id) SELECT a.id, d.id FROM account a, domain d")
+    raw = message(subject="a-private-subject", sender="who@private.example")
+    (world.sent / world.base).write_bytes(raw.replace(b"\r\n", b"\n"))
+    monkeypatch.setattr(hook.doveadm, "fetch",
+                        lambda *a, **k: [record(7, world.base, size=len(raw))])
+    connect = hook.db.connect
+    monkeypatch.setattr(hook.db, "connect", lambda consumer: connect(consumer, etc=database.etc))
+    refused = hook.RECORD.replace("'sent'", "'nonsense'", 1)
+    slow = hook.RECORD.replace("'sent'", "(SELECT 'sent' FROM pg_sleep(5))", 1)
+    assert hook.RECORD not in (refused, slow)
+    database.sql("ALTER ROLE maildivvy_senthook SET statement_timeout = '300ms'")
+    try:
+        for statement, why in ((refused, "message_state_check"), (slow, "statement timeout")):
+            monkeypatch.setattr(hook, "RECORD", statement)
+            code, log = database.logged(
+                lambda: hook.main(["Sent"], raw=raw, environ={"USER": "ivan@acme"}))
+            said = capsys.readouterr().err
+            assert code == 0 and said.startswith(hook.FAILURE) and said.count("\n") == 1
+            assert "ivan@acme" in said and store.base_name(world.base) in said and why in said
+            assert why in log                                   # why it failed stays in both
+            for text in (said, log):
+                assert "a-private-subject" not in text and "private.example" not in text, text
+    finally:
+        database.sql("ALTER ROLE maildivvy_senthook RESET statement_timeout")
 
 
 def test_a_configuration_the_library_refuses_is_a_log_line_not_a_traceback(monkeypatch, world,
@@ -504,7 +639,9 @@ def test_the_hook_loads_nothing_of_the_pass_the_filter_or_the_fetcher():
         capture_output=True, text=True, check=True).stdout.split()
     assert "maildivvy.senthook.hook" in loaded and "maildivvy.fanout.ledger" in loaded
     refused = ("maildivvy.deliver", "maildivvy.fetch", "maildivvy.fanout.pass_",
-               "maildivvy.fanout.requests", "maildivvy.lib.scan", "maildivvy.backup")
+               "maildivvy.fanout.requests", "maildivvy.fanout.handling", "maildivvy.fanout.linking",
+               "maildivvy.fanout.deletions", "maildivvy.fanout.provider", "maildivvy.lib.scan",
+               "maildivvy.backup")
     assert [name for name in loaded if name.startswith(refused)] == []
 
 
@@ -522,5 +659,5 @@ def test_the_recent_window_is_bounded_and_the_candidates_are_counted():
 
 
 def test_the_date_and_the_delivery_state_are_the_ledgers_own_words():
-    assert "'delivered'" in hook.RECORD and "'linked'" in ledger.LINK
+    assert "'sent'" in hook.RECORD and "'linked'" in ledger.LINK
     assert isinstance(hook.read_message(message()).date, datetime.datetime)

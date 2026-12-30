@@ -272,6 +272,11 @@ def fingerprint(text, what):
     return ":".join(digits[i:i + 2] for i in range(0, len(digits), 2))
 
 
+# RFC 5321's 64 + 1 + 255, as the ledger's senders have (`lib/headers.py`). ⛔ The index that
+# refuses a second row of one address holds no value of a few thousand characters.
+ADDRESS_MAX = 320
+
+
 def external_address(text):
     """(what is shown, what is compared) for a provider address.
 
@@ -282,6 +287,8 @@ def external_address(text):
     typed = str(text or "").strip()
     if not typed:
         raise Refused("An address is needed.")
+    if len(typed) > ADDRESS_MAX:
+        raise Refused(f"An address has at most {ADDRESS_MAX} characters.")
     no_inner_whitespace(typed, "address")
     local, at, host = typed.rpartition("@")
     # one `@`, and a host of dotted labels none of which is empty (`x@.` is not one)

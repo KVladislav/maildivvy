@@ -19,14 +19,17 @@ import hashlib
 import imaplib
 import json
 import re
+import shlex
 import socket
 import ssl
 import time
+from pathlib import Path
 
 from maildivvy.health import probe
-from maildivvy.health.context import check, passed
+from maildivvy.health.context import check, no_upgrade_stops_on, passed
 from maildivvy.health.probe import Unreadable
 from maildivvy.health.report import FAIL, UNKNOWN, WARN, Check
+from maildivvy.lib import textindex
 
 IMAPS, SUBMISSIONS, HTTPS = 993, 465, 443
 ENDPOINTS = {IMAPS: "imaps", SUBMISSIONS: "submissions", HTTPS: "the interface"}
@@ -34,6 +37,16 @@ PROBE_LOGIN = "maildivvy-health@health.invalid"   # no domain label ends in `.in
 PROBE_PASSWORD = "not-a-password"
 RENEW_UNIT, RENEW_TIMER = "maildivvy-cert-renew.service", "maildivvy-cert-renew.timer"
 SENT_FAILURE = "maildivvy-sent-hook: failed:"   # senthook/hook.py FAILURE: one line per failure
+# The hook exits 0 and says each failure of its own. One that was killed, ended on a fault or
+# never started says nothing: Dovecot writes this once for each, after its reason, and still
+# answers the client OK.
+SENT_CUT_OFF = r"failed to \w[\w ]* program 'maildivvy-sent-hook'"
+# ⛔ FROM AN `imap` PROCESS ALONE, WHICH RUNS THE HOOK. `imap-login` and `auth` write the login
+# name as a stranger typed it, and nobody has to sign in to type one.
+SENT_FAILED = re.compile(rf"^imap[(:].*(?:{re.escape(SENT_FAILURE)}|{SENT_CUT_OFF})")
+# for `journalctl -g`: both, with Dovecot's reason
+SENT_SEARCH = "sent-hook: failed:|sieve: .*sent-hook"
+SESSIONS_NEAR = 0.8   # of the login processes' limit
 MILTER_UNIT = "maildivvy-milter.service"
 MILTER_GROUP = "postfix"
 EX_TEMPFAIL_RETRY = 3  # seconds, the auth side's pool reconnects on the next lookup
@@ -42,15 +55,32 @@ EX_TEMPFAIL_RETRY = 3  # seconds, the auth side's pool reconnects on the next lo
 # --- tls --------------------------------------------------------------------
 
 
-def not_after(der):
-    """The certificate's expiry, read by openssl from its DER."""
+def validity(der):
+    """(from, until): the certificate's lifetime, read by openssl from its DER."""
     pem = ssl.DER_cert_to_PEM_cert(der)
-    out = probe.command(["openssl", "x509", "-noout", "-enddate"], input=pem, check=True).stdout
-    match = re.match(r"^notAfter=(.+)$", out.strip())
+    out = probe.command(["openssl", "x509", "-noout", "-startdate", "-enddate"], input=pem, check=True).stdout
+    match = re.match(r"^notBefore=(.+)\nnotAfter=(.+)$", out.strip())
     if not match:
-        raise Unreadable("openssl printed no expiry")
-    return datetime.datetime.strptime(match.group(1), "%b %d %H:%M:%S %Y %Z").replace(
-        tzinfo=datetime.timezone.utc)
+        raise Unreadable("openssl printed no lifetime")
+    return tuple(datetime.datetime.strptime(moment, "%b %d %H:%M:%S %Y %Z").replace(
+        tzinfo=datetime.timezone.utc) for moment in match.groups())
+
+
+# lego renews with a third of the lifetime left, moved by up to 5% of it either way by the
+# certificate's serial number (5.9.0, cmd/internal/clock/renewclock.go), or sooner when the
+# CA's renewal information says so: so with this share left at the latest
+RENEWED_BY = 1 / 3 - 0.05
+
+
+def renewal_bounds(lifetime):
+    """(warn, fail) in days left, for a certificate of `lifetime` days that lego renews.
+
+    ⛔ SHARES OF THE LIFETIME, NOT DAYS. 21 and 7 days were right for 90-day certificates;
+    Let's Encrypt issues 64-day ones from 2027-02-10 and 45-day ones from 2028-02-16
+    (letsencrypt.org/2025/12/02/from-90-to-45), which lego renews with 18 to 24 and 13 to 17
+    days left: 21 would call a renewal late before it was due. The shares are the same two
+    bounds, 2 to 4 days after the latest moment, and no longer than they were."""
+    return min(21, lifetime * 21 / 90), min(7, lifetime * 7 / 90)
 
 
 def fingerprint(der):
@@ -99,18 +129,22 @@ def judge_expiry(endpoints, published, now, conf, mode="acme"):
     certificate, or a consumer was not reloaded after a renewal. A provided
     certificate is renewed by nothing, so it is judged against its own, earlier bounds.
     """
-    if mode == "provided":
-        warn, fail = conf.provided_certificate_warn_days, conf.provided_certificate_fail_days
-        late = "nothing renews a provided certificate: replace it with `maildivvy-cert install-provided`"
-    else:
-        warn, fail = conf.certificate_warn_days, conf.certificate_fail_days
-        late = "the renewal due 30 days before has not happened"
     silent = {port: err for port, err in endpoints.items() if isinstance(err, Exception)}
     if silent:
         return Check("expiry", UNKNOWN, "not every endpoint serves",
                      "; ".join(f"{port} ({ENDPOINTS[port]}): {err}" for port, err in sorted(silent.items())))
     stale = [port for port, der in sorted(endpoints.items()) if fingerprint(der) != fingerprint(published)]
-    ends = not_after(published)
+    begins, ends = validity(published)
+    if mode == "provided":
+        warn, fail = conf.provided_certificate_warn_days, conf.provided_certificate_fail_days
+        late = "nothing renews a provided certificate: replace it with `maildivvy-cert install-provided`"
+    else:
+        warn, fail = renewal_bounds((ends - begins).total_seconds() / 86400)
+        warn = conf.certificate_warn_days or warn
+        fail = conf.certificate_fail_days or fail
+        due = ends - (ends - begins) * RENEWED_BY
+        late = ("run the installer again: it makes a new self-signed certificate" if mode == "self-signed"
+                else f"the renewal, due by {due.date().isoformat()}, has not happened")
     days = (ends - now).total_seconds() / 86400
     reading = (f"{', '.join(str(p) for p in sorted(endpoints))} serve {fingerprint(published)}, "
                f"valid until {ends.date().isoformat()} ({days:.0f} days)")
@@ -119,9 +153,9 @@ def judge_expiry(endpoints, published, now, conf, mode="acme"):
                      f"{', '.join(map(str, stale))} serve another certificate than the published "
                      "one: a consumer was not reloaded after the renewal")
     if days < fail:
-        return Check("expiry", FAIL, reading, f"less than {fail} days left")
+        return Check("expiry", FAIL, reading, f"less than {round(fail, 1):g} days left: {late}")
     if days < warn:
-        return Check("expiry", WARN, reading, f"less than {warn} days left: {late}")
+        return Check("expiry", WARN, reading, f"less than {round(warn, 1):g} days left: {late}")
     return passed("expiry", reading)
 
 
@@ -290,8 +324,41 @@ def dovecot_config(ctx):
     return judge_dovecot_config(probe.command(["doveconf", "-n"], check=True).stdout)
 
 
+def judge_sessions(used, limit):
+    """The login processes against their limit: one is held by every IMAP
+    connection for its whole life, and at the limit Dovecot answers no new one."""
+    reading = f"{used} of {limit} IMAP connections"
+    if used >= limit:
+        return Check("sessions", FAIL, reading, "at the limit: no new login is answered, for "
+                                                "anybody. `doveadm who` names who holds them")
+    if used >= limit * SESSIONS_NEAR:
+        return Check("sessions", WARN, reading, "near the limit, past which no new login is "
+                                                "answered. `doveadm who` names who holds them")
+    return passed("sessions", reading)
+
+
+def processes_named(name, proc=Path("/proc")):
+    count = 0
+    for comm in proc.glob("[0-9]*/comm"):
+        try:
+            count += comm.read_text().strip() == name
+        except OSError:
+            continue   # it ended while this read the list
+    return count
+
+
+@check("sessions")
+@no_upgrade_stops_on
+def imap_sessions(ctx):
+    limit = probe.command(["doveconf", "-h", "service/imap-login/process_limit"], check=True).stdout.strip()
+    if not limit.isdigit():
+        raise Unreadable(f"doveconf printed no process_limit for imap-login: {limit!r}")
+    return judge_sessions(processes_named("imap-login"), int(limit))
+
+
 def judge_sent_failures(lines, hours):
-    """Failed Sent links over the window: one line each, counted.
+    """Failed Sent links over the window: one line each, the hook's own or
+    Dovecot's of a hook that wrote none, counted.
 
     ⛔ The control: the window holds Dovecot's own lines at all - this run's own login
     attempt wrote one - so an empty count is a quiet hook and never a window read wrong.
@@ -299,11 +366,11 @@ def judge_sent_failures(lines, hours):
     if not lines:
         raise Unreadable(f"the journal holds no Dovecot line in the last {hours} h, not even this "
                          "run's own login attempt: the window was read wrong")
-    failures = sum(1 for line in lines if SENT_FAILURE in line)
+    failures = sum(1 for line in lines if SENT_FAILED.match(line))
     reading = f"{failures} failed in the last {hours} h ({len(lines)} Dovecot lines read)"
     if failures:
         return Check("sent hook", WARN, reading, f"{failures} sent message(s) got no archive name: "
-                                                 f"read `journalctl -u dovecot -g '{SENT_FAILURE}'`")
+                                                 f"read `journalctl -u dovecot -g '{SENT_SEARCH}'`")
     return passed("sent hook", reading)
 
 
@@ -313,7 +380,7 @@ def sent_failures(ctx):
     return judge_sent_failures(probe.journal(ctx.ago(hours=hours), "--unit=dovecot.service"), hours)
 
 
-DOVECOT = [imap_login, dovecot_config, sent_failures]
+DOVECOT = [imap_login, imap_sessions, dovecot_config, sent_failures]
 
 
 # --- postfix ----------------------------------------------------------------------
@@ -404,6 +471,7 @@ def judge_queue(lines, now, conf):
 
 
 @check("queue")
+@no_upgrade_stops_on
 def queue(ctx):
     # the system helper's: `postqueue` reaches showq through Postfix's `public/`, which is
     # `postdrop`'s, through its set-group-id - and no unit of ours gains a privilege
@@ -491,11 +559,25 @@ def index_plugin(ctx):
 def judge_search(reading):
     """A word a message holds is found, and a part of that word is not: IMAP's own SEARCH
     matches substrings, so a search that read the messages would find it; the index keeps
-    whole words only. The word itself is never reported."""
-    if not reading.get("domain"):
-        return Check("search", UNKNOWN, "no archive holds a message with a word to search for",
+    whole words only. The word itself is never reported.
+
+    ⛔ LETTERS THAT GIVE NO WORD ARE A WARN, NOT AN UNKNOWN. No letter at all is a machine
+    with nothing to read yet, which the install accepts; letters none of which could be
+    used is an index nobody has tried, and an UNKNOWN there would let whoever wrote them
+    stop an upgrade."""
+    if not reading.get("domain") and not reading.get("read") and reading.get("off"):
+        return Check("search", WARN, f"{reading['off']} archive(s) with their search off",
+                     "the index was not tried: `search room` names each and what allows it again")
+    if not reading.get("domain") and not reading.get("read"):
+        return Check("search", UNKNOWN, "no archive holds a message",
                      "nothing to search yet: this reads once mail has arrived")
+    if not reading.get("domain"):
+        return Check("search", WARN, f"{reading['read']} messages read, none with a word to search for",
+                     "the index was not tried: no message read is one with a word of six letters "
+                     "or more to look for")
     text = f"archive of {reading['domain']}, message {reading['uid']}"
+    if reading.get("asked", 1) > 1:
+        text += f", the last of {reading['asked']} asked for"
     if reading.get("error"):
         return Check("search", FAIL, text, f"the search failed: {reading['error']}")
     if not reading["whole"]:
@@ -511,7 +593,30 @@ def search(ctx):
     return judge_search(ctx.helper("store", "search"))
 
 
-SEARCH = [index_plugin, search]
+def judge_room(blocked, guarded):
+    """The folders whose text index was removed to keep room for mail, each with the command
+    that allows its search again, and the guard that does it."""
+    reading = f"{len(blocked)} folder(s) with their search off"
+    if not guarded:
+        return Check("search room", FAIL, f"{reading}, {textindex.UNIT} is not running",
+                     "nothing keeps one search from filling the index disk and stopping all mail: "
+                     f"`systemctl start {textindex.UNIT}`, and read `journalctl -u {textindex.UNIT}`")
+    if blocked:
+        named = "; ".join(f"`sudo rmdir {shlex.quote(path)}`" for path in blocked[:5])
+        return Check("search room", FAIL, reading,
+                     "their index did not fit beside the mail and was removed, so every search of them "
+                     "fails and mail goes on. Make room on the index disk (5 KB a message, more for "
+                     f"long ones), then allow each again: {named}")
+    return passed("search room", reading)
+
+
+@check("search room")
+@no_upgrade_stops_on
+def search_room(ctx):
+    return judge_room(ctx.helper("store", "blocked"), probe.is_active(textindex.UNIT))
+
+
+SEARCH = [index_plugin, search, search_room]
 
 
 # --- interface ------------------------------------------------------------------
@@ -553,4 +658,4 @@ def interface(ctx):
 INTERFACE = [interface]
 
 WANTS = {"postfix": {"system": ["queue"]}, "milter": {"system": ["milter"]},
-         "search": {"store": ["search"]}}
+         "search": {"store": ["search", "blocked"]}}

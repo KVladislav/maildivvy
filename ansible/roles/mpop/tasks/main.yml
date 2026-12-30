@@ -1,6 +1,7 @@
 # Install step 12: mpop 1.4.23, built on the machine from the author's tarball once it
 # matches the pinned sha256, installed as the only mpop
-# before anything renders a configuration for it. The build's packages,
+# before anything renders a configuration for it. One change of ours goes in
+# before the build (files/maildivvy.patch). The build's packages,
 # compiler included, are purged after it; the binary's libraries are marked manual so
 # no autoremove can take them. The proof is the version of the binary the
 # fetch runner will execute.
@@ -27,6 +28,7 @@
 
 - name: Build and install the pinned mpop
   when: (maildivvy_mpop_installed.stdout_lines | default([''], true))[0] != maildivvy_mpop_expected
+        or maildivvy_mpop_patched not in maildivvy_mpop_installed.stdout_lines
   block:
     - name: Make a build directory
       ansible.builtin.tempfile:
@@ -64,14 +66,27 @@
       ansible.builtin.apt:
         name: "{{ maildivvy_mpop_build_packages }}"
         install_recommends: false
-        update_cache: true
-        cache_valid_time: 3600
 
     - name: Unpack the tarball
       ansible.builtin.unarchive:
         src: "{{ maildivvy_mpop_tmp.path }}/mpop.tar.xz"
         dest: "{{ maildivvy_mpop_tmp.path }}"
         remote_src: true
+
+    - name: Copy our change to it
+      ansible.builtin.copy:
+        src: maildivvy.patch
+        dest: "{{ maildivvy_mpop_tmp.path }}/maildivvy.patch"
+        owner: root
+        group: root
+        mode: "0600"
+
+    # `patch` comes with build-essential, and one that does not apply whole ends the step
+    - name: Apply it
+      ansible.builtin.command:
+        argv: [patch, -p1, --fuzz=0, -i, "{{ maildivvy_mpop_tmp.path }}/maildivvy.patch"]
+        chdir: "{{ maildivvy_mpop_tmp.path }}/mpop-{{ maildivvy_mpop_version }}"
+      changed_when: true
 
     - name: Configure with GnuTLS, GNU SASL and IDN, without keyring or mpopd
       ansible.builtin.command:
@@ -117,6 +132,7 @@
   ansible.builtin.assert:
     that:
       - maildivvy_mpop_readback.stdout_lines[0] == maildivvy_mpop_expected
+      - maildivvy_mpop_patched in maildivvy_mpop_readback.stdout_lines
       - "'TLS/SSL library: GnuTLS' in maildivvy_mpop_readback.stdout_lines"
       - "maildivvy_mpop_readback.stdout is search('Authentication library: GNU SASL')"
       - "'IDN support: enabled' in maildivvy_mpop_readback.stdout_lines"

@@ -64,11 +64,12 @@ the snapshot up for OPEN_REFUSED_MAX + 1 slices, and not for ever.
 mark is lost. In any other folder the folder's copy is emptied and taken again under the
 new numbering, up to its last UID then.
 
-⛔ A FOLDER GONE AT THE PROVIDER DURING THE SNAPSHOT IS LEFT OUT, NOT RETRIED. Its EXAMINE
-would fail on every later slice and the snapshot would never end; one that the provider no
-longer lists is marked `gone` with what was copied of it kept, and the messages it refused
-forgotten: no round could ask for them again. A folder still listed that a later slice
-cannot open is judged as at the start, above.
+⛔ A FOLDER GONE AT THE PROVIDER DURING THE SNAPSHOT IS LEFT OUT, BUT ONE ANSWER DOES NOT SAY
+SO. A provider that cannot reach some folders for a moment answers LIST without them and
+refuses their EXAMINE, as for deleted ones. So a folder refused after the start is
+counted as above, listed or not, and only the slice that would leave it out asks LIST: no
+longer listed, it is marked `gone` with what was copied of it kept, and the messages it
+refused forgotten, since no round could ask for them again.
 
 ⛔ A MESSAGE THE PROVIDER WILL NOT SEND IS PASSED, AND ASKED FOR AGAIN A BOUNDED NUMBER OF
 TIMES. Every refusal of its UID FETCH, whatever its code (`imap.MessageRefused`), names it
@@ -77,7 +78,7 @@ no exact boundary, and one message must not hold up the rest. Once every folder 
 taken, each later slice walks each folder again from its first refused message (what is
 written or refused in that round is skipped), ASK_AGAIN rounds at most, one a slice: a
 period of errors is outlasted, and a message refused for good ends the snapshot `done`
-without it, counted on the row (`snapshot_refused`), which the mailbox's page and health
+without it, counted on the row (`refused`), which the mailbox's page and health
 both show.
 
 ⛔ BUT A REFUSAL STANDS ONLY WHEN THE SERVER STILL HANDS MESSAGES OVER. One answer cannot
@@ -127,7 +128,7 @@ resumes, and what the row's detail is made from. It is saved after each folder a
 PROGRESS_EVERY messages.
 
 THE SLICE (`take`) runs for up to `--slice-seconds`, from its own timer every ten minutes
-as `vmail`, and leaves one of the row's statuses:
+as `vmail`, and leaves one of the snapshot's statuses on its row:
 
 - `running` while it runs;
 - `pending`: its time ran out and there is more to take, or refused messages to ask for
@@ -135,14 +136,14 @@ as `vmail`, and leaves one of the row's statuses:
 - `paused`: something outside the snapshot stopped it, and the next slice tries again:
   the reserve below, or a reserve that cannot be read, a provider that cannot be reached
   or refuses the login, a server's error, a store that refused a write, no password
-  stored. The row keeps since when (`snapshot_paused_since`), and health warns of one
+  stored. The row keeps since when (`paused_since`), and health warns of one
   paused for longer than a day;
 - `done`, or `failed`: the INBOX renumbered, the mailbox's server or login changed since
   the start, its mark cleared before the first slice, or a fault of ours. Neither is taken
   up again: a discard ends it, and a new request starts another.
 
 Each slice writes on the row how many messages the provider refused and the copy does not
-hold (`snapshot_refused`), and how many folders it left out (`snapshot_left_out`).
+hold (`refused`), how many folders it left out (`left_out`) and how many it calls `gone`.
 
 ⛔ THE RESERVE. Before each message is written the slice reads the snapshot's
 filesystem, and stops `paused` rather than take it under the free share health warns at
@@ -150,10 +151,10 @@ for the disk layout (`health.conf`'s `disk_warn_percent`, or `single_disk_warn_p
 on one disk), in space or in inodes: a copy for a later import must never be what holds
 today's mail, which the delivery filter refuses at its own floor.
 
-⛔ A SNAPSHOT IS ASKED FOR BY THE INTERFACE AND TAKEN BY NOTHING ELSE. The interface writes
-`snapshot_requested_at` alone and the pipeline every other snapshot column, so a request
-is new while the row has no status and the request is later than the last snapshot ended
-(`WANTED`); a discard ends one too, so a request it discarded is not taken up again.
+⛔ A SNAPSHOT IS ASKED FOR BY THE INTERFACE AND TAKEN BY NOTHING ELSE. Its row in
+`external_mailbox_snapshot` exists exactly while it is asked for or kept: the
+interface inserts it, `asked`, the slices write the rest, and a discard deletes it, so
+there is nothing left of it for a slice to take up again.
 """
 
 import json
@@ -168,12 +169,13 @@ from maildivvy.health import settings as health_settings
 from maildivvy.health import system as health_system
 from maildivvy.health.probe import Unreadable
 from maildivvy.lib import store
+from maildivvy.lib.files import replace_whole
 
 MANIFEST = "manifest.json"
 PROGRESS_EVERY = 100   # messages handled between two saves of the manifest
 FILE_MODE = 0o600
 ASK_AGAIN = 6          # later slices that ask for the refused messages again, a round each
-OPEN_REFUSED_MAX = 7   # slices in a row whose refusal to open a folder counted, that leave it out
+OPEN_REFUSED_MAX = 7   # slices in a row whose refusal to open a folder counted, that end its waiting
 REFUSED_IN_A_ROW = 10  # messages refused one after another before they are proved (`_proved`)
 PROOFS = 3             # messages of one folder's copy asked for in turn, smallest first, as the proof
 PROOF_ENDED_MAX = 7    # slices in a row a proof ended the session, after which the refusals stand
@@ -182,9 +184,9 @@ NAME_MAX = 255         # bytes of one directory name, on every filesystem the st
 # What a start or a walk ends with: DONE, or STOPPED when the slice's `stop()` or `room()`
 # said so. DONE is also the row's status of a snapshot taken whole.
 DONE, STOPPED = "done", "stopped"
-# The row's `snapshot_status` (`take`)
-PENDING, RUNNING, PAUSED, FAILED = "pending", "running", "paused", "failed"
-STATUSES = (PENDING, RUNNING, PAUSED, DONE, FAILED)   # the schema's CHECK, in its order
+# The row's `status` (`take`); `asked` is the interface's, for a snapshot no slice has begun
+ASKED, PENDING, RUNNING, PAUSED, FAILED = "asked", "pending", "running", "paused", "failed"
+STATUSES = (ASKED, PENDING, RUNNING, PAUSED, DONE, FAILED)   # the schema's CHECK, in its order
 ENDED = (DONE, FAILED)
 
 # Maildir's flag letters for IMAP's system flags; a name carries them in ASCII order.
@@ -305,6 +307,12 @@ def left_out_of(manifest):
     return None if manifest is None else len(manifest["left_out"])
 
 
+def gone_of(manifest):
+    """How many folders the provider no longer had, None before the start: deleted there, or
+    hidden by a fault for as long."""
+    return None if manifest is None else sum(1 for f in manifest["folders"] if f.get("gone"))
+
+
 def asks_again(manifest):
     """Whether a later slice asks for the refused messages again (ASK_AGAIN)."""
     return bool(refused_of(manifest)) and manifest["asked_again"] < ASK_AGAIN
@@ -335,13 +343,7 @@ class Snapshot:
 
     def save(self, manifest):
         """The manifest by temp file and rename, both fsynced."""
-        temporary = self.home / f".{MANIFEST}.tmp"
-        with open(temporary, "w", opener=_private_open) as out:
-            json.dump(manifest, out, indent=1)
-            out.flush()
-            os.fsync(out.fileno())
-        os.rename(temporary, self.manifest_path)
-        store.fsync_dirs([self.home])
+        replace_whole(self.manifest_path, json.dumps(manifest, indent=1), mode=FILE_MODE)
 
     def start(self, session, mark, server, stop):
         """The snapshot's start, from where the last one stopped: DONE once every folder has
@@ -451,42 +453,41 @@ class Snapshot:
     def _uids_left(self, session, manifest, folder):
         """The walk's opening of a folder: EXAMINEd, and its UIDs left to take searched;
         emptied and taken again first under a new numbering, but for the INBOX, whose
-        renumbering fails the snapshot. None to take for a folder the provider no longer
-        lists: it is marked `gone`, its refused messages and cut-off forgotten with it, and
-        what was copied of it is kept."""
-        try:
-            examined = session.examine(folder["name"])
-            if examined.uidvalidity != folder["uidvalidity"]:
-                if is_inbox(folder["name"]):
-                    raise Failed(f"the provider renumbered the INBOX (UIDVALIDITY "
-                                 f"{examined.uidvalidity}, not the mark's "
-                                 f"{folder['uidvalidity']}), so the snapshot's boundary with "
-                                 "the incremental collection is lost")
-                target = session.last_uid(examined)
-                empty(self.maildir(folder))
-                folder.update(uidvalidity=examined.uidvalidity, target=target, last=0,
-                              messages=0, bytes=0, refused=[], cut_off=None, proof_ended=0)
-                self.save(manifest)
-            return session.uids_above(folder["last"], folder["target"])
-        except imap.ServerError:
-            if is_inbox(folder["name"]) or any(f.name == folder["name"]
-                                               for f in session.folders()):
-                raise
-        folder.update(gone=True, refused=[], cut_off=None)
-        return []
+        renumbering fails the snapshot."""
+        examined = session.examine(folder["name"])
+        if examined.uidvalidity != folder["uidvalidity"]:
+            if is_inbox(folder["name"]):
+                raise Failed(f"the provider renumbered the INBOX (UIDVALIDITY "
+                             f"{examined.uidvalidity}, not the mark's "
+                             f"{folder['uidvalidity']}), so the snapshot's boundary with "
+                             "the incremental collection is lost")
+            target = session.last_uid(examined)
+            empty(self.maildir(folder))
+            folder.update(uidvalidity=examined.uidvalidity, target=target, last=0,
+                          messages=0, bytes=0, refused=[], cut_off=None, proof_ended=0)
+            self.save(manifest)
+        return session.uids_above(folder["last"], folder["target"])
 
     def _count_refusal(self, session, manifest, folder, err):
         """A folder's EXAMINE, or the UID SEARCH after it, refused (`err`), at the start or on
-        a later slice: `err` when the folder waits for the next slice to ask again, None when
-        it is left out (`_count`). Raises `err` for the INBOX, and when the server refuses to
-        open or search the INBOX right after it: the account's, and nothing counted."""
+        a later slice: `err` when the folder waits for the next slice to ask again (`_count`),
+        None when it is out of the walk: `gone` when a slice opened it before and the server
+        no longer lists it, left out otherwise. Raises `err` for the INBOX, and when the
+        server refuses to open or search the INBOX right after it: the account's, and nothing
+        counted."""
         if is_inbox(folder["name"]):
             raise err
         try:
             self._inbox_answers(session)
         except imap.ServerError:
             raise err from None
-        return err if self._count(manifest, folder, err) else None
+        if self._count(folder):
+            return err
+        if folder["target"] is not None and self._unlisted(session, folder):
+            self._mark_gone(manifest, folder)
+        else:
+            self._leave_out(manifest, folder, err)
+        return None
 
     def _ended_opening(self, manifest, folder, err):
         """A session that ended while the folder was opened or searched (`err`): no answer, and
@@ -495,10 +496,10 @@ class Snapshot:
         The INBOX's own is the account's: nothing is recorded."""
         if is_inbox(folder["name"]):
             return
-        if folder["open_cut_off"]:
-            self._count(manifest, folder, err)
-        else:
+        if not folder["open_cut_off"]:
             folder["open_cut_off"] = True
+        elif not self._count(folder):
+            self._leave_out(manifest, folder, err)
         self.save(manifest)
 
     @staticmethod
@@ -508,14 +509,28 @@ class Snapshot:
         session.examine(imap.INBOX)
         session.uids_above(0, 1)   # one UID SEARCH, the smallest there is
 
-    def _count(self, manifest, folder, err):
+    @staticmethod
+    def _count(folder):
         """One more slice in a row whose refusal to open the folder counted: whether it still
-        waits for the next, and at the OPEN_REFUSED_MAX-th it is left out (`_leave_out`)."""
+        waits for the next, which it does not at the OPEN_REFUSED_MAX-th."""
         folder["open_refused"] += 1
-        if folder["open_refused"] < OPEN_REFUSED_MAX:
-            return True
-        self._leave_out(manifest, folder, err)
-        return False
+        return folder["open_refused"] < OPEN_REFUSED_MAX
+
+    @staticmethod
+    def _unlisted(session, folder):
+        """Whether the server's LIST answers without the folder. A LIST refused does not say
+        so: the folder is then left out, which the row counts, and not `gone`."""
+        try:
+            return all(f.name != folder["name"] for f in session.folders())
+        except imap.ServerError:
+            return False
+
+    def _mark_gone(self, manifest, folder):
+        """The folder done with where it stands: what was copied of it is kept, and its
+        refused messages and cut-off are forgotten."""
+        folder.update(gone=True, refused=[], cut_off=None, last=folder["target"])
+        self._save_progress(manifest, folder,
+                            written(self.maildir(folder), folder["uidvalidity"]))
 
     def _leave_out(self, manifest, folder, err):
         """The folder out of the walk and into `left_out`, named with `err`. What was copied
@@ -739,26 +754,23 @@ class Snapshot:
 SLICE_SECONDS = 600       # a slice's length when the command line names none
 GRACE = imap.READ_BOUND   # past the slice's end, how long the message in hand may still take
 
-# The rows a slice goes on with, or starts (see the module's docstring): a snapshot under
-# way, a `running` one included, which only a slice stopped without a word leaves behind,
-# since the lock is held while one runs; or one asked for since the last one ended.
-WANTED = ("(e.snapshot_status IN ('pending', 'running', 'paused') OR "
-          "(e.snapshot_status IS NULL AND e.snapshot_requested_at > "
-          "coalesce(e.snapshot_finished_at, '-infinity')))")
-STATUS_OF = "SELECT snapshot_status FROM external_mailbox WHERE id = %s"
-SLICE_STARTS = (f"UPDATE external_mailbox SET snapshot_status = '{RUNNING}', "
-                "snapshot_started_at = now(), snapshot_finished_at = NULL, "
-                "snapshot_detail = NULL, snapshot_paused_since = NULL, snapshot_refused = NULL, "
-                "snapshot_left_out = NULL WHERE id = %s")
-SLICE_GOES_ON = f"UPDATE external_mailbox SET snapshot_status = '{RUNNING}' WHERE id = %s"
-# ⚠️ `snapshot_paused_since` is when the slices began to leave the snapshot paused: kept by
-# every slice that leaves it paused again, the `running` of the slice between them included,
-# and cleared by the first that leaves it otherwise. Health warns of one paused for longer
-# than a day.
-SLICE_ENDS = ("UPDATE external_mailbox SET snapshot_status = %s, snapshot_detail = %s, "
-              "snapshot_finished_at = CASE WHEN %s THEN now() ELSE snapshot_finished_at END, "
-              "snapshot_paused_since = CASE WHEN %s THEN coalesce(snapshot_paused_since, "
-              "now()) END, snapshot_refused = %s, snapshot_left_out = %s WHERE id = %s")
+# The rows a slice starts, or goes on with (see the module's docstring): every one that has
+# not ended. A `running` one is included, which only a slice stopped without a word leaves
+# behind, since the lock is held while one runs.
+WANTED = f"s.status IN ('{ASKED}', '{PENDING}', '{RUNNING}', '{PAUSED}')"
+STATUS_OF = "SELECT status FROM external_mailbox_snapshot WHERE external_mailbox_id = %s"
+SLICE_STARTS = (f"UPDATE external_mailbox_snapshot SET status = '{RUNNING}', started_at = now() "
+                "WHERE external_mailbox_id = %s")
+SLICE_GOES_ON = (f"UPDATE external_mailbox_snapshot SET status = '{RUNNING}' "
+                 "WHERE external_mailbox_id = %s")
+# ⚠️ `paused_since` is when the slices began to leave the snapshot paused: kept by every
+# slice that leaves it paused again, the `running` of the slice between them included, and
+# cleared by the first that leaves it otherwise. Health warns of one paused for longer than
+# a day.
+SLICE_ENDS = ("UPDATE external_mailbox_snapshot SET status = %s, detail = %s, "
+              "finished_at = CASE WHEN %s THEN now() END, "
+              "paused_since = CASE WHEN %s THEN coalesce(paused_since, now()) END, "
+              "refused = %s, left_out = %s, gone = %s WHERE external_mailbox_id = %s")
 
 TRIES_AGAIN = "the next slice tries again"
 OUT_OF_TIME = "the slice's time ran out, and the next goes on"
@@ -768,9 +780,9 @@ ASKS_AGAIN = "the next slice asks the provider for them again"
 def ending(status, detail, manifest, mailbox_id):
     """SLICE_ENDS's parameters for a slice that leaves the snapshot `status`, saying `detail`
     cut to `outcome.DETAIL_MAX` as every fetch detail is, with the messages and the folders
-    the copy does not hold counted from `manifest` (`refused_of`, `left_out_of`)."""
+    the copy does not hold counted from `manifest` (`refused_of`, `left_out_of`, `gone_of`)."""
     return (status, detail[:outcome.DETAIL_MAX], status in ENDED, status == PAUSED,
-            refused_of(manifest), left_out_of(manifest), mailbox_id)
+            refused_of(manifest), left_out_of(manifest), gone_of(manifest), mailbox_id)
 
 
 def reserve():
@@ -857,11 +869,11 @@ def take(conn, mailbox, args, root=store.SNAPSHOT_ROOT, owner=None):
     with conn.cursor() as cur:
         cur.execute(STATUS_OF, (mailbox.id,))
         (status,) = cur.fetchone()
-        cur.execute(SLICE_GOES_ON if status is not None else SLICE_STARTS, (mailbox.id,))
+        cur.execute(SLICE_STARTS if status == ASKED else SLICE_GOES_ON, (mailbox.id,))
         secret = credential.secret_of(cur, mailbox.id)
     try:
-        if status is None:
-            # what a snapshot no row holds any more left behind: this request is a new one
+        if status == ASKED:
+            # what a snapshot no row holds any more left behind: this one is new
             discard(mailbox.id, root)
         status, before, after = one_slice(snap, mailbox, secret, args)
         manifest = snap.read()

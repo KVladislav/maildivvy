@@ -54,7 +54,7 @@ maildivvy_health_no_data_yet:
   store/ledger: [the window starts with this run, no delivery row yet]
   # and the daily pass this step takes finds no delivery row yet
   store/daily ledger: [no delivery row yet]
-  store/link classes: [the store does not hold both]
+  store/link classes: [no delivery row yet]
   search/search: [nothing to search yet]
   # the pass runs on the minute; steps 13 to 17 can all fall inside one minute (41 s on
   # the test VM, 2026-09-24), and then no pass has run yet when step 17 reads health
@@ -64,23 +64,35 @@ maildivvy_health_no_data_yet:
   # and so its journal holds no line yet to count skipped messages in
   store/fan-out skips: [the pass has not run in the window]
 
-# The FAILs the proof prints and accepts: a newer upstream release is a reason to
-# repin, not a step that did not work, and stopping on it failed every install from the
-# day upstream released one. Health on the running machine still reads it FAIL. One key
-# only: every other FAIL stops the install.
-maildivvy_health_not_stopping: [spam/repin]
+# The checks whose FAIL the proof prints and accepts: neither says that a step did not work,
+# and health on the running machine still reads each. A newer rspamd release is a reason to
+# repin, and stopping on it failed every install from the day upstream released
+# one. A pause left behind is what the end of an upgrade clears, or a restore run
+# again: stopped on, it would hold the very run that ends it. No other key: every other
+# FAIL stops the install, ClamAV's a week behind upstream among them.
+maildivvy_health_not_stopping: [spam/repin, collection/pause]
+
+# The checks whose UNKNOWN the proof prints and accepts, each with the words it says that a
+# server outside the machine could not be asked for a newer release with: Docker
+# Hub, or the resolver for ClamAV's record. What the machine runs is on it and running. An
+# UNKNOWN of theirs saying anything else is a step's own and stops the install: a pin that
+# cannot be read, which step 11 writes, or a daemon that does not say its version.
+maildivvy_health_not_asked:
+  spam/repin: [the registry]
+  antivirus/upstream release: [the TXT record]
 
 # The proof, on the machine: argv is the report, the later steps, the no-data checks (JSON:
-# {key: [words]}) and the FAILs that do not stop the install. A WARN is accepted and printed: it is a signal
-# for the operator the install cannot act on (a self-signed certificate, a Sent link that
-# failed yesterday), never a step that did not work; so is a FAIL of
-# maildivvy_health_not_stopping. It prints every reading that is not accepted, and exits 1
-# then.
+# {key: [words]}), the checks whose FAIL does not stop the install (JSON: [key]) and those
+# whose UNKNOWN does not (JSON: {key: [words]}). A WARN is accepted and printed: it is a
+# signal for the operator the install cannot act on (a self-signed certificate, a Sent link
+# that failed yesterday), never a step that did not work; so is what
+# maildivvy_health_not_stopping and maildivvy_health_not_asked name. It prints every reading
+# that is not accepted, and exits 1 then.
 maildivvy_health_proof: |
   import json, sys
-  path, later, no_data, not_stopping = sys.argv[1:5]
-  later, not_stopping = (set(arg.split(",")) for arg in (later, not_stopping))
-  no_data = json.loads(no_data)
+  path, later, no_data, not_stopping, not_asked = sys.argv[1:6]
+  later = set(later.split(","))
+  no_data, not_stopping, not_asked = map(json.loads, (no_data, not_stopping, not_asked))
   whole = json.load(open(path))
   assert whole["complete"] is True and len(whole["subsystems"]) == 15, "the report is not whole"
   wrong, warned, read = [], [], 0
@@ -91,10 +103,11 @@ maildivvy_health_proof: |
           read += 1
           key, state = subsystem["name"] + "/" + check["name"], check["state"]
           line = f"{state} {key}: {check['reading']} - {check['problem']}"
-          if state == "WARN" or (state == "FAIL" and key in not_stopping):
+          says = lambda known: state == "UNKNOWN" and any(
+              words in (check["problem"] or "") for words in known.get(key, ()))
+          if state == "WARN" or (state == "FAIL" and key in not_stopping) or says(not_asked):
               warned.append(line)
-          elif not (state == "PASS" or (state == "UNKNOWN" and any(
-                  words in (check["problem"] or "") for words in no_data.get(key, ())))):
+          elif not (state == "PASS" or says(no_data)):
               wrong.append(line)
   print("\n".join(wrong + warned) or f"{read} readings accepted")
   sys.exit(1 if wrong or not read else 0)

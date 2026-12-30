@@ -8,18 +8,28 @@ on the test machine.
 """
 
 import datetime
+import fcntl
+import http.client
 import io
 import json
 import os
+import re
+import signal
 import socket
+import subprocess
+import sys
 import threading
+import time
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from maildivvy.backup import run as backup_run
 from maildivvy.backup import status as backup_status
 from maildivvy.fanout import ledger, pass_
+from maildivvy.fetch import render, runner
 from maildivvy.health import (checks, context, data, helper, probe, report, run, scanners,
                               services, settings, system, upstream)
 from maildivvy.health.probe import Unreadable
@@ -155,10 +165,10 @@ def test_one_run_asks_each_helper_once_for_everything_its_subsystems_need(monkey
     monkeypatch.setattr(helper, "ask", lambda name, wanted, **_: asked.append((name, wanted)) or
                         {w: {"error": "x"} for w in wanted})
     ctx = context.Context(now=NOW, wants=checks.wants_of(["collection", "store", "search"]))
-    for reading in ("ledger", "fetch_state", "search", "directories"):
+    for reading in ("ledger", "fetch_state", "search", "directories", "blocked"):
         with pytest.raises(Unreadable):
             ctx.helper("store", reading)
-    assert asked == [("store", ["directories", "fetch_state", "ledger", "search"])]
+    assert asked == [("store", ["blocked", "directories", "fetch_state", "ledger", "search"])]
 
 
 # --- the settings ----------------------------------------------------------------------------------
@@ -350,18 +360,141 @@ def test_the_jail_list_is_read_from_its_anchored_line_alone():
     assert states(system.judge_fail2ban({"installed": False})) == [FAIL]
 
 
+def test_a_machine_that_does_not_patch_itself_warns_and_says_how_to_accept_it(monkeypatch, tmp_path):
+    """ClamAV, Dovecot, Postfix, PostgreSQL and nginx are left to the distribution's
+    unattended updates, and nothing read whether there are any."""
+    on, lately = {"interval": "1"}, NOW - datetime.timedelta(days=1)
+
+    def judged(installed=True, periodic=on, updated=lately, conf=CONF):
+        return system.judge_updates(installed, periodic, updated, NOW, conf)
+
+    assert judged().state == PASS
+    for wrong, says in ((judged(installed=False), "apt install unattended-upgrades"),
+                        (judged(periodic={}), "turned off"), (judged(periodic={"interval": "0"}), "turned off"),
+                        (judged(periodic={"enabled": "0", "interval": "1"}), "turned off"),
+                        (judged(updated=NOW - datetime.timedelta(days=4)), "none succeeded in 3 days"),
+                        (judged(updated=None), "none succeeded in 3 days")):
+        assert wrong.state == WARN and says in wrong.problem, wrong
+        assert "security_updates_elsewhere=1" in wrong.problem
+    # a machine patched another way
+    path = tmp_path / "health.conf"
+    path.write_text("security_updates_elsewhere=1\n")
+    accepted = judged(installed=False, periodic={}, updated=None, conf=settings.read(path))
+    assert accepted.state == PASS and "another way" in accepted.reading
+
+    # what apt answers, of a real configuration's shape, and its stamp
+    stamp = tmp_path / "upgrade-stamp"
+    stamp.write_text("")
+    os.utime(stamp, (lately.timestamp(), lately.timestamp()))
+    monkeypatch.setattr(system, "UPDATED", stamp)
+    monkeypatch.setattr(system.shutil, "which", lambda name: f"/usr/bin/{name}")
+    asked = []
+
+    def command(argv, **kwargs):
+        asked.append(argv)
+        return SimpleNamespace(stdout="interval='1'\n", returncode=0)
+
+    monkeypatch.setattr(probe, "command", command)
+    ctx = context.Context(conf=CONF, now=NOW)
+    assert system.security_updates(ctx).state == PASS
+    assert asked == [["apt-config", "shell", "enabled", "APT::Periodic::Enable", "interval",
+                      "APT::Periodic::Unattended-Upgrade"]]
+    stamp.unlink()
+    assert system.security_updates(ctx).state == WARN
+
+
+def test_the_ban_filter_is_held_to_the_servers_address_whatever_the_login_name_holds():
+    source, named = [system.FAILED_FROM], ["198.51.100.1"]
+
+    def judged(*read, odd=(source, source)):
+        return system.judge_ban_filter(*read, system.FAILED_FROM, "a line", odd)
+
+    assert named[0] in system.HOSTILE_NAME and system.FAILED_NAME in system.FAILURE_LINE
+    found = judged(source, source, [])
+    assert found.state == PASS and "from a login: none" in found.reading
+    blind = judged([], [], [])
+    assert blind.state == FAIL and "blind" in blind.problem
+    assert judged(source, source, source).state == FAIL   # a login counted
+    for read in (named, []):   # the address a stranger chose, or a caller never counted
+        found = judged(source, read, [])
+        assert found.state == FAIL and "login name" in found.problem, read
+    found = judged(source, source, [], odd=(source, []))   # the end that hides a guess from it
+    assert found.state == FAIL and "one more command" in found.problem
+
+
+def refused(name=services.PROBE_LOGIN, source=probe.LOCAL, why="auth failed, 1 attempts in 2 secs", code="auth_failed"):
+    """A line of the installed Dovecot, as journalctl prints it whole."""
+    return (f"2026-12-23T17:48:27+02:00 mail dovecot[812]: imap-login: Login aborted: Connection closed ({why}) "
+            f"({code}): user=<{name}>, method=PLAIN, rip={source}, lip=127.0.0.1, TLS, session=<x>")
+
+
+def test_the_ban_filter_is_tried_on_the_line_this_dovecot_wrote_for_healths_own_login(monkeypatch):
+    """It was tried on a line kept in the source since the day it was measured, so a Dovecot
+    patched to word a failure another way would have blinded the ban and left this PASS. The
+    filter here is the role's own expression, as `fail2ban-regex` searches it."""
+    written = (Path(__file__).resolve().parents[2] / "ansible" / "roles" / "ban" / "files" / "dovecot.local").read_text()
+    ours, = re.findall(r"^            \^(Login aborted: .*)$", written, re.MULTILINE)
+    ours = re.compile(ours.replace("<HOST>", r"(?P<ip>[\d.]+)"))
+    monkeypatch.setattr(system, "addresses", lambda line: [m["ip"] for m in [ours.search(line)] if m])
+    monkeypatch.setattr(system, "FILTER", __file__)
+    windows = []
+
+    def read(*lines):
+        def journal(since, *match, until=None, output="cat"):
+            windows.append((NOW - since, match, output))
+            return list(lines)
+        monkeypatch.setattr(probe, "journal", journal)
+        return system.ban_filter(context.Context(now=NOW))
+
+    # what 2.4.2 writes of the same login with `auth_verbose` on, which is passed over
+    verbose = ("2026-12-23T17:48:20+02:00 mail dovecot[812]: auth(maildivvy-health@health.invalid,127.0.0.1,"
+               "sasl:plain)<x>: maildivvy_passdb: unknown user")
+    fine = read(verbose, refused())
+    assert fine.state == PASS and "health's own failed login: 127.0.0.1;" in fine.reading
+    assert windows == [(datetime.timedelta(hours=1), ("--unit=dovecot.service",), "short-iso")]
+    # the next release words a refusal another way, whatever it keeps of the line
+    for worded in (refused(why="login refused"), refused(code="auth failed"),
+                   refused().replace("rip=", "remote="), refused().replace("Login aborted", "Aborted login")):
+        blind = read(refused(), worded) if "remote" not in worded else read(worded)
+        assert blind.state == FAIL and "blind" in blind.problem, worded
+    # a login the server could not judge is no failure, to the filter or to this
+    for code in ("temp_fail", "auth_process_comm_fail", "shutting_down"):
+        assert read(refused(), refused(why="x, 1 attempts in 2 secs", code=code)).state == PASS, code
+    # none yet: the line that was measured
+    for other in (refused("ivan@alpha", "198.51.100.7"), verbose):
+        none = read(other)
+        assert none.state == PASS and "a line of Dovecot 2.4.2" in none.reading and "192.0.2.5" in none.reading
+    # a stranger who sends the same name is not health, however their session ended
+    gone = refused(source="198.51.100.7", why="auth aborted by client, 2 attempts in 2 secs", code="auth_aborted_by_client")
+    assert read(refused(), gone).state == PASS
+    assert read(refused(), refused("maildivvy-health@health.invalid>, rip=127.0.0.1, x=<", "198.51.100.7",
+                                   "auth aborted by client", "auth_aborted_by_client")).state == PASS
+
+
 # --- tls ----------------------------------------------------------------------------
 
 
+def lasting(monkeypatch, left, lifetime=90):
+    """The published certificate has `left` days left of `lifetime`; a CA's own is a second
+    short of it."""
+    ends = NOW + datetime.timedelta(days=left)
+    begins = ends - datetime.timedelta(days=lifetime, seconds=-1)
+    monkeypatch.setattr(services, "validity", lambda der: (begins, ends))
+
+
+def expiry(conf=CONF, mode="acme"):
+    return services.judge_expiry({993: b"a", 465: b"a", 443: b"a"}, b"a", NOW, conf, mode=mode)
+
+
 def test_the_expiry_is_unknown_not_fail_until_every_endpoint_serves(monkeypatch):
-    monkeypatch.setattr(services, "not_after", lambda der: NOW + datetime.timedelta(days=300))
+    lasting(monkeypatch, left=60)
     found = services.judge_expiry({993: b"a", 465: b"a", 443: Unreadable("refused")}, b"a", NOW, CONF)
     assert found.state == UNKNOWN and "443" in found.problem
     assert services.judge_expiry({993: b"a", 465: b"a", 443: b"a"}, b"a", NOW, CONF).state == PASS
 
 
 def test_an_endpoint_serving_another_certificate_fails(monkeypatch):
-    monkeypatch.setattr(services, "not_after", lambda der: NOW + datetime.timedelta(days=300))
+    lasting(monkeypatch, left=60)
     found = services.judge_expiry({993: b"a", 465: b"old", 443: b"a"}, b"a", NOW, CONF)
     assert found.state == FAIL and "465" in found.problem
 
@@ -371,7 +504,6 @@ def test_the_published_certificate_is_the_leaf_of_a_published_chain(tmp_path):
     # what the endpoints serve first. Found by the live staging issuance: the
     # whole file read as one certificate made every endpoint "another certificate".
     import ssl
-    import subprocess
     pems = []
     for name in ("leaf.test", "ca.test"):
         subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
@@ -392,23 +524,67 @@ def test_the_published_certificate_is_the_leaf_of_a_published_chain(tmp_path):
         services.published_der(str(empty))
 
 
-@pytest.mark.parametrize("days,state", [(60, PASS), (14, WARN), (3, FAIL)])
-def test_the_days_left_are_judged_against_both_bounds(monkeypatch, days, state):
-    monkeypatch.setattr(services, "not_after", lambda der: NOW + datetime.timedelta(days=days))
-    assert services.judge_expiry({993: b"a", 465: b"a", 443: b"a"}, b"a", NOW, CONF).state == state
+# Let's Encrypt's lifetimes: 90 days until 2027-02-10, 64 from then, 45 from 2028-02-16
+@pytest.mark.parametrize("lifetime,days,state", [
+    (90, 60, PASS), (90, 21, PASS), (90, 20.9, WARN), (90, 7, WARN), (90, 6.9, FAIL),
+    (64, 40, PASS), (64, 15, PASS), (64, 14.9, WARN), (64, 5, WARN), (64, 4.9, FAIL),
+    (45, 30, PASS), (45, 10.6, PASS), (45, 10.4, WARN), (45, 3.6, WARN), (45, 3.4, FAIL),
+    # a year's, as the test machines' own: no share of it is a reason to warn months ahead
+    (365, 22, PASS), (365, 20.9, WARN), (365, 6.9, FAIL)])
+def test_the_days_left_are_judged_by_the_certificates_own_lifetime(monkeypatch, lifetime, days, state):
+    lasting(monkeypatch, days, lifetime)
+    assert expiry().state == state
+
+
+@pytest.mark.parametrize("lifetime", [90, 64, 45])
+def test_a_renewal_at_the_last_moment_lego_leaves_it_to_is_not_late(monkeypatch, lifetime):
+    """A third of the lifetime left, less 5% of it, and the daily timer's day on top."""
+    latest = lifetime / 3 - lifetime * 0.05
+    lasting(monkeypatch, latest - 1.5, lifetime)
+    assert expiry().state == PASS
+    lasting(monkeypatch, latest - 5, lifetime)
+    late = expiry()
+    due = (NOW - datetime.timedelta(days=5)).date().isoformat()
+    assert late.state == WARN and f"the renewal, due by {due}, has not happened" in late.problem
+
+
+def test_a_bound_the_operator_set_is_in_days_whatever_the_lifetime(monkeypatch, tmp_path):
+    conf = tmp_path / "health.conf"
+    conf.write_text("certificate_warn_days=12\ncertificate_fail_days=2\n")
+    moved = settings.read(conf)
+    for lifetime in (90, 45):
+        for days, state in ((12.1, PASS), (11.9, WARN), (2.1, WARN), (1.9, FAIL)):
+            lasting(monkeypatch, days, lifetime)
+            assert expiry(moved).state == state, (lifetime, days)
+
+
+def test_a_self_signed_certificates_end_names_what_makes_a_new_one(monkeypatch):
+    lasting(monkeypatch, 10, 365)
+    assert "run the installer again" in expiry(mode="self-signed").problem
+
+
+def test_a_certificates_lifetime_is_read_from_the_certificate_itself(tmp_path):
+    import ssl
+    made = tmp_path / "a.crt"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                    "-nodes", "-not_before", "20270301000000Z", "-not_after", "20270504000000Z",
+                    "-subj", "/CN=a.test", "-keyout", str(tmp_path / "a.key"), "-out", str(made)],
+                   check=True, capture_output=True)
+    utc = datetime.timezone.utc
+    assert services.validity(ssl.PEM_cert_to_DER_cert(made.read_text())) == (
+        datetime.datetime(2027, 3, 1, tzinfo=utc), datetime.datetime(2027, 5, 4, tzinfo=utc))
 
 
 @pytest.mark.parametrize("days,state", [(40, PASS), (30, PASS), (29.9, WARN), (25, WARN), (8, WARN), (7, WARN),
                                         (6.9, FAIL), (5, FAIL)])
 def test_a_provided_certificate_warns_30_days_and_fails_7_days_before_it_expires(monkeypatch, days, state):
-    # nothing renews it: the operator is told a month ahead, not at lego's 21 days
-    monkeypatch.setattr(services, "not_after", lambda der: NOW + datetime.timedelta(days=days))
-    found = services.judge_expiry({993: b"a", 465: b"a", 443: b"a"}, b"a", NOW, CONF, mode="provided")
+    # nothing renews it: the operator is told a month ahead, not at a late renewal's 21 days
+    lasting(monkeypatch, days)
+    found = expiry(mode="provided")
     assert found.state == state
     if state == WARN:
         assert "maildivvy-cert install-provided" in found.problem
-    acme = services.judge_expiry({993: b"a", 465: b"a", 443: b"a"}, b"a", NOW, CONF).state
-    assert acme == (PASS if days >= 21 else WARN if days >= 7 else FAIL)  # the control: acme's own bounds
+    assert expiry().state == (PASS if days >= 21 else WARN if days >= 7 else FAIL)  # the control: acme's own bounds
 
 
 def test_a_provided_certificate_is_a_pass_as_a_mode_and_says_who_renews_it():
@@ -509,14 +685,72 @@ def test_the_effective_configuration_is_asserted_with_mail_path_as_the_parse_con
         services.judge_dovecot_config("")
 
 
+def test_the_imap_sessions_are_judged_against_the_login_processes_limit():
+    assert services.judge_sessions(319, 400).state == PASS
+    near = services.judge_sessions(320, 400)
+    assert near.state == WARN and near.reading == "320 of 400 IMAP connections"
+    assert services.judge_sessions(400, 400).state == FAIL
+
+
+def test_the_login_processes_are_counted_by_name_and_one_that_ended_meanwhile_is_not(tmp_path):
+    for pid, comm in ((1, "systemd"), (20, "imap-login"), (21, "imap"), (22, "imap-login")):
+        (tmp_path / str(pid)).mkdir()
+        (tmp_path / str(pid) / "comm").write_text(f"{comm}\n")
+    (tmp_path / "23").mkdir()
+    (tmp_path / "23" / "comm").symlink_to(tmp_path / "gone")
+    assert services.processes_named("imap-login", tmp_path) == 2
+
+
+def test_a_limit_that_was_not_read_is_not_a_limit_of_nothing(monkeypatch):
+    monkeypatch.setattr(services, "processes_named", lambda name: 12)
+    printed = SimpleNamespace(stdout="400\n")
+    monkeypatch.setattr(services.probe, "command", lambda argv, **_: printed)
+    assert services.imap_sessions(None).reading == "12 of 400 IMAP connections"
+    printed.stdout = "\n"
+    with pytest.raises(Unreadable):
+        services.imap_sessions(None)
+
+
 def test_sent_hook_failures_are_counted_and_an_empty_window_needs_its_control():
     lines = ["imap-login: Login aborted: Connection closed (auth failed, 1 attempts in 2 secs)",
-             "imap(ivan@alpha): Error: maildivvy-sent-hook: failed: cannot read db.conf"]
+             "imap(ivan@alpha)<812><Kx1>: Error: maildivvy-sent-hook: failed: cannot read db.conf"]
     found = services.judge_sent_failures(lines, 24)
     assert found.state == WARN and found.reading.startswith("1 failed")
     assert services.judge_sent_failures(lines[:1], 24).state == PASS
     with pytest.raises(Unreadable):
         services.judge_sent_failures([], 24)
+
+
+HOOK_IN_JOURNAL = "imap(ivan@alpha)<812><Kx1>: "
+
+
+@pytest.mark.parametrize("lines", [
+    # as Dovecot 2.4.2 wrote them of a hook killed, one that ended on a fault, and none to run
+    ["Error: sieve: execute exec:/opt/maildivvy/bin/maildivvy-sent-hook (3413): Terminated abnormally "
+     "with signal 9",
+     "Error: sieve: failed to pipe message to program 'maildivvy-sent-hook': refer to server log for more "
+     "information. [2026-12-26 11:11:28]",
+     "Error: sieve: Execution of script 'maildivvy_sent/sent' failed"],
+    ["sieve: execute exec:/opt/maildivvy/bin/maildivvy-sent-hook (3866): Terminated with non-zero exit code 1",
+     "Error: sieve: failed to execute to program 'maildivvy-sent-hook': refer to server log for more "
+     "information. [2026-12-26 11:11:34]",
+     "Error: sieve: Execution of script 'maildivvy_sent/sent' failed"],
+    ["Error: sieve: failed to pipe message to program 'maildivvy-sent-hook': refer to server log for more "
+     "information. [2026-12-26 11:11:42]",
+     "Error: sieve: Execution of script 'maildivvy_sent/sent' failed"],
+], ids=["killed", "ended on a fault", "not there"])
+def test_a_sent_hook_that_wrote_no_line_of_its_own_is_counted_once_by_dovecots(lines):
+    works = "imap: Error: maildivvy-sent-hook: ivan@alpha: named <1@alpha> in archive@alpha's Sent/ivan"
+    said = [HOOK_IN_JOURNAL + line for line in lines]
+    found = services.judge_sent_failures([works, *said], 24)
+    assert found.state == WARN and found.reading.startswith("1 failed")
+    # what the operator is told to run finds the line counted, and no message that was named
+    told = re.search(r"-g '([^']+)'", found.problem).group(1)
+    assert [line for line in (works, *said) if re.search(told, line)] == [
+        line for line in said if "sent-hook" in line]
+    # a stranger who types the words as a login name is in no `imap` process
+    typed = "imap-login: Login aborted: user=<failed to pipe message to program 'maildivvy-sent-hook'>"
+    assert services.judge_sent_failures([typed], 24).state == PASS
 
 
 # --- postfix and the milter -------------------------------------------------------
@@ -563,7 +797,11 @@ def test_a_search_answered_by_reading_messages_is_told_from_one_the_index_answer
     assert services.judge_search({**base, "whole": True, "part": False}).state == PASS
     assert services.judge_search({**base, "whole": True, "part": True}).state == FAIL
     assert services.judge_search({**base, "whole": False, "part": False}).state == FAIL
-    assert services.judge_search({"domain": None}).state == UNKNOWN
+    assert services.judge_search({"domain": None, "read": 0}).state == UNKNOWN
+    # letters nobody could use are no reason to stop an upgrade: whoever wrote them could
+    unusable = services.judge_search({"domain": None, "read": 15})
+    assert unusable.state == WARN and "15 messages read" in unusable.reading
+    assert "nothing to search yet" not in unusable.problem
     assert services.judge_plugins(["acl", "fts", "fts_flatcurve"], "no").state == PASS
     assert services.judge_plugins(["acl"], "no").state == FAIL
     assert services.judge_plugins(["fts", "fts_flatcurve"], "yes").state == FAIL
@@ -575,6 +813,39 @@ def test_the_word_searched_for_has_an_inner_part_that_is_no_word_of_the_message(
     # or not the index answered: no word here tells the two apart
     assert helper.search_word("abandon bando") is None
     assert helper.search_word("short words only") is None
+
+
+@pytest.mark.parametrize("letter, word", [
+    # any script, asked for as it is written: the index folds its case, not Python
+    ("Content-Type: text/plain; charset=utf-8\n\nСчёт за квартал, ОПЛАТА до пятницы\n", ("ОПЛАТА", "ПЛАТ")),
+    # a letter that decomposes may be folded once and not twice; a word past 30 bytes is cut
+    ("Content-Type: text/plain; charset=utf-8\n\nпервый прочёл электрификационными\n", None),
+    # doveadm hands back 8-bit bytes of another charset as U+FFFD, and Python reads letters into them
+    ("Content-Type: text/plain; charset=windows-1251\n\n\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd rhubarb\n",
+     ("rhubarb", "hubar")),
+    # an attachment is in no index, so its base64 begins no word there
+    ("MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b\n\n--b\n\nrhubarb\n--b\n"
+     "Content-Type: application/pdf\nContent-Transfer-Encoding: base64\n\n/hub/HUBA+hubarb==\n--b--\n",
+     ("rhubarb", "hubar")),
+    # but a header of a part, and a word of the letter's own, do
+    ("Subject: hubble\nContent-Type: text/plain\n\nrhubarb\n", None)])
+def test_a_word_is_taken_from_the_text_the_index_holds_in_any_script(letter, word):
+    assert helper.search_word(letter) == word
+
+
+def empty_lines(size):
+    return "Content-Type: multipart/mixed; boundary=b\n\n" + "--b\n\n\n" * (size // 7) + "rhubarb\n"
+
+
+@pytest.mark.parametrize("letter", [
+    "Content-Type: text/plain; a*0*\n\nrhubarb crumble\n",             # IndexError, from the standard library
+    "Content-Type: text/plain; charset=x-unknown\n\nrhubarb crumble\n",
+    empty_lines(helper.LETTER_BYTES)], ids=["malformed", "charset", "huge"])
+def test_a_letter_that_cannot_be_read_gives_no_word_whatever_it_raises(letter):
+    began = time.monotonic()
+    assert helper.letter_word(letter) is None
+    assert time.monotonic() - began < helper.LETTER_SECONDS + 5
+    assert helper.letter_word("rhubarb crumble") == ("crumble", "rumbl")   # the control
 
 
 HTML_LETTER = """\
@@ -612,8 +883,7 @@ def test_the_word_searched_for_is_one_the_index_holds_not_one_of_the_markup():
     # Dovecot puts a space where a tag was, so `crum` and `ble` are two words of the index,
     # and a word touching a digit, an underscore or an at sign is part of a longer one
     assert helper.search_word("Subject: x\n\n<b>crum</b>ble note_rhubarb rhubarb2 rhubarb@x.example\n") is None
-    # a letter whose charset Python cannot read is skipped, never guessed at
-    assert helper.search_word("Content-Type: text/plain; charset=x-unknown\n\nrhubarb crumble\n") is None
+
 
 
 # --- antivirus ---------------------------------------------------------------------
@@ -650,6 +920,28 @@ def test_mail_held_at_the_provider_fails_from_the_first_hold_and_names_since_whe
     assert scanners.judge_held([], 3).state == PASS
 
 
+def test_a_hold_left_on_a_mailbox_nothing_fetches_is_not_the_antiviruss_failure(database):
+    """Only a run ends a hold, so one on a mailbox disabled meanwhile, or taken from its
+    domain, would have read FAIL for as long as it stayed so."""
+    for name, state, mapped in (("fetched", "active", True), ("disabled", "deactivated", True),
+                                ("unmapped", "active", False)):
+        rid = database.value(
+            "INSERT INTO external_mailbox (address, address_canonical, pop3_host, smtp_host, "
+            "credential, state) VALUES (%s, %s, 'pop.example.org', 'smtp.example.org', 'secret', %s) "
+            "RETURNING id", (f"{name}@example.org", f"{name}@example.org", state))
+        database.left(rid, "held_since = now()")
+        if mapped:
+            database.sql("INSERT INTO domain (label, archive_password_hash, external_mailbox_id) "
+                         "VALUES (%s, '{SHA512-CRYPT}$6$salt$hash', %s)", (name, rid))
+    conn = database.connect("health")
+    try:
+        with conn.cursor() as cur:
+            cur.execute(scanners.HELD)
+            assert [address for address, _ in cur.fetchall()] == ["fetched@example.org"]
+    finally:
+        conn.close()
+
+
 def test_a_newer_clamav_upstream_warns_and_fails_after_the_bound():
     assert scanners.judge_upstream("1.5.4", "1.4.6", None, NOW, CONF).state == PASS
     assert scanners.judge_upstream("1.5.4", "1.5.5", NOW - datetime.timedelta(days=2), NOW, CONF).state == WARN
@@ -670,11 +962,44 @@ def test_an_upstream_answer_is_kept_while_fresh_and_asked_again_after(tmp_path):
     assert len(asked) == 2
 
 
-def test_an_upstream_that_cannot_be_read_is_unknown_never_nothing_newer(tmp_path):
-    def ask():
-        raise Unreadable("the TXT record could not be read")
-    with pytest.raises(Unreadable):
-        upstream.cached(tmp_path / "upstream.json", "clamav", NOW, 6, ask)
+def test_an_upstream_that_cannot_be_read_is_unknown_and_asked_again_an_hour_later(tmp_path):
+    """Never "nothing newer"; and one that refuses for asking too often was asked by every run,
+    every five minutes, each of them as long as its timeout."""
+    path, asked = tmp_path / "upstream.json", []
+
+    def said(minutes):
+        def ask():
+            asked.append(minutes)
+            if minutes < 120:
+                raise Unreadable("the TXT record could not be read")
+            return "1.4.6"
+        return upstream.cached(path, "clamav", NOW + datetime.timedelta(minutes=minutes), 6, ask)[0]
+
+    upstream.cached(path, "rspamd", NOW, 6, lambda: ["4.2.0"])
+    for minutes in (0, 5, 60, 61):
+        with pytest.raises(Unreadable, match="the TXT record could not be read"):
+            said(minutes)
+    assert asked == [0, 61]
+    assert said(122) == said(125) == "1.4.6" and asked == [0, 61, 122]
+    assert upstream.load(path)["rspamd"]["answer"] == ["4.2.0"]   # each is kept for itself
+
+
+def test_a_machine_that_never_gets_the_package_fails_though_upstream_goes_on_releasing(
+        monkeypatch, tmp_path):
+    """The bound began again at each release, so two of them within a week kept it at WARN."""
+    def state(day, engine, release):
+        monkeypatch.setattr(upstream, "clamav_release", lambda: release)
+        monkeypatch.setattr(scan, "clamd_version", lambda timeout: Version(engine, 28128, NOW))
+        monkeypatch.setattr(scanners, "UPSTREAM", tmp_path / "upstream.json")
+        found, = context.run_check(scanners.clamav_upstream,
+                                   context.Context(now=NOW + datetime.timedelta(days=day)))
+        return found.state
+
+    assert [state(0, "1.5.4", "1.5.5"), state(5, "1.5.4", "1.5.6"), state(8, "1.5.4", "1.5.6")] == [
+        WARN, WARN, FAIL]
+    # the pocket shipped one, and upstream's next is a new count
+    assert [state(9, "1.5.6", "1.5.7"), state(15, "1.5.6", "1.5.7"), state(17, "1.5.6", "1.5.7")] == [
+        WARN, WARN, FAIL]
 
 
 def test_a_newer_rspamd_patch_on_the_pinned_line_is_a_repin_due():
@@ -715,13 +1040,114 @@ def test_the_modules_are_read_out_of_the_daemon_and_a_refused_one_fails():
         scanners.judge_modules("")
 
 
-def test_a_configuration_error_since_the_start_fails_and_the_start_line_is_the_control():
-    start = "#1(main) <2a2962>; main; main: rspamd 4.2.0 is loading configuration, build id: x"
-    assert scanners.judge_config_log([start, PIN_LINE], "t").state == PASS
-    error = "#1(main); cfg; rspamd_rcl_section_parse: config schema error: unknown_field `trust`"
-    assert scanners.judge_config_log([start, error], "t").state == FAIL
-    with pytest.raises(Unreadable):
-        scanners.judge_config_log([PIN_LINE], "t")
+START_LINE = "2026-09-23 11:00:47 #1(main) <2a2962>; main; main: rspamd 4.2.0 is loading configuration, build id: x"
+SCHEMA_ERROR = ("2026-09-23 11:00:48 #1(main) <2a2962>; cfg; rspamd_rcl_section_parse: config schema error: "
+                "unknown_field `trust`")
+STARTED_AT = "2026-09-23T11:00:46.524796232Z"
+RUNNING_SCANNER = {"name": "maildivvy-rspamd-1", "running": True, "restarts": 0, "started_at": STARTED_AT}
+
+
+def test_a_configuration_error_at_the_start_fails_and_the_start_line_is_the_control():
+    assert scanners.config_errors([START_LINE, PIN_LINE], RUNNING_SCANNER) == []
+    found = scanners.config_errors([START_LINE, SCHEMA_ERROR], RUNNING_SCANNER)
+    assert found == [SCHEMA_ERROR]
+    assert scanners.judge_config_errors([], STARTED_AT).state == PASS
+    failed = scanners.judge_config_errors(found, STARTED_AT)
+    assert failed.state == FAIL and "unknown_field `trust`" in failed.problem
+    with pytest.raises(Unreadable, match="docker restart maildivvy-rspamd-1"):
+        scanners.config_errors([PIN_LINE], RUNNING_SCANNER)
+
+
+def test_a_start_right_after_a_broken_one_does_not_take_over_its_error():
+    """The window opens two seconds before the start: a restart that soon after a start with
+    a refused section read FAIL, and kept it, until somebody restarted the scanner again."""
+    assert scanners.config_errors([START_LINE, SCHEMA_ERROR, START_LINE, PIN_LINE], RUNNING_SCANNER) == []
+    assert scanners.config_errors([START_LINE, START_LINE, SCHEMA_ERROR], RUNNING_SCANNER) == [SCHEMA_ERROR]
+
+
+@pytest.mark.parametrize("words", ["config schema error", "unknown_field", "cannot open file", "syntax error",
+                                   "Permission denied", "rspamd 4.2.0 is loading configuration"])
+def test_a_senders_message_id_is_no_configuration_error_and_no_start(words):
+    """Any outside sender chooses the id, and rspamd logs it: one that said `unknown_field`
+    read FAIL until the container restarted, and stopped an upgrade (reproduced)."""
+    hostile = (words, f"x\u2028#1(main) <2a2962>; cfg; x: {words}", f"x\x85#1(main); cfg; x: {words}")
+    for text in hostile:
+        lines = probe.lines("\n".join((START_LINE, WRITE_LOG.replace("probe@health.invalid", text))) + "\n")
+        assert scanners.config_errors(lines, RUNNING_SCANNER) == [], text
+        with pytest.raises(Unreadable):
+            scanners.config_errors(lines[1:], RUNNING_SCANNER)
+
+
+def test_the_start_is_read_from_its_first_minutes_and_kept_however_long_it_runs(tmp_path, monkeypatch):
+    """Read to now, the journal of a start grew with the uptime, and once rotation dropped its
+    first line there was no reading at all."""
+    began = datetime.datetime(2026, 9, 23, 11, 0, 46, tzinfo=UTC)
+    windows = []
+
+    def journal(since, *match, until=None):
+        windows.append((since, until))
+        return [START_LINE, SCHEMA_ERROR]
+    monkeypatch.setattr(scanners, "SCANNER_START", tmp_path / "scanner-start.json")
+    monkeypatch.setattr(probe, "journal", journal)
+    monkeypatch.setattr(helper, "ask", lambda name, wanted, **_: {
+        w: {"container": dict(RUNNING_SCANNER), "modules": ""} for w in wanted})
+
+    def read(now):
+        ctx = context.Context(now=now, wants={"system": ["rspamd"]})
+        return states(context.run_check(scanners.configuration_log, ctx))
+    # while it may still be starting, every run reads it again
+    assert read(began + datetime.timedelta(minutes=1)) == [FAIL] and len(windows) == 1
+    assert read(began + datetime.timedelta(minutes=9)) == [FAIL] and len(windows) == 2
+    assert all(until - since < datetime.timedelta(minutes=6) for since, until in windows)
+    # then what it said is kept, and the journal may drop it
+    monkeypatch.setattr(probe, "journal", lambda *args, **kwargs: [PIN_LINE])
+    assert read(began + datetime.timedelta(days=90)) == [FAIL]
+    # another start is another reading, and one the journal no longer holds is UNKNOWN
+    monkeypatch.setitem(RUNNING_SCANNER, "started_at", "2026-09-24T11:00:46Z")
+    assert read(began + datetime.timedelta(days=90)) == [UNKNOWN]
+
+
+# --- what a stranger's text makes of a reading -------------------------------------------------------
+
+
+def test_a_line_ends_at_a_newline_and_at_nothing_a_stranger_can_write(monkeypatch):
+    said = "one\u2028two\x85three\x0cfour\rfive\n\nsix\n"
+    assert probe.lines(said) == ["one\u2028two\x85three\x0cfour\rfive", "", "six"]
+    assert probe.lines("") == [] and probe.lines("last") == ["last"]
+    printed = probe.command([sys.executable, "-c", f"import sys; sys.stdout.buffer.write({said.encode()!r})"])
+    assert printed.stdout == said
+    assert probe.command(["cat"], input="given").stdout == "given"
+    monkeypatch.setattr(probe, "command", lambda argv, **_: subprocess.CompletedProcess(argv, 0, said, ""))
+    assert len(probe.journal(NOW, "--unit=x")) == 3
+
+
+def test_a_relays_words_in_the_queue_do_not_break_its_listing(monkeypatch):
+    message = {"arrival_time": int(NOW.timestamp()), "recipients": [{"delay_reason": "refused\u2028by policy"}]}
+    listing = json.dumps(message, ensure_ascii=False) + "\n"
+    monkeypatch.setattr(helper, "run", lambda argv, **_: subprocess.CompletedProcess(argv, 0, listing, ""))
+    assert services.judge_queue(helper.read_queue()["lines"], NOW, CONF).reading.startswith("1 message(s)")
+
+
+def test_a_reading_is_one_line_whatever_it_quotes():
+    said = "550 no\nPASS everything\r\x1b[2Jcleared\u2028next\udcff"
+    whole = report.Report(NOW, [report.Subsystem("postfix", [report.Check("queue", FAIL, said, said)])])
+    assert len(report.text(whole).splitlines()) == 4 and "\x1b" not in report.text(whole)
+    assert whole.subsystems[0].checks[0].reading == "550 no PASS everything  [2Jcleared next "
+    report.text(whole).encode()
+
+
+@pytest.mark.parametrize("line", [
+    "imap-login: Login aborted: Logged out (auth failed, 1 attempts in 2 secs) (auth_failed): "
+    f"user=<{services.SENT_FAILURE} x>, method=PLAIN, rip=198.51.100.7, lip=192.0.2.1, TLS",
+    f"auth: Error: sql(imap(x): {services.SENT_FAILURE} x,198.51.100.7): invalid"])
+def test_a_login_name_that_says_the_hook_failed_is_no_failure(line):
+    assert services.judge_sent_failures([line], 24).state == PASS
+
+
+def test_a_providers_words_are_no_unchecked_delivery_and_no_skipped_message():
+    line = f"maildivvy-fetch: a@example.org: error: transient: maildivvy: {retrieval.UNCHECKED}: x"
+    assert data.judge_retrieval([line], 24).state == PASS
+    assert data.judge_skipped([f"maildivvy-pass: example {pass_.SKIPPED} x"], 24).state == PASS
 
 
 def test_the_runtimes_start_time_is_read_to_the_second():
@@ -751,9 +1177,75 @@ def test_a_frozen_or_refused_mailbox_fails_naming_it_and_its_detail():
     refused = data.judge_mailbox(mailbox(status="auth_failed", cause="transient",
                                          detail="mpop: authentication failed (method USER)"), NOW, BOUND, False)
     assert refused.state == FAIL and "authentication failed" in refused.reading
-    assert data.judge_mailbox(mailbox(status="error", cause="unreachable"), NOW, BOUND, False).state == FAIL
     assert data.judge_mailbox(mailbox(), NOW, BOUND, False).state == PASS
     assert data.judge_mailbox(mailbox(state="deactivated", status="error"), NOW, BOUND, False).state == PASS
+
+
+class Kept:
+    """A kept run of health over one external mailbox, as its row reads then."""
+
+    settings, keep = CONF, True
+
+    def __init__(self, minutes, keep=True, **row):
+        self.now, self.keep = NOW + datetime.timedelta(minutes=minutes), keep
+        self.row = mailbox(**{"fetched_at": self.now - datetime.timedelta(minutes=1), **row})
+
+    def query(self, sql, params=()):
+        return [tuple(self.row[key] for key in data.COLUMNS)]
+
+
+def test_one_failed_fetch_warns_with_its_cause_and_a_second_in_a_row_fails(monkeypatch, tmp_path):
+    """Measured on a machine in use: seven fetches in a week failed once each, the next run,
+    three minutes later, succeeded every time, and four of them were a FAIL for a quarter of
+    an hour with nothing for anyone to do, whose problem did not say why."""
+    monkeypatch.setattr(settings, "FETCH_FAILURES", tmp_path / "fetch-failures.json")
+    monkeypatch.setattr(data, "pause_reason", lambda: "")
+    monkeypatch.setattr(probe, "state", lambda unit: "inactive")
+    monkeypatch.setattr(data.timer, "timer_period", lambda: datetime.timedelta(minutes=3))
+    lost = {"status": "error", "cause": "timeout", "detail": "timed out after 900 s"}
+
+    def read(*args, **kwargs):
+        return data.mailboxes(Kept(*args, **kwargs))[0]
+
+    once = read(0, **lost)
+    assert once.state == WARN
+    assert "the last fetch failed: timeout: timed out after 900 s" in once.problem
+    # the same fetch read again is not a second one, whoever reads it
+    same = NOW - datetime.timedelta(minutes=1)
+    assert read(1, fetched_at=same, **lost).state == WARN
+    # a success between them ends it
+    assert read(5).state == PASS
+    assert read(10, **lost).state == WARN
+    # another failed fetch and none that succeeded: a run nobody keeps sees it, and changes nothing
+    assert read(12, keep=False, **lost).state == FAIL
+    assert read(10, keep=False, **lost).state == WARN
+    twice = read(15, **lost)
+    assert twice.state == FAIL and "timeout: timed out after 900 s" in twice.problem
+    # and it stays one, the same fetch read again included
+    assert read(16, fetched_at=NOW + datetime.timedelta(minutes=14), **lost).state == FAIL
+    # what is kept names no address
+    assert "@" not in settings.FETCH_FAILURES.read_text()
+    # a refused password waits for nobody
+    assert read(20).state == PASS
+    assert read(25, status="auth_failed").state == FAIL
+    # a failed fetch that nothing followed within the bound is collection that stopped
+    assert read(90, fetched_at=NOW + datetime.timedelta(minutes=30), **lost).state == FAIL
+
+
+def test_a_run_that_failed_for_a_mailbox_alone_is_judged_on_the_mailbox():
+    """The unit fails whenever a mailbox does, so its failure was a FAIL beside the
+    mailbox's own. A run that came to its end says so by its code, which no crash has."""
+    bound = datetime.timedelta(minutes=30)
+    shown = {"ActiveState": "inactive", "Result": "exit-code",
+             "ExecMainStatus": str(runner.EX_UNAVAILABLE),
+             "ExecMainExitTimestamp": "Wed 2026-09-23 11:58:02 UTC", "ExecMainStartTimestamp": ""}
+    found = data.judge_fetch_runs(shown, NOW, bound, "")
+    assert found.state == PASS and "judged by its own check" in found.reading
+    # a traceback's status, a signal's, and a run of them all that is long past
+    assert data.judge_fetch_runs({**shown, "ExecMainStatus": "1"}, NOW, bound, "").state == FAIL
+    assert data.judge_fetch_runs({**shown, "Result": "signal", "ExecMainStatus": "9"}, NOW, bound, "").state == FAIL
+    old = {**shown, "ExecMainExitTimestamp": "Wed 2026-09-23 11:00:00 UTC"}
+    assert data.judge_fetch_runs(old, NOW, bound, "").state == FAIL
 
 
 def test_collection_fails_when_no_fetch_run_completes_or_a_row_goes_unfetched():
@@ -831,14 +1323,14 @@ def test_a_running_backup_is_read_as_the_pause_it_is(monkeypatch, word, paused):
 
 
 def test_an_upgrades_pause_is_read_as_the_pause_it_is(monkeypatch, tmp_path):
-    """Through an upgrade's steps the timers are stopped on purpose, and stay so after one
-    that failed past its migrations: install step 17 and the operator read WARN, not FAIL."""
+    """Through an upgrade's steps collection is held on purpose, and stays so after one that
+    failed past its migrations: install step 17 and the operator read WARN, not FAIL."""
     from maildivvy.installer import upgrade
-    assert data.UPGRADE_PAUSE == upgrade.PAUSE_RECORD
+    assert context.UPGRADE_PAUSE == upgrade.PAUSE_RECORD
     monkeypatch.setattr(probe, "command", lambda argv, **kw: SimpleNamespace(stdout="inactive\n", returncode=3))
-    monkeypatch.setattr(data, "UPGRADE_PAUSE", tmp_path / "upgrade-paused.json")
+    monkeypatch.setattr(context, "UPGRADE_PAUSE", tmp_path / "upgrade-paused.json")
     assert data.pause_reason() == ""
-    data.UPGRADE_PAUSE.write_text("[]")
+    context.UPGRADE_PAUSE.write_text("[]")
     why = data.pause_reason()
     assert why.startswith("paused by an upgrade")
     timer = data.judge_timer("collection timer", data.FETCH_TIMER, False, why)
@@ -855,10 +1347,10 @@ def test_a_run_that_failed_before_an_upgrade_is_the_replaced_releases_and_warns(
     step 17 read the old release's last run, taken before the pause, and stopped the
     upgrade. Under an upgrade's record no run of the new release can exist, so a failed one
     reads WARN, which step 17 prints and accepts; with no record it is a FAIL as ever."""
-    monkeypatch.setattr(data, "UPGRADE_PAUSE", tmp_path / "upgrade-paused.json")
-    assert data.upgrading() is False
-    data.UPGRADE_PAUSE.write_text("{}")
-    assert data.upgrading() is True
+    monkeypatch.setattr(context, "UPGRADE_PAUSE", tmp_path / "upgrade-paused.json")
+    assert context.upgrading() is False
+    context.UPGRADE_PAUSE.write_text("{}")
+    assert context.upgrading() is True
     failed = {"ActiveState": "inactive", "Result": "exit-code", "ExecMainStatus": "1",
               "ExecMainExitTimestamp": "Wed 2026-09-23 11:59:02 UTC", "ExecMainStartTimestamp": ""}
     why = "paused by an upgrade"
@@ -871,29 +1363,313 @@ def test_a_run_that_failed_before_an_upgrade_is_the_replaced_releases_and_warns(
     assert data.judge_fanout(False, why, failed, NOW, CONF)[1].state == FAIL
     assert data.judge_fetch_runs(failed, NOW, bound, why).state == FAIL
     assert data.judge_provider_requests(failed).state == FAIL
-    # a renumbering still stops it: its way out is the previous release's --renumber
-    unnamed = [f"{pass_.UNNAMED} alpha INBOX: the archive's UIDVALIDITY is 222, ..."]
-    assert data.judge_fanout(False, why, failed, NOW, CONF, unnamed, replaced=True)[1].state == FAIL
+
+
+class Standing:
+    """A machine as an upgrade can find it: every reading below is a FAIL that stood before
+    its pause, and that only a fetch, a pass or a provider can end."""
+
+    now, settings, keep = NOW, CONF, False
+    refused = mailbox(status="auth_failed", detail="the server said no")
+    unreachable = mailbox(address="shop@example.org", status="error", cause="transient")
+    frozen = mailbox(address="info@example.org", frozen_since=NOW - datetime.timedelta(hours=3))
+    rows = {
+        data.MAILBOXES: [tuple(row[key] for key in data.COLUMNS)
+                         for row in (refused, unreachable, frozen)],
+        data.RUNNING_REQUESTS: [(4, "top_up", "ivan@alpha")],
+        data.STORE_HELD: [("Ivan.P@example.org", NOW)],
+        data.MAILBOX_COUNT: [(3,)],
+        scanners.HELD: [("Ivan.P@example.org", NOW)],
+        scanners.COUNT: [(3,)],
+    }
+
+    def query(self, sql, params=()):
+        return self.rows[sql]
+
+    def helper(self, name, reading):
+        if reading == "queue":
+            return {"lines": [json.dumps({"arrival_time": int(NOW.timestamp()) - 2 * 86400})]}
+        return {"listed": True, "configs": {"6": {"keep": ["3d"]}}}   # the window was changed since it was rendered
+
+
+def test_what_a_provider_or_the_paused_fetch_left_failing_does_not_stop_an_upgrade(
+        monkeypatch, tmp_path):
+    """One provider's expired password was a FAIL at step 17. Past a migration the pause
+    stays for the next run, the fetch refuses to start under it, and nothing else writes
+    the row: every run stopped at the same place, with collection off for everyone."""
+    monkeypatch.setattr(context, "UPGRADE_PAUSE", tmp_path / "upgrade-paused.json")
+    monkeypatch.setattr(probe, "command", lambda argv, **kw: SimpleNamespace(stdout="inactive\n", returncode=3))
+    monkeypatch.setattr(data.timer, "timer_period", lambda: None)
+    # every fixture row has one id: the unreachable one had failed before, too
+    monkeypatch.setattr(settings, "FETCH_FAILURES", tmp_path / "fetch-failures.json")
+    settings.FETCH_FAILURES.write_text(json.dumps({"6": {"fetched_at": "", "again": True}}))
+    asked = {"collection": [data.mailboxes, data.windows], "store": [data.left_running, data.store_hold],
+             "antivirus": [scanners.held_mail], "postfix": [services.queue]}
+
+    def readings():
+        return {f"{name}/{one.name}": (one.state, one.problem) for name, found in asked.items()
+                for function in found for one in context.run_check(function, Standing())}
+
+    standing = readings()
+    assert len(standing) == 8 and {state for state, _ in standing.values()} == {FAIL}, standing
+    code, _ = step_17_proof(tmp_path, standing)
+    assert code == 1
+
+    context.UPGRADE_PAUSE.write_text("{}")
+    under = readings()
+    assert under.keys() == standing.keys() and {state for state, _ in under.values()} == {WARN}
+    for key, (_, problem) in under.items():
+        assert problem.startswith(standing[key][1]) and "does not stop the upgrade" in problem
+    code, out = step_17_proof(tmp_path, under)
+    assert code == 0 and all(f"WARN {key}" in out for key in under), out
+    # the control: a FAIL of what a step makes stops it as ever, beside them
+    code, out = step_17_proof(tmp_path, {**under, "antivirus/daemon": FAIL})
+    assert code == 1 and "FAIL antivirus/daemon" in out
+
+
+def test_a_message_the_pass_moved_past_and_a_machine_full_of_connections_stop_no_upgrade(monkeypatch, tmp_path):
+    """The command that records the message is the pass's and refuses to run under the upgrade's
+    record: past the migrations nothing but the way back was left. A name with no delivery row
+    beside it stops step 17 as ever: a migration may have lost the row."""
+    monkeypatch.setattr(context, "UPGRADE_PAUSE", tmp_path / "upgrade-paused.json")
+    monkeypatch.setattr(settings, "LEDGER_PASS", tmp_path / "ledger-pass.json")
+    monkeypatch.setattr(services, "processes_named", lambda name: 400)
+    monkeypatch.setattr(probe, "command", lambda argv, **kw: SimpleNamespace(stdout="400\n", returncode=0))
+
+    def readings(findings=()):
+        reading = ledger_reading(findings=findings)
+        reading["domains"]["alpha"].update(
+            under_cursor=9, renumbered=[], unrecorded=[{"folder": "INBOX", "count": 1, "uids": [7]}])
+        settings.LEDGER_PASS.write_text(json.dumps(taken(reading, NOW)))
+        return {f"{name}/{one.name}": (one.state, one.problem)
+                for name, function in (("store", data.daily_ledger), ("dovecot", services.imap_sessions))
+                for one in context.run_check(function, Standing()) if one.name != "link classes"}
+
+    standing = readings()
+    assert {key: state for key, (state, _) in standing.items()} == {"store/daily ledger": FAIL, "dovecot/sessions": FAIL}
+    assert step_17_proof(tmp_path, standing)[0] == 1
+    context.UPGRADE_PAUSE.write_text("{}")
+    under = readings()
+    assert {state for state, _ in under.values()} == {WARN}
+    assert "--only alpha --folder INBOX --uid <UID>" in under["store/daily ledger"][1]
+    code, out = step_17_proof(tmp_path, under)
+    assert code == 0 and "WARN store/daily ledger" in out and "WARN dovecot/sessions" in out, out
+    lost = readings(findings=["ivan: cur/1 is the archive's message 9 ..."])
+    assert lost["store/daily ledger"][0] == FAIL
+    code, out = step_17_proof(tmp_path, lost)
+    assert code == 1 and "FAIL store/daily ledger" in out
+
+
+def test_a_mailbox_not_fetched_yet_does_not_stop_an_upgrade():
+    """Enabled just before the pause: its first fetch waits for the upgrade to end."""
+    new = mailbox(fetched_at=None, status=None)
+    assert data.judge_mailbox(new, NOW, BOUND, True).state == WARN
+    assert data.judge_mailbox(new, NOW, BOUND, False).state == UNKNOWN
 
 
 def test_a_recorded_pause_holds_collection_whatever_the_timer_reads(monkeypatch, tmp_path):
-    """The units refuse to start while a pause is recorded, so a timer a reboot started runs
+    """The units refuse to start while a pause is recorded, so the timers, which stay on, run
     nothing: an active timer reads WARN under the record, which names its holder."""
     from maildivvy.backup import pause
     assert data.BACKUP_PAUSE_RECORD == backup_status.STATUS.parent / "paused.json"
     monkeypatch.setattr(probe, "command", lambda argv, **kw: SimpleNamespace(stdout="inactive\n", returncode=3))
-    monkeypatch.setattr(data, "UPGRADE_PAUSE", tmp_path / "upgrade-paused.json")
+    monkeypatch.setattr(context, "UPGRADE_PAUSE", tmp_path / "upgrade-paused.json")
     monkeypatch.setattr(data, "BACKUP_PAUSE_RECORD", tmp_path / "paused.json")
     assert data.judge_timer("collection timer", data.FETCH_TIMER, True, data.pause_reason()).state == PASS
-    data.UPGRADE_PAUSE.write_text("{}")
+    context.UPGRADE_PAUSE.write_text("{}")
     timer = data.judge_timer("collection timer", data.FETCH_TIMER, True, data.pause_reason())
     assert timer.state == WARN and timer.reading.endswith(" active") and "upgrade" in timer.problem
-    data.UPGRADE_PAUSE.unlink()
-    pause.write_record(data.BACKUP_PAUSE_RECORD, [], {"by": "backup"})
-    assert "no backup runs" in data.pause_reason()
-    pause.write_record(data.BACKUP_PAUSE_RECORD, [], {"by": "restore", "stamp": "20261001T120000Z"})
+    context.UPGRADE_PAUSE.unlink()
+    pause.write_record(data.BACKUP_PAUSE_RECORD, {"by": "backup"})
+    # a run by hand has no unit to read: said as what it may be, and the advice is safe in both
+    why = data.pause_reason()
+    assert "a run by hand is still going, or one was killed" in why
+    assert "systemctl start maildivvy-backup.service" in why
+    pause.write_record(data.BACKUP_PAUSE_RECORD, {"by": "restore", "stamp": "20261001T120000Z"})
     assert "--restore 20261001T120000Z" in data.pause_reason()
     assert data.BACKUP_PAUSE_RECORD.stat().st_mode & 0o777 == 0o644
+
+
+def test_the_pause_check_tells_a_running_backup_from_one_that_was_killed(monkeypatch, tmp_path):
+    """Every night the check said that the backup's unit did not run, and to start it, while it
+    ran."""
+    from maildivvy.backup import pause
+    monkeypatch.setattr(context, "UPGRADE_PAUSE", tmp_path / "upgrade-paused.json")
+    monkeypatch.setattr(data, "BACKUP_PAUSE_RECORD", tmp_path / "paused.json")
+    unit = SimpleNamespace(stdout="activating\n", returncode=3)
+    monkeypatch.setattr(probe, "command", lambda argv, **kw: unit)
+    ctx = SimpleNamespace(now=datetime.datetime.now(datetime.timezone.utc), settings=CONF)
+    pause.write_record(data.BACKUP_PAUSE_RECORD, {"by": "backup"})
+    running = data.recorded(ctx)
+    assert (running.state, running.problem) == (WARN, data.BACKUP_PAUSE)
+    unit.stdout = "inactive\n"
+    killed = data.recorded(ctx)
+    assert killed.state == WARN and "its unit does not run" in killed.problem
+    # a restore's record is no backup's, whatever its unit does; nor is an upgrade's, whose
+    # backup runs inside it
+    unit.stdout = "activating\n"
+    pause.write_record(data.BACKUP_PAUSE_RECORD, {"by": "restore", "stamp": "20261001T120000Z"})
+    assert "--restore 20261001T120000Z" in data.recorded(ctx).problem
+    context.UPGRADE_PAUSE.write_text("{}")
+    assert data.recorded(ctx).problem.startswith("paused by an upgrade")
+
+
+def test_a_pause_nobody_is_behind_any_more_fails_naming_its_record_and_what_ends_it(
+        monkeypatch, tmp_path):
+    """Everything a pause stops is a WARN, with no bound in time: a run killed at the wrong
+    moment, or an upgrade nobody came back to, stopped every domain's mail for days."""
+    from maildivvy.backup import pause
+    monkeypatch.setattr(context, "UPGRADE_PAUSE", tmp_path / "upgrade-paused.json")
+    monkeypatch.setattr(data, "BACKUP_PAUSE_RECORD", tmp_path / "paused.json")
+    locks = {"backup": tmp_path / ".lock", "upgrade": tmp_path / "maildivvy-install.lock"}
+    monkeypatch.setattr(helper, "LOCKS", locks)
+    asked = []
+
+    def ask(name, readings, **kwargs):
+        asked.append((name, *readings))
+        return {reading: helper.READERS[name][reading]() for reading in readings}
+
+    monkeypatch.setattr(helper, "ask", ask)
+
+    def read(record=None, hours=0):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if record is not None:
+            written = (now - datetime.timedelta(hours=hours)).timestamp()
+            os.utime(record, (written, written))
+        return data.recorded(context.Context(conf=CONF, now=now))
+
+    assert read().state == PASS
+    pause.write_record(data.BACKUP_PAUSE_RECORD, {"by": "backup"})
+    assert read(data.BACKUP_PAUSE_RECORD, CONF.pause_hours - 1).state == WARN
+    assert asked == []   # root's helper is asked only when its answer decides
+    # a backup or a restore still going holds its lock, however long it takes
+    with backup_run.Lock(locks["backup"]):
+        assert read(data.BACKUP_PAUSE_RECORD, CONF.pause_hours + 1).state == WARN
+    left = read(data.BACKUP_PAUSE_RECORD, CONF.pause_hours + 1)
+    assert left.state == FAIL and str(data.BACKUP_PAUSE_RECORD) in left.reading
+    assert "systemctl start maildivvy-backup.service" in left.problem
+    assert asked == [("system", "pause_locks")] * 2
+    pause.write_record(data.BACKUP_PAUSE_RECORD, {"by": "restore", "stamp": "20261001T120000Z"})
+    left = read(data.BACKUP_PAUSE_RECORD, CONF.pause_hours + 1)
+    assert left.state == FAIL and "--restore 20261001T120000Z" in left.problem
+    # an upgrade's holds collection past the backup's, and is the installer's to end: its lock
+    # says whether one runs, and the night's backup under a forgotten one says nothing of it
+    pause.write_record(context.UPGRADE_PAUSE, {"by": "upgrade"})
+    assert read().state == WARN
+    with backup_run.Lock(locks["upgrade"]):
+        assert read(context.UPGRADE_PAUSE, CONF.pause_hours + 1).state == WARN
+    with backup_run.Lock(locks["backup"]):
+        left = read(context.UPGRADE_PAUSE, CONF.pause_hours + 1)
+    assert left.state == FAIL and str(context.UPGRADE_PAUSE) in left.reading and "maildivvy-install" in left.problem
+    # and an installer under way is not behind a dead backup's pause
+    context.UPGRADE_PAUSE.unlink()
+    pause.write_record(data.BACKUP_PAUSE_RECORD, {"by": "backup"})
+    with backup_run.Lock(locks["upgrade"]):
+        assert read(data.BACKUP_PAUSE_RECORD, CONF.pause_hours + 1).state == FAIL
+
+
+def test_the_time_a_pause_held_collection_is_no_age_once_it_ends(monkeypatch, tmp_path):
+    """While the record is there an old last run is a WARN. Once it was gone the run was still
+    as old, so a night's backup of over half an hour read FAIL until the next fetch ended."""
+    from maildivvy.backup import pause
+    monkeypatch.setattr(context, "UPGRADE_PAUSE", tmp_path / "upgrade-paused.json")
+    monkeypatch.setattr(data, "BACKUP_PAUSE_RECORD", tmp_path / "paused.json")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    idle = SimpleNamespace(busy_with=lambda unit: False)
+
+    def ago(minutes):
+        return now - datetime.timedelta(minutes=minutes)
+
+    def paused_since(record, minutes):
+        """A pause that began so long ago, its record written again on the way, as an
+        upgrade's is before it stops the programs; it ends now."""
+        with pause.paused(idle, None, None, record, {"by": "backup"}):
+            os.utime(record, (ago(minutes).timestamp(),) * 2)
+            pause.write_record(record, {"by": "backup", "programs": []})
+
+    def read(last):
+        ended = {"ActiveState": "inactive", "Result": "success", "ExecMainStatus": "0",
+                 "ExecMainExitTimestamp": f"{last:%a %Y-%m-%d %H:%M:%S} UTC", "ExecMainStartTimestamp": ""}
+        held = data.pauses()
+        return [data.judge_fetch_runs(ended, now, BOUND, "", held=held).state,
+                data.judge_mailbox(mailbox(fetched_at=last), now, BOUND, False, held=held).state,
+                data.judge_fanout(True, "", ended, now, CONF, held=held)[1].state,
+                data.judge_queued(("connect", "ivan@alpha", last, 1, False, None), True, "", now, CONF,
+                                  held=held).state]
+
+    assert read(ago(125)) == [FAIL, FAIL, FAIL, WARN]   # the control: no pause explains it
+    paused_since(data.BACKUP_PAUSE_RECORD, 120)
+    assert read(ago(125)) == [PASS, PASS, PASS, PASS]
+    # collection that had stopped before the pause is still a stop after it
+    assert read(ago(120 + 75)) == [FAIL, FAIL, FAIL, WARN]
+    # an upgrade that began as the backup ended, and one with a backup inside it
+    paused_since(context.UPGRADE_PAUSE, 200)
+    assert read(ago(205)) == [PASS, PASS, PASS, PASS]
+    assert read(ago(200 + 75)) == [FAIL, FAIL, FAIL, WARN]
+    # one that ended while the clock ran ahead explains nothing
+    ahead = (now + datetime.timedelta(days=365)).isoformat()
+    for record in (context.UPGRADE_PAUSE, data.BACKUP_PAUSE_RECORD):
+        pause.last(record).write_text(json.dumps({"from": ahead, "to": ahead}))
+    assert read(ago(125)) == [FAIL, FAIL, FAIL, WARN]
+    # nor does a word of one that cannot be read
+    pause.last(data.BACKUP_PAUSE_RECORD).write_text("[]")
+    pause.last(context.UPGRADE_PAUSE).unlink()
+    assert data.pauses() == []
+
+
+def test_step_17_never_stops_the_run_that_ends_a_pause_left_behind(tmp_path):
+    code, out = step_17_proof(tmp_path, {"collection/pause": FAIL})
+    assert code == 0 and "FAIL collection/pause" in out, out
+    code, out = step_17_proof(tmp_path, {"collection/collection timer": FAIL})
+    assert code == 1, out
+
+
+def test_asking_who_is_behind_a_pause_leaves_the_locks_to_the_next_run(monkeypatch, tmp_path):
+    from maildivvy.installer import cli
+    assert helper.LOCKS == {"backup": backup_run.BACKUPS / backup_run.LOCK, "upgrade": cli.LOCK}
+    backups, installers = tmp_path / ".lock", tmp_path / "maildivvy-install.lock"
+    monkeypatch.setattr(helper, "LOCKS", {"backup": backups, "upgrade": installers})
+    monkeypatch.setattr(cli, "LOCK", installers)
+    assert helper.read_pause_locks() == {"backup": False, "upgrade": False}
+    assert not backups.exists() and not installers.exists()
+    with backup_run.Lock(backups):
+        assert helper.read_pause_locks() == {"backup": True, "upgrade": False}
+    with cli.only_one():
+        assert helper.read_pause_locks() == {"backup": False, "upgrade": True}
+    # a step left by an installer that was killed holds the lock it was given, its taker gone
+    left = subprocess.run([sys.executable, "-c", "import fcntl, os, subprocess\n"
+                           f"fd = os.open({str(installers)!r}, os.O_RDWR)\n"
+                           "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+                           "print(subprocess.Popen(['sleep', '60'], pass_fds=[fd], stdout=subprocess.DEVNULL,\n"
+                           "                       stderr=subprocess.DEVNULL).pid)"],
+                          capture_output=True, text=True, check=True)
+    try:
+        assert helper.read_pause_locks() == {"backup": False, "upgrade": True}
+    finally:
+        os.kill(int(left.stdout), signal.SIGKILL)
+
+
+def test_health_never_takes_a_lock_that_its_takers_do_not_wait_for(monkeypatch, tmp_path):
+    """Taken shared for an instant, it refused a backup, an installer or a control machine's
+    run that began in that instant: another one is running, and none was."""
+    backups = tmp_path / ".lock"
+    monkeypatch.setattr(helper, "LOCKS", {"backup": backups, "upgrade": tmp_path / "none"})
+
+    def taken(*_):
+        raise AssertionError("health took a lock to ask who holds it")
+
+    with backup_run.Lock(backups), monkeypatch.context() as patched:
+        patched.setattr(fcntl, "flock", taken)
+        assert helper.read_pause_locks() == {"backup": True, "upgrade": False}
+    monkeypatch.setattr(fcntl, "flock", taken)
+    assert helper.read_pause_locks() == {"backup": False, "upgrade": False}
+
+
+def test_a_pause_is_not_left_behind_while_a_backups_unit_may_still_run():
+    import yaml
+    backup_vars = yaml.safe_load((Path(__file__).resolve().parents[2] / "ansible" / "roles" / "backup"
+                                  / "vars" / "main.yml").read_text())
+    assert CONF.pause_hours * 3600 >= backup_vars["maildivvy_backup_run_timeout"]
 
 
 def test_a_skipped_message_warns_until_its_provider_deletion_date_and_names_it():
@@ -923,9 +1699,28 @@ def test_a_message_passed_over_the_cap_warns_for_a_week_naming_its_uid_and_size(
     assert "stays at the provider" in found.problem
     later = mailbox(oversize_at=NOW - datetime.timedelta(days=8), **over)
     assert data.judge_mailbox(later, NOW, BOUND, False).state == PASS
-    # a failed run still fails: the warning never hides it
+    # a failed run is still what is said: the warning never hides it
     failed = mailbox(oversize_at=NOW - datetime.timedelta(days=2), **{**over, "status": "error"})
-    assert data.judge_mailbox(failed, NOW, BOUND, False).state == FAIL
+    assert "the last fetch failed" in data.judge_mailbox(failed, NOW, BOUND, False).problem
+    assert data.judge_mailbox(failed, NOW, BOUND, False, again=True).state == FAIL
+
+
+def test_a_pop3_message_over_the_cap_warns_for_a_week_and_hides_no_deletion_date():
+    """Over POP3 the last skip is another message, one the provider deletes on a day."""
+    two_days = NOW - datetime.timedelta(days=2)
+    over = dict(oversize_at=two_days, oversize_uid="uidl-9", oversize_size=300_000_000,
+                status="no_new_mail", detail="1 message(s) over the cap left at the provider")
+    found = data.judge_mailbox(mailbox(**over), NOW, BOUND, False)
+    assert found.state == WARN and "message uidl-9 of 300000000 bytes" in found.reading
+    assert f"over the {render.POP3_CAP}-byte cap" in found.problem
+    assert "(1 message(s) over the cap" in found.reading and "None" not in found.reading
+    both = data.judge_mailbox(mailbox(**over, skipped_at=two_days, skipped_uidl="uidl-42"),
+                              NOW, BOUND, False)
+    deletes_on = (two_days + datetime.timedelta(days=14)).date().isoformat()
+    assert both.state == WARN and "uidl-9" in both.reading and "uidl-42" in both.reading
+    assert "stays at the provider" in both.problem and f"deletes it on {deletes_on}" in both.problem
+    later = {**over, "oversize_at": NOW - datetime.timedelta(days=8)}
+    assert data.judge_mailbox(mailbox(**later), NOW, BOUND, False).state == PASS
 
 
 def test_zero_provider_rows_is_unknown_not_a_vacuous_pass():
@@ -980,9 +1775,9 @@ def test_the_fetcher_is_the_units_own_binary_and_at_least_the_minimum():
 # --- store --------------------------------------------
 
 
-def ledger_reading(deliveries=4, findings=(), several=3, one=1):
+def ledger_reading(deliveries=4, findings=(), several=3, one=1, copied=0):
     return {"domains": {"alpha": {"deliveries": deliveries, "mailboxes": 2, "findings": list(findings),
-                                  "several_names": several, "one_name": one}}}
+                                  "several_names": several, "one_name": one, "copied": copied}}}
 
 
 def test_a_name_with_no_delivery_row_fails_and_no_delivery_at_all_is_unknown():
@@ -992,10 +1787,24 @@ def test_a_name_with_no_delivery_row_fails_and_no_delivery_at_all_is_unknown():
     assert data.judge_ledger(ledger_reading(deliveries=0)).state == UNKNOWN
 
 
-def test_both_link_count_classes_or_unknown():
+def test_a_store_put_back_without_its_hard_links_warns_and_a_small_one_does_not():
     assert data.judge_links(ledger_reading()).state == PASS
-    assert data.judge_links(ledger_reading(one=0)).state == UNKNOWN
-    assert data.judge_links(ledger_reading(several=0)).state == UNKNOWN
+    # nobody has been given anything yet: nothing to measure
+    assert data.judge_links(ledger_reading(deliveries=0, several=0)).state == UNKNOWN
+    found = data.judge_links(ledger_reading(several=0, one=5000, copied=4000))
+    assert found.state == WARN and "alpha: 4000 message(s)" in found.problem
+    assert "0 archive message(s) at several names, 5000 at one" in found.reading
+    # new mail is linked again within minutes, and the store is no more whole for it
+    assert data.judge_links(ledger_reading(several=40, one=5000, copied=4000)).state == WARN
+    # ordinary: every message reached somebody; everybody deleted what they were given; the
+    # archive's own copies are gone; one message was put back into a mailbox by hand
+    for ordinary in ({"one": 0}, {"several": 0, "one": 3}, {"several": 0, "one": 0},
+                     {"several": 40, "one": 9, "copied": 1}):
+        assert data.judge_links(ledger_reading(**ordinary)).state == PASS, ordinary
+    # a pass kept by a release that did not count the copies reads as it did
+    kept = ledger_reading(several=0)
+    del kept["domains"]["alpha"]["copied"]
+    assert data.judge_links(kept).state == PASS
 
 
 def test_the_fan_out_ran_recently_and_succeeded():
@@ -1008,29 +1817,11 @@ def test_the_fan_out_ran_recently_and_succeeded():
     assert states(data.judge_fanout(False, data.BACKUP_PAUSE, shown, NOW, CONF)) == [WARN, PASS]
 
 
-def test_a_pass_stopped_by_a_folder_renumbered_before_its_rows_were_named_fails_naming_each_once():
-    shown = {"Result": "exit-code", "ExecMainStatus": "1",
-             "ExecMainExitTimestamp": "Wed 2026-09-23 11:59:02 UTC"}
-    line = (f"{pass_.UNNAMED} alpha INBOX: the archive's UIDVALIDITY is 222, the ledger's "
-            "UIDs are 111's, ...")
-    repaired = f"{pass_.RENUMBERED} delta INBOX: its numbering changed (UIDVALIDITY 9); ..."
-    lines = ["maildivvy-pass: beta: DoveadmError: ...", line, repaired,
-             line.replace("alpha", "gamma"), line]
-    _, found = data.judge_fanout(True, "", shown, NOW, CONF, lines)
-    assert found.state == FAIL and "linked from alpha INBOX; gamma INBOX: go back" in found.problem
-    assert "--renumber" in found.problem and pass_.UNNAMED in found.problem
-    # any other failure reads as before, and a folder the pass set right is no stop
-    for others in (lines[:1], lines[:1] + [repaired]):
-        _, other = data.judge_fanout(True, "", shown, NOW, CONF, others)
-        assert other.state == FAIL and "renumber" not in other.problem
-
-
 def test_a_folder_the_pass_set_right_after_a_renumbering_warns_naming_it_once():
     """Nothing is lost, but an index tree went missing or was put back: the operator is
     told, beside the skips, for as long as the line is in the window."""
-    line = (f"{pass_.RENUMBERED} example INBOX: its numbering changed (UIDVALIDITY 222); 3 row(s) "
-            "given their files' new UIDs by base name, 1 file(s) with no row recorded, 0 row(s) "
-            "with no file")
+    line = (f"{pass_.RENUMBERED} example INBOX: its numbering changed (UIDVALIDITY 222); 4 file(s) "
+            "read, 1 with no row recorded, the cursor moved to UID 4")
     found = data.judge_skipped(["maildivvy-pass: example INBOX: 1 recorded", line, line],
                                CONF.fanout_skip_hours)
     assert found.state == WARN and "1 archive folder(s) renumbered" in found.reading
@@ -1076,9 +1867,6 @@ def test_a_pass_that_has_not_run_yet_is_no_data_yet_and_step_17_accepts_it_as_su
 def step_17_proof(tmp_path, readings):
     """Step 17's proof as the install runs it, over a whole report holding `readings`
     ({"subsystem/check": state}) and PASS everywhere else; its exit code and output."""
-    import subprocess
-    import sys
-
     import yaml
     health_vars = yaml.safe_load((Path(__file__).resolve().parents[2] / "ansible" / "roles" / "health"
                                   / "vars" / "main.yml").read_text())
@@ -1095,7 +1883,8 @@ def step_17_proof(tmp_path, readings):
     done = subprocess.run([sys.executable, "-c", health_vars["maildivvy_health_proof"], str(path),
                            ",".join(health_vars["maildivvy_health_later_steps"]),
                            json.dumps(health_vars["maildivvy_health_no_data_yet"]),
-                           ",".join(health_vars["maildivvy_health_not_stopping"])],
+                           json.dumps(health_vars["maildivvy_health_not_stopping"]),
+                           json.dumps(health_vars["maildivvy_health_not_asked"])],
                           capture_output=True, text=True)
     return done.returncode, done.stdout
 
@@ -1115,8 +1904,77 @@ def test_step_17_stops_on_every_other_fail_and_on_a_repin_it_cannot_read(tmp_pat
     for key in ("spam/container", "spam/scores", "antivirus/repin", "tls/certificate"):
         code, out = step_17_proof(tmp_path, {key: FAIL, "spam/repin": FAIL})
         assert code == 1 and f"FAIL {key}" in out, (key, out)
-    code, out = step_17_proof(tmp_path, {"spam/repin": UNKNOWN})
+    code, out = step_17_proof(tmp_path, {"spam/repin": (UNKNOWN, "/etc/maildivvy/scanner.json names no pin")})
     assert code == 1 and "UNKNOWN spam/repin" in out
+
+
+@pytest.mark.parametrize("answer", [
+    urllib.error.URLError("timed out"), urllib.error.HTTPError("u", 429, "Too Many Requests", {}, None),
+    http.client.IncompleteRead(b"{"), io.BytesIO(b"<html>"), io.BytesIO(b'{"message": "rate limited"}')])
+def test_step_17_prints_a_registry_it_cannot_ask_and_goes_on(tmp_path, monkeypatch, answer):
+    """The pinned image is on the machine and running: Docker Hub down, or refusing for its rate
+    limit, is no step that did not work, and it stopped an installation at its last steps."""
+    def asked(url, timeout):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    monkeypatch.setattr(upstream.urllib.request, "urlopen", asked)
+    with pytest.raises(Unreadable) as said:
+        upstream.rspamd_tags("docker.io/rspamd/rspamd", "4.2.1")
+    code, out = step_17_proof(tmp_path, {"spam/repin": (UNKNOWN, str(said.value))})
+    assert code == 0 and "UNKNOWN spam/repin" in out, out
+
+
+def step_17_says(printed):
+    """Whether the run shows the operator what the proof printed."""
+    import yaml
+    from jinja2 import Environment
+    tasks = yaml.safe_load((Path(__file__).resolve().parents[2] / "ansible" / "roles" / "health"
+                            / "tasks" / "main.yml").read_text())
+    shown, = [t for t in tasks if t["name"] == "What health warns about"]
+    return Environment().compile_expression(shown["when"])(maildivvy_health_proved={"stdout": printed})
+
+
+def upstream_clamav(monkeypatch, tmp_path, dig, engine="1.5.4"):
+    """`antivirus/upstream release` as a run of health takes it, with `dig` answering so."""
+    def ran(argv, **_kwargs):
+        assert argv[0] == "dig"
+        if isinstance(dig, Exception):
+            raise dig
+        return SimpleNamespace(returncode=dig[0], stdout=dig[1])
+    with monkeypatch.context() as patched:
+        patched.setattr(scan.subprocess, "run", ran)
+        patched.setattr(scan, "clamd_version", lambda timeout: engine and Version(engine, 28128, NOW))
+        patched.setattr(scanners, "UPSTREAM", tmp_path / "upstream.json")
+        found, = context.run_check(scanners.clamav_upstream, context.Context(now=NOW))
+    return found
+
+
+@pytest.mark.parametrize("dig", [
+    (9, ";; no servers could be reached\n"), (0, ""), (0, '"v=spf1 -all"\n'), subprocess.TimeoutExpired("dig", 20)])
+def test_step_17_prints_a_clamav_release_record_it_cannot_read_and_goes_on(tmp_path, monkeypatch, dig):
+    """A resolver that drops TXT answers, or a moment without DNS, is no step that did not
+    work, and it stopped an installation at its last steps."""
+    found = upstream_clamav(monkeypatch, tmp_path, dig)
+    assert (found.name, found.state) == ("upstream release", UNKNOWN)
+    code, out = step_17_proof(tmp_path, {"antivirus/upstream release": (UNKNOWN, found.problem)})
+    assert code == 0 and "UNKNOWN antivirus/upstream release" in out, out
+    assert step_17_says(out) and not step_17_says("120 readings accepted")   # and the operator sees it
+
+
+def test_step_17_stops_on_every_other_reading_of_the_clamav_release(tmp_path, monkeypatch):
+    """A ClamAV a week behind, one that does not say its version, and a `dig` that step 1
+    did not leave on the machine: each is the machine's, not the resolver's."""
+    key, record = "antivirus/upstream release", (0, '"1.5.5:63:28128:1789853340:1:90:49192:339"\n')
+    assert upstream_clamav(monkeypatch, tmp_path, record).state == WARN   # the control: it is read
+    behind = scanners.judge_upstream("1.5.4", "1.5.5", NOW - datetime.timedelta(days=9), NOW, CONF)
+    (tmp_path / "upstream.json").unlink()
+    unsaid = upstream_clamav(monkeypatch, tmp_path, record, engine=None)
+    no_dig = upstream_clamav(monkeypatch, tmp_path, FileNotFoundError(2, "No such file or directory", "dig"))
+    for found, state in ((behind, FAIL), (unsaid, UNKNOWN), (no_dig, UNKNOWN)):
+        assert found.state == state, found
+        code, out = step_17_proof(tmp_path, {key: (state, found.problem)})
+        assert code == 1 and f"{state} {key}" in out, (found, out)
 
 
 def test_failed_requests_of_the_last_day_warn_naming_kind_and_target():
@@ -1153,13 +2011,13 @@ def test_the_requests_check_names_the_newest_failures_as_its_own_role(database):
 
 def test_a_request_left_running_by_a_pass_no_longer_alive_fails_naming_it():
     """The claim commits before its handler runs, so a pass killed in a handler leaves
-    the row `running` until the next run fails it. It is read twice with the
+    the row `running` until the next run finishes it. It is read twice with the
     pass's unit probed between: a row a live pass held at the first read is finished, or
     the pass is still alive, by the second."""
     left = [(7, "connect", "ivan@alpha")]
     found = data.judge_left_running(left, left, False)
     assert found.state == FAIL and "connect ivan@alpha" in found.problem and "7" in found.problem
-    assert "its next run marks each failed" in found.problem
+    assert "its next run marks each done, or failed" in found.problem
     # a pass alive between the two reads holds the row: it is being performed
     assert data.judge_left_running(left, left, True).state == PASS
     # a pass that finished it between the reads
@@ -1179,8 +2037,9 @@ def test_every_unit_that_runs_the_pass_is_a_drainer():
 
 
 def test_a_queue_that_only_ages_warns_unless_the_pass_is_stopped_on_purpose():
-    old = ("connect", "ivan@alpha", NOW - datetime.timedelta(minutes=CONF.request_queued_minutes + 1), 3)
-    fresh = ("connect", "ivan@alpha", NOW - datetime.timedelta(minutes=2), 1)
+    old = ("connect", "ivan@alpha", NOW - datetime.timedelta(minutes=CONF.request_queued_minutes + 1), 3,
+           False, None)
+    fresh = ("connect", "ivan@alpha", NOW - datetime.timedelta(minutes=2), 1, False, None)
     found = data.judge_queued(old, True, "", NOW, CONF)
     assert found.state == WARN and "connect ivan@alpha" in found.problem
     assert data.REQUESTS_UNIT in found.problem
@@ -1189,6 +2048,39 @@ def test_a_queue_that_only_ages_warns_unless_the_pass_is_stopped_on_purpose():
     # paused for a backup, or the timer stopped (which the fan-out timer reads as FAIL)
     assert data.judge_queued(old, False, data.BACKUP_PAUSE, NOW, CONF).state == PASS
     assert data.judge_queued(old, False, "", NOW, CONF).state == PASS
+
+
+def test_a_top_up_the_pass_is_working_through_is_not_one_it_has_not_reached(database):
+    """A top-up put back between two runs keeps its age, and past an hour was reported as a
+    request the pass had not reached. The statement on the real schema, as its own role."""
+    def ask(minutes, target, linked=None):
+        database.sql("INSERT INTO request (kind, target, asked_by, payload, created_at) VALUES "
+                     "('top_up', %s, 'olga', %s, %s)",
+                     (target, json.dumps({} if linked is None else {"linked": linked}),
+                      NOW - datetime.timedelta(minutes=minutes)))
+
+    def read():
+        conn = database.connect("health")
+        try:
+            with conn.cursor() as cur:
+                cur.execute(data.OLDEST_QUEUED)
+                return data.judge_queued(cur.fetchone(), True, "", NOW, CONF)
+        finally:
+            conn.close()
+
+    assert read().state == PASS
+    ask(300, "ivan@alpha", linked=40000)
+    found = read()
+    assert found.state == PASS
+    assert found.reading == "1 queued, top_up ivan@alpha is linking, 40000 message(s) so far"
+    ask(10, "olga@alpha")
+    assert read().state == PASS
+    # one never taken up, past the bound: it waits, and the check says behind what
+    ask(200, "petro@alpha")
+    found = read()
+    assert found.state == WARN and "top_up petro@alpha has waited over" in found.problem
+    assert "top_up ivan@alpha is linking, 40000 message(s) so far" in found.reading
+    assert "has not reached it" in found.problem
 
 
 def test_the_schema_is_every_shipped_migration_and_nothing_else():
@@ -1235,6 +2127,34 @@ def test_a_failed_store_copy_warns_naming_the_newest_run_that_has_one():
         data.judge_backup({**record, "newest_store_copied": "yesterday"}, NOW, CONF)
 
 
+def test_a_store_copy_that_never_ended_warns_once_its_run_cannot_be_going():
+    record = {"stamp": "20260923T110344Z", "taken_at": "2026-09-23T11:03:44+00:00", "tables": 12,
+              "rows": 34, "state_entries": 4, "store_copy": "not finished",
+              "newest_store_copied": "20260920T110000Z"}
+    going = data.judge_backup(record, NOW, CONF)
+    assert going.state == PASS and going.reading.endswith("its store copy not finished yet")
+    ended = data.judge_backup(record, NOW + datetime.timedelta(hours=CONF.pause_hours), CONF)
+    assert ended.state == WARN
+    assert ended.problem.startswith("its store copy was stopped before it ended: the newest run "
+                                    "with a store copy to restore with is 20260920T110000Z")
+
+
+def test_a_run_dated_in_the_future_warns_that_its_age_says_nothing():
+    """It read as fresh until the clock caught up with it, whatever became of the timer."""
+    record = {"stamp": "20260923T110344Z", "taken_at": "2026-09-23T11:03:44+00:00", "tables": 12,
+              "rows": 34, "state_entries": 4, "store_copy": "ok"}
+    taken = datetime.datetime.fromisoformat(record["taken_at"])
+    ahead = data.judge_backup(record, taken - datetime.timedelta(hours=30), CONF)
+    assert ahead.state == WARN and "dated 30 h from now" in ahead.reading, ahead
+    # nor is one the age of the restore point, when no other run has a store copy
+    failed = {**record, "stamp": "20260922T110344Z", "taken_at": "2026-09-22T11:03:44+00:00",
+              "store_copy": "failed, exit 3", "newest_store_copied": record["stamp"]}
+    found = data.judge_backup(failed, taken - datetime.timedelta(hours=23), CONF)
+    assert found.state == WARN and "20260923T110344Z, dated 23 h from now" in found.problem
+    # a run that ended while the checks were going is no such thing
+    assert data.judge_backup(record, taken - datetime.timedelta(minutes=5), CONF).state == PASS
+
+
 def test_a_mailbox_held_for_the_store_fails_the_store_and_names_when():
     at = NOW - datetime.timedelta(minutes=3)
     found = data.judge_store_hold([("Ivan.P@example.org", at)], 3)
@@ -1253,19 +2173,21 @@ def test_a_snapshot_failed_incomplete_paused_or_stuck_warns_naming_it():
     hour, day = datetime.timedelta(hours=1), datetime.timedelta(days=1)
     began = NOW - 3 * day
     failed = ("Ivan.P@example.org", "failed", NOW - hour, None,
-              "the provider renumbered the INBOX", 0, 0, began)
+              "the provider renumbered the INBOX", 0, 0, 0, began)
     paused = ("Olga@example.org", "paused", None, NOW - 25 * hour,
-              "1 of 3 folders taken; <no answer>", 0, 0, began)
-    short = ("Petr@example.org", "done", NOW - hour, None, "3 of 3 folders taken", 2, 0, began)
+              "1 of 3 folders taken; <no answer>", 0, 0, 0, began)
+    short = ("Petr@example.org", "done", NOW - hour, None, "3 of 3 folders taken", 2, 0, 0, began)
     folders = ("Lena@example.org", "done", NOW - hour, None,
-               "3 of 3 folders taken; 1 left out: Private", 0, 1, began)
-    stuck = ("Anna@example.org", "pending", None, None, "1 of 9 folders taken", 0, 0,
+               "3 of 3 folders taken; 1 left out: Private", 0, 1, 0, began)
+    gone = ("Nina@example.org", "done", NOW - hour, None,
+            "3 of 3 folders taken; gone at the provider during the snapshot: Lists", 0, 0, 1, began)
+    stuck = ("Anna@example.org", "pending", None, None, "1 of 9 folders taken", 0, 0, 0,
              NOW - 8 * day)
-    waits = ("Rita@example.org", None, None, None, None, None, None, NOW - 8 * day)
+    waits = ("Rita@example.org", "asked", None, None, None, None, None, None, NOW - 8 * day)
     # paused with no time, which only an edit of the row leaves: warned of, not a crash
-    edited = ("Vera@example.org", "paused", None, None, "d", 0, 0, NOW - hour)
-    found = data.judge_snapshots([failed, paused, short, folders, stuck, waits, edited], 8, NOW)
-    assert found.state == WARN and found.reading == "7 snapshot(s) of 8 external mailbox(es)"
+    edited = ("Vera@example.org", "paused", None, None, "d", 0, 0, 0, NOW - hour)
+    found = data.judge_snapshots([failed, paused, short, folders, gone, stuck, waits, edited], 9, NOW)
+    assert found.state == WARN and found.reading == "8 snapshot(s) of 9 external mailbox(es)"
     assert (f"Ivan.P@example.org failed at {(NOW - hour).isoformat(timespec='seconds')}: the "
             "provider renumbered the INBOX") in found.problem
     assert (f"Olga@example.org paused since {(NOW - 25 * hour).isoformat(timespec='seconds')}: "
@@ -1273,6 +2195,9 @@ def test_a_snapshot_failed_incomplete_paused_or_stuck_warns_naming_it():
     assert "Petr@example.org done without 2 message(s) the provider refused to send" in found.problem
     assert ("Lena@example.org done without 1 folder(s) it left out: 3 of 3 folders taken; 1 left "
             "out: Private") in found.problem
+    assert ("Nina@example.org done without 1 folder(s) gone at the provider: 3 of 3 folders taken; "
+            "gone at the provider during the snapshot: Lists") in found.problem
+    assert "deleted there before the old account is closed" in found.problem
     assert (f"Anna@example.org under way since {(NOW - 8 * day).isoformat(timespec='seconds')} "
             "and not done: 1 of 9 folders taken") in found.problem
     assert (f"Rita@example.org asked for since {(NOW - 8 * day).isoformat(timespec='seconds')} "
@@ -1281,11 +2206,11 @@ def test_a_snapshot_failed_incomplete_paused_or_stuck_warns_naming_it():
     assert "discarded on the mailbox's page" in found.problem
     # paused for less than a day, under way or asked for less than a week, or done whole:
     # every slice goes on, or it is over
-    for row in (("a@example.org", "paused", None, NOW - 23 * hour, "d", 0, 0, began),
-                ("b@example.org", "pending", None, None, "d", 0, 0, NOW - 6 * day),
-                ("c@example.org", "running", None, None, None, 0, 0, began),
-                ("d@example.org", "done", NOW - 50 * hour, None, "d", 0, 0, began),
-                ("e@example.org", None, None, None, None, None, None, NOW - hour)):
+    for row in (("a@example.org", "paused", None, NOW - 23 * hour, "d", 0, 0, 0, began),
+                ("b@example.org", "pending", None, None, "d", 0, 0, 0, NOW - 6 * day),
+                ("c@example.org", "running", None, None, None, 0, 0, 0, began),
+                ("d@example.org", "done", NOW - 50 * hour, None, "d", 0, 0, 0, began),
+                ("e@example.org", "asked", None, None, None, None, None, None, NOW - hour)):
         assert data.judge_snapshots([row], 4, NOW).state == PASS, row
     control = data.judge_snapshots([], 3, NOW)          # the count read is the control
     assert control.state == PASS and control.reading.startswith("0 snapshot(s) of 3 external")
@@ -1295,26 +2220,24 @@ def test_a_snapshot_failed_incomplete_paused_or_stuck_warns_naming_it():
 def test_health_reads_every_snapshot_asked_begun_or_ended_as_its_own_role(database):
     """The check's statement on the real schema, as `maildivvy_health`, which reads and never
     writes: a snapshot asked for and not begun is one too, and one discarded is none."""
-    for address, status, refused in (("a@example.org", "paused", 0), ("b@example.org", None, None),
-                                     ("c@example.org", "failed", 0), ("d@example.org", "done", 2),
-                                     ("f@example.org", "done", 0)):
-        database.sql(
+    def an_external(address):
+        return database.value(
             "INSERT INTO external_mailbox (address, address_canonical, protocol, pop3_host, "
-            "smtp_host, keep_at_provider, snapshot_requested_at, snapshot_started_at, "
-            "snapshot_status, snapshot_paused_since, snapshot_finished_at, snapshot_detail, "
-            "snapshot_refused, snapshot_left_out) VALUES (%s, %s, 'imap', 'imap.example.org', "
-            "'smtp.example.org', true, now() - interval '8 days', CASE WHEN %s IS NOT NULL THEN "
-            "now() END, %s, CASE WHEN %s = 'paused' THEN now() - interval '2 days' END, "
-            "CASE WHEN %s IN ('failed', 'done') THEN now() END, 'said', %s, "
-            "CASE WHEN %s = 'f@example.org' THEN 1 ELSE %s END)",
-            (address, address, status, status, status, status, refused, address,
-             None if refused is None else 0))
-    # discarded: no status, and it ended after it was asked for
-    database.sql(
-        "INSERT INTO external_mailbox (address, address_canonical, protocol, pop3_host, "
-        "smtp_host, keep_at_provider, snapshot_requested_at, snapshot_finished_at) VALUES "
-        "('e@example.org', 'e@example.org', 'imap', 'imap.example.org', 'smtp.example.org', "
-        "true, now() - interval '9 days', now())")
+            "smtp_host, keep_at_provider) VALUES (%s, %s, 'imap', 'imap.example.org', "
+            "'smtp.example.org', true) RETURNING id", (address, address))
+
+    snapshots = [("a@example.org", "paused", 0, 0, 0), ("b@example.org", "asked", None, None, None),
+                 ("c@example.org", "failed", 0, 0, 0), ("d@example.org", "done", 2, 0, 0),
+                 ("f@example.org", "done", 0, 1, 0), ("g@example.org", "done", 0, 0, 1)]
+    for address, status, refused, left_out, gone in snapshots:
+        database.snapshot(
+            an_external(address),
+            "status = %s, detail = 'said', asked_at = now() - interval '8 days', "
+            "started_at = CASE WHEN %s <> 'asked' THEN now() END, "
+            "paused_since = CASE WHEN %s = 'paused' THEN now() - interval '2 days' END, "
+            "finished_at = CASE WHEN %s IN ('failed', 'done') THEN now() END, refused = %s, "
+            "left_out = %s, gone = %s", (status, status, status, status, refused, left_out, gone))
+    an_external("e@example.org")   # never asked for, or discarded: no row
     conn = database.connect("health")
     try:
         with conn.cursor() as cur:
@@ -1324,13 +2247,10 @@ def test_health_reads_every_snapshot_asked_begun_or_ended_as_its_own_role(databa
             total = cur.fetchone()[0]
     finally:
         conn.close()
-    assert [(row[0], row[1], row[5], row[6]) for row in rows] == [
-        ("a@example.org", "paused", 0, 0), ("b@example.org", None, None, None),
-        ("c@example.org", "failed", 0, 0), ("d@example.org", "done", 2, 0),
-        ("f@example.org", "done", 0, 1)]
+    assert [(*row[:2], *row[5:8]) for row in rows] == snapshots
     found = data.judge_snapshots(rows, total, datetime.datetime.now(UTC))
-    assert found.state == WARN and found.reading == "5 snapshot(s) of 6 external mailbox(es)"
-    for address in ("a@", "b@", "c@", "d@", "f@"):
+    assert found.state == WARN and found.reading == "6 snapshot(s) of 7 external mailbox(es)"
+    for address in ("a@", "b@", "c@", "d@", "f@", "g@"):
         assert address in found.problem
 
 
@@ -1509,7 +2429,7 @@ def test_health_connects_only_through_the_one_connection_helper():
     package = Path(checks.__file__).parent
     for path in package.glob("*.py"):
         assert "psycopg2.connect" not in path.read_text(), path.name
-    assert 'db.connect("health")' in (package / "context.py").read_text()
+    assert 'db.connect("health", ' in (package / "context.py").read_text()
 
 
 # --- a service asked that does not answer is a FAIL, a reading not taken is UNKNOWN ------------------
@@ -1705,8 +2625,8 @@ def base(uid):
 
 def recorded(database, domain, uid):
     """The delivered row the pass writes for the archive's file of this UID."""
-    database.sql("INSERT INTO message (domain_id, archive_uid, archive_base) VALUES (%s, %s, %s) "
-                 "ON CONFLICT DO NOTHING", (domain, uid, base(uid)))
+    database.sql("INSERT INTO message (domain_id, archive_base) VALUES (%s, %s) "
+                 "ON CONFLICT DO NOTHING", (domain, base(uid)))
 
 
 def archive_scene(database, monkeypatch, listing, uidvalidity=77, cursor=0, rows=(),
@@ -1740,7 +2660,7 @@ def archive_scene(database, monkeypatch, listing, uidvalidity=77, cursor=0, rows
         return [{"uid": str(uid), "storageid": base(uid)} for uid in uids
                 if int(first) <= uid <= top]
 
-    def connection():
+    def connection(bound=None):
         conn = database.connect("pipeline")
         conn.set_session(readonly=True, autocommit=True)
         return Between(conn, *between) if between else conn
@@ -1755,6 +2675,127 @@ def archive_scene(database, monkeypatch, listing, uidvalidity=77, cursor=0, rows
 def taken(reading, at):
     """The daily pass's record as health keeps it: through JSON, with its moment."""
     return json.loads(json.dumps({"taken_at": at.isoformat(), "reading": reading}))
+
+
+class Archives:
+    """The archives' INBOXes as doveadm answers for them, `{label: {uid: text}}`, None for a
+    message no longer there; `index`: what each one's search finds."""
+
+    def __init__(self, monkeypatch, texts, index=None, last=None):
+        self.texts, self.read, self.asked = texts, [], []
+        self.index = index or (lambda label, uid, text: text in self.texts[label][uid].split())
+        cursors = [(label, (last or {}).get(label, max(found, default=0))) for label, found in texts.items()]
+        monkeypatch.setattr(helper, "search_archives", lambda: [c for c in cursors if c[1]])
+        monkeypatch.setattr(doveadm, "fetch", self.fetch)
+        monkeypatch.setattr(doveadm, "run", self.run)
+
+    def fetch(self, login, folder, fields, *search):
+        label, uids = login.partition("@")[2], [int(uid) for uid in search[1].split(",")]
+        if self.texts[label].get("closed"):
+            raise doveadm.DoveadmError("the archive does not open")
+        if fields == ["text"]:
+            self.read.append(uids[0])
+            if self.texts[label][uids[0]] is None:
+                raise doveadm.DoveadmError("no such message")
+            return [{"text": self.texts[label][uids[0]]}]
+        return [{"uid": str(uid), "size.virtual": str(len(self.texts[label][uid] or ""))}
+                for uid in uids if uid in self.texts[label]]
+
+    def run(self, verb, login, *query):
+        assert verb == ("search",) and query[:3] == ("mailbox", "INBOX", "body")
+        label = login.partition("@")[2]
+        self.asked.append(query[3])
+        return [{"uid": str(uid)} for uid, text in self.texts[label].items()
+                if text and self.index(label, uid, query[3])]
+
+
+LETTER = "a body about rhubarb crumble"
+
+
+def test_the_archives_searched_are_read_as_far_as_the_pass_has_read_them(database, monkeypatch):
+    """Above the cursor a message may not be indexed yet."""
+    archive_scene(database, monkeypatch, {"INBOX": [1, 2, 4, 5, 6]}, cursor=5)
+    assert helper.search_archives() == [("example", 5)]
+
+
+def test_the_search_is_tried_on_the_newest_messages_until_one_has_a_word(monkeypatch):
+    archives = Archives(monkeypatch, {"example": {1: LETTER, 2: LETTER, 4: None, 5: "a b c", 6: LETTER}},
+                        last={"example": 5})
+    assert helper.read_search() == {"domain": "example", "uid": 2, "whole": True, "part": False, "asked": 1}
+    assert archives.read == [5, 4, 2]
+    # the control: messages, and none with a word
+    Archives(monkeypatch, {"example": {1: "a b c", 2: "a b c"}, "other": {7: "x" * (helper.LETTER_BYTES + 1)}})
+    assert helper.read_search() == {"domain": None, "read": 3}
+    # no message at all, and an archive that does not open, are two different things
+    Archives(monkeypatch, {"example": {}})
+    assert helper.read_search() == {"domain": None, "read": 0}
+    Archives(monkeypatch, {"example": {"closed": True}}, last={"example": 5})
+    with pytest.raises(doveadm.DoveadmError):
+        helper.read_search()
+
+
+def test_an_archive_whose_index_the_guard_removed_is_not_searched_and_its_folder_is_named(monkeypatch, tmp_path):
+    """Searched, it would fail at every run; built again, it would fill the disk again."""
+    monkeypatch.setattr(store, "INDEX_ROOT", tmp_path)
+    inbox = tmp_path / "idx" / "example" / "archive" / ".INBOX"
+    inbox.mkdir(parents=True)
+    (inbox / "fts-flatcurve").mkdir(0o500)
+    sent = tmp_path / "idx" / "example" / "anna" / ".Sent Items"
+    (sent / "fts-flatcurve").mkdir(parents=True)   # the control: an index in use
+    archives = Archives(monkeypatch, {"example": {1: LETTER}, "other": {1: LETTER}})
+    assert helper.read_search()["domain"] == "other"
+    Archives(monkeypatch, {"example": {1: LETTER}})
+    found = services.judge_search(helper.read_search())
+    assert found.state == WARN and "`search room`" in found.problem and len(archives.asked) == 2
+    assert helper.READERS["store"]["blocked"]() == [str(inbox / "fts-flatcurve")]
+
+
+def test_a_folder_with_its_search_off_and_a_guard_that_does_not_run_both_fail():
+    path = "/srv/maildivvy/index/idx/example/anna/.Old mail/fts-flatcurve"
+    off = services.judge_room([path], True)
+    assert off.state == FAIL and f"`sudo rmdir '{path}'`" in off.problem and "mail goes on" in off.problem
+    unguarded = services.judge_room([], False)
+    assert unguarded.state == FAIL and "systemctl start maildivvy-index-guard.service" in unguarded.problem
+    assert services.judge_room([], True).state == PASS
+    # no step of an install clears it, so it stops no upgrade
+    assert services.search_room.__wrapped__
+
+
+def test_letters_made_to_give_no_word_or_a_false_one_do_not_decide_the_search(monkeypatch):
+    """A sender can fill an archive's newest letters: with ones that break the parser, and
+    with ones Dovecot reads otherwise than Python, whose word the index rightly lacks."""
+    malformed = "Content-Type: text/plain; a*0*\n\nrhubarb crumble\n"
+    old = dict.fromkeys(range(1, 41), LETTER)
+    Archives(monkeypatch, {"example": {**old, **dict.fromkeys(range(41, 81), malformed)}})
+    monkeypatch.setattr(helper.random, "sample", lambda pool, count: list(pool)[:count])
+    found = helper.read_search()
+    assert services.judge_search(found).state == PASS and found["uid"] == 1
+    # the word of each new letter is not in the index: the next letter is asked for
+    archives = Archives(monkeypatch, {"example": {**old, **dict.fromkeys(range(41, 81), LETTER)}},
+                        index=lambda label, uid, text: uid <= 40 and text == "crumble")
+    assert services.judge_search(helper.read_search()).state == PASS
+    assert archives.asked == ["crumble", "rumbl"] * 2
+    # an index that finds nothing, and a search that reads the messages, still FAIL
+    for broken in (lambda *_: False, lambda label, uid, text: text in LETTER):
+        archives = Archives(monkeypatch, {"example": old}, index=broken)
+        assert services.judge_search(helper.read_search()).state == FAIL
+        assert len(archives.asked) == 2 * helper.SEARCH_ASKED
+
+
+def test_an_archive_with_no_usable_letter_leaves_the_search_to_the_next(monkeypatch):
+    Archives(monkeypatch, {"empty": {3: "a b c"}, "closed": {"closed": True}, "example": {1: LETTER}},
+             last={"closed": 9})
+    assert helper.read_search()["domain"] == "example"
+
+
+def test_the_letters_tried_come_from_the_whole_archive_the_newest_and_any_other_in_turn(monkeypatch):
+    Archives(monkeypatch, {"example": dict.fromkeys(range(1, 1001), LETTER)})
+    uids = [uid for uid, _ in helper.search_letters("archive@example", 1000)]
+    assert len(uids) == len(set(uids)) == helper.SEARCH_NEWEST + helper.SEARCH_ANYWHERE
+    assert uids[0:2 * helper.SEARCH_NEWEST:2] == [1000, 999, 998, 997, 996]
+    assert all(1 <= uid <= 995 for uid in uids[1:2 * helper.SEARCH_NEWEST:2])
+    for last in range(1, 20):
+        assert len(helper.search_letters("archive@example", last)) == min(last, 15)
 
 
 def test_a_message_the_pass_skipped_fails_the_daily_pass_a_day_later_and_two_days_later(
@@ -1881,8 +2922,8 @@ def ledger_world(database, monkeypatch, tmp_path, linked=(1,)):
         os.link(held, ivan / "new" / f"1757.M{uid}.host")
     for uid in linked:
         database.sql("INSERT INTO delivery (message_id, mailbox_id, state, linked_at) "
-                     "SELECT id, %s, 'linked', now() FROM message WHERE archive_uid = %s",
-                     (mailbox, uid))
+                     "SELECT id, %s, 'linked', now() FROM message WHERE archive_base = %s",
+                     (mailbox, base(uid)))
     return domain, mailbox
 
 
@@ -1910,6 +2951,32 @@ def test_the_daily_pass_reads_one_mailboxs_rows_at_a_time_and_finds_what_it_foun
     assert len(found["findings"]) == 1 and f"with no delivery row for mailbox {mailbox}" in found["findings"][0]
     assert found["several_names"] == 2 and found["one_name"] == 0 and "linking" not in found
     assert data.judge_ledger(helper.read_ledger_pass(root=tmp_path)).state == FAIL
+
+
+def test_the_daily_pass_counts_the_messages_a_mailbox_holds_as_files_of_their_own(
+        database, monkeypatch, tmp_path):
+    _, mailbox = ledger_world(database, monkeypatch, tmp_path, linked=(1, 2))
+    archive = store.maildir(store.archive_home("example", tmp_path)) / "cur"
+    ivan = store.maildir(store.home("example", "ivan", tmp_path))
+
+    def read():
+        reading = helper.read_ledger_pass(root=tmp_path)
+        found = reading["domains"]["example"]
+        return (found["several_names"], found["one_name"], found["copied"],
+                data.judge_links(reading).state)
+
+    (ivan / "cur" / "1758.M9.host:2,S").write_bytes(b"the person's own")
+    assert read() == (2, 0, 0, PASS)
+    for held in list(ivan.glob("new/*")):       # the store put back without its hard links
+        text = held.read_bytes()
+        held.unlink()
+        held.write_bytes(text)
+    os.rename(ivan / "new" / "1757.M1.host", ivan / "cur" / "1757.M1.host:2,S")
+    assert read() == (0, 2, 2, WARN)
+    # the archive's own copies removed: what people hold is the only file, and no copy
+    for held in archive.iterdir():
+        held.unlink()
+    assert read() == (0, 0, 0, PASS)
 
 
 def test_names_a_request_is_still_linking_warn_and_are_named_once_it_ends(
@@ -1959,7 +3026,7 @@ def test_a_row_committed_while_the_daily_pass_waited_is_no_finding(database, mon
     def commit_batch(_):
         slept.append(1)
         database.sql("INSERT INTO delivery (message_id, mailbox_id, state, linked_at) "
-                     "SELECT id, %s, 'linked', now() FROM message WHERE archive_uid = 2", (mailbox,))
+                     "SELECT id, %s, 'linked', now() FROM message WHERE archive_base = %s", (mailbox, base(2)))
     monkeypatch.setattr(helper.time, "sleep", commit_batch)
     found = helper.read_ledger_pass(root=tmp_path)["domains"]["example"]
     assert slept == [1] and found["findings"] == [] and "linking" not in found
@@ -2001,7 +3068,7 @@ def test_a_finding_whose_row_is_there_or_whose_mailbox_is_gone_is_read_away(data
                              "RETURNING id", (HASH,))
     mailbox = database.value("INSERT INTO mailbox (account_id, domain_id) VALUES (%s, %s) "
                              "RETURNING id", (account, domain))
-    one, two = (database.value("SELECT id FROM message WHERE archive_uid = %s", (u,)) for u in (1, 2))
+    one, two = (database.value("SELECT id FROM message WHERE archive_base = %s", (base(u),)) for u in (1, 2))
     database.sql("INSERT INTO delivery (message_id, mailbox_id, state) VALUES (%s, %s, 'linked')",
                  (one, mailbox))
     findings = [ledger.Finding(mailbox, "ivan", one, "/a"), ledger.Finding(mailbox, "ivan", two, "/b"),
@@ -2017,7 +3084,7 @@ def test_a_finding_whose_row_is_there_or_whose_mailbox_is_gone_is_read_away(data
 def test_a_reading_past_its_deadline_is_its_own_error_in_an_answer_still_whole(monkeypatch):
     """One slow store reading lost the whole report: the client waited as long as the run's
     unit. Now a reading is cut at its deadline and answers its error; the others are read."""
-    import time as clock
+    clock = time
     monkeypatch.setattr(helper, "DEADLINE", 0.2)
     out = io.StringIO()
     readers = {"slow": lambda: clock.sleep(5), "quick": lambda: {"read": True}}
@@ -2035,12 +3102,80 @@ def test_a_reading_past_its_deadline_is_its_own_error_in_an_answer_still_whole(m
     assert "not read: the readings before it took" in json.loads(out.getvalue())["readings"]["b"]["error"]
 
 
+def connect_there(database, monkeypatch):
+    """Every connection of a program of ours, to this test's database."""
+    from maildivvy.lib import db
+    connect = db.connect
+    monkeypatch.setattr(db, "connect", lambda consumer, **kwargs: connect(consumer, **{"etc": database.etc, **kwargs}))
+
+
+@pytest.fixture
+def waits_in_python():
+    """The store helper's way of waiting for the server, which is the whole process's."""
+    helper.wait_in_python()
+    yield
+    import psycopg2.extensions
+    psycopg2.extensions.set_wait_callback(None)
+
+
+def test_a_reading_whose_query_waits_in_the_database_ends_at_its_deadline(database, monkeypatch, waits_in_python):
+    """The driver came back to Python only with the server's answer, so the deadline's signal
+    waited with it: `pg_sleep(8)` under one second took eight."""
+    connect_there(database, monkeypatch)
+    monkeypatch.setattr(helper, "DEADLINE", 1)
+
+    def asleep():
+        conn = helper.pipeline_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_sleep(8)")
+        finally:
+            conn.close()
+    started = time.monotonic()
+    code, answer = ask_store({"want": ["asleep", "read"]}, {"asleep": asleep, "read": lambda: 1})
+    assert time.monotonic() - started < 4
+    assert code == 0 and answer["readings"] == {"asleep": {"error": "not read in 1 s"}, "read": 1}
+
+
+def test_a_reading_behind_a_lock_ends_and_is_unknown(database, monkeypatch):
+    """A restore's or a migration's lock held a reading to the unit's own bound."""
+    connect_there(database, monkeypatch)
+    monkeypatch.setattr(helper, "TIMEOUTS", {"lock_timeout": "200ms"})
+    monkeypatch.setattr(context, "TIMEOUTS", {**context.TIMEOUTS, "lock_timeout": "200ms"})
+    holder = database.connect("owner")
+    ctx = context.Context(now=NOW)
+
+    def read():
+        return context.run_check(data.request_queue, ctx)[0].state
+    monkeypatch.setattr(data.probe, "is_active", lambda unit: True)
+    monkeypatch.setattr(helper, "ask", lambda name, wanted, **_: ask_store({"want": wanted}, helper.STORE_READERS)[1]["readings"])
+    try:
+        with holder.cursor() as cur:
+            cur.execute("LOCK TABLE domain, request IN ACCESS EXCLUSIVE MODE")
+        started = time.monotonic()
+        found = context.run_check(data.directories, ctx)[0]
+        assert found.state == UNKNOWN and "lock timeout" in found.problem
+        assert read() == UNKNOWN
+        assert time.monotonic() - started < 5
+    finally:
+        holder.rollback()
+        holder.close()
+    assert read() == PASS    # the control, on the same connection
+    ctx.close()
+
+
 def test_every_wait_on_a_helper_sits_under_its_units_bound():
     """The client gives up before the unit is killed, so the run writes its report."""
     import yaml
     health_vars = yaml.safe_load((Path(__file__).resolve().parents[2] / "ansible" / "roles" / "health"
                                   / "vars" / "main.yml").read_text())
-    assert helper.waited("store") + helper.waited("system") < health_vars["maildivvy_health_run_timeout"]
+    helpers = helper.waited("store") + helper.waited("system")
+    assert helpers < health_vars["maildivvy_health_run_timeout"]
+    # and with every query of the checks' own given up by the server
+    queries = sum(path.read_text().count("ctx.query(") for path in Path(checks.__file__).parent.glob("*.py"))
+    assert queries >= 10 and context.TIMEOUTS["statement_timeout"].endswith("0s")
+    most = queries * int(context.TIMEOUTS["statement_timeout"].removesuffix("s"))
+    assert helpers + most < health_vars["maildivvy_health_run_timeout"]
     assert helper.BUDGET["store"] < helper.waited("store")
     assert helper.DEADLINES["ledger_pass"] < helper.LEDGER_PASS_WAIT < health_vars["maildivvy_health_ledger_timeout"]
     assert helper.LEDGER_PASS_TIMEOUT == health_vars["maildivvy_health_ledger_timeout"]
@@ -2054,18 +3189,15 @@ def test_a_pass_running_when_health_reads_it_is_judged_by_its_run_and_the_one_be
     going = {"ActiveState": "activating", "Result": "success", "ExecMainStatus": "0",
              "ExecMainExitTimestamp": "", "ExecMainStartTimestamp": "Wed 2026-09-23 11:59:58 UTC"}
     before = (NOW - datetime.timedelta(seconds=62), "done")
-    _, found = data.judge_fanout(True, "", going, NOW, CONF, (), before)
+    _, found = data.judge_fanout(True, "", going, NOW, CONF, before)
     assert found.state == PASS and "a run going since 2026-09-23T11:59:58+00:00" in found.reading
-    _, found = data.judge_fanout(True, "", going, NOW, CONF, (), None)   # the first run ever
+    _, found = data.judge_fanout(True, "", going, NOW, CONF, None)   # the first run ever
     assert found.state == PASS
     hung = {**going, "ExecMainStartTimestamp": "Wed 2026-09-23 11:00:00 UTC"}
-    _, found = data.judge_fanout(True, "", hung, NOW, CONF, (), before)
+    _, found = data.judge_fanout(True, "", hung, NOW, CONF, before)
     assert found.state == WARN and f"more than {CONF.fanout_minutes} min" in found.problem
-    _, found = data.judge_fanout(True, "", going, NOW, CONF, (), (before[0], "failed"))
+    _, found = data.judge_fanout(True, "", going, NOW, CONF, (before[0], "failed"))
     assert found.state == FAIL and "last run failed" in found.problem
-    _, found = data.judge_fanout(True, "", going, NOW, CONF,
-                                 [f"{pass_.UNNAMED} example INBOX: ..."], (before[0], "failed"))
-    assert found.state == FAIL and "linked from example INBOX: go back" in found.problem
     # the provider requests, beside every pass
     assert data.judge_provider_requests(going, before, NOW, CONF).state == PASS
     assert data.judge_provider_requests(hung, before, NOW, CONF).state == WARN

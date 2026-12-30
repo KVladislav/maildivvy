@@ -8,36 +8,49 @@ Subject, and on exit 0 records the Subject in `filed`, in order. The row is a di
 the stand-in cursor answers the credential from it and advances its mark under the
 conditions the runner's own statement carries. The statements that guard the mark, and
 the runner recording an IMAP row's outcome, are run on the unit tier's real schema too
-(`database`), where a stand-in cannot hide a wrong condition. The real filter, Dovecot
-and the scanners are the VM suite's.
+(`database`), where a stand-in cannot hide a wrong condition. A runner stopped in the middle
+of a message is a process of its own over the real filter, with a stand-in delivery agent;
+Dovecot and the scanners are the VM suite's.
 """
 
 import datetime
 import errno
 import json
 import os
+import signal
 import ssl
+import subprocess
 import sys
+import threading
 import time
+from pathlib import Path
 
 import pytest
 
 import imap as stub_imap
+from maildivvy.deliver import filter as deliver_filter
 from maildivvy.fetch import imap, imap_collect, outcome, render, runner
 from stubserver import make_certificate, read_log, settled_length, write_control
+from test_fetch_imap import ODD_GREETINGS
 
 USER = "alice@example.test"
 PASSWORD = "app-pass word"
 UIDVALIDITY = 7
 
 FILTER = f"""#!{sys.executable}
-import json, pathlib, re, sys, time
+import json, os, pathlib, re, sys, time
 here = pathlib.Path(__file__).parent
+script = json.loads((here / "script.json").read_text())
+if "--check" in sys.argv:
+    sys.stderr.write(script.get("check", ""))
+    sys.exit(73 if "check" in script else 0)
 body = sys.stdin.buffer.read()
 subject = re.search(rb"^Subject: (.*?)\\r?$", body, re.M).group(1).decode()
-script = json.loads((here / "script.json").read_text())
 time.sleep(script.get("sleep", {{}}).get(subject, 0))
+sys.stderr.write(script.get("says", {{}}).get(subject, ""))
 code = script.get("exit", {{}}).get(subject, 0)
+if code < 0:
+    os.kill(os.getpid(), -code)
 if code:
     sys.stderr.write(f"a line that is not the filter's own\\n")
     sys.stderr.write(f"maildivvy-deliver: scripted exit {{code}} for {{subject}}\\n")
@@ -60,7 +73,7 @@ class Cursor:
             self.answer = (self.row["credential"],)
         elif sql == imap_collect.LAST_RUN:
             self.answer = self.row["last_run"]  # (its last cause, frozen and tried lately)
-        elif sql.startswith("UPDATE external_mailbox SET imap_last_uid"):
+        elif sql.startswith("UPDATE external_mailbox_run SET imap_last_uid"):
             # `advance`, or a pass over the cap (`pass_over`), which names the skip too
             uid, *skipped, _id, uidvalidity, below = params
             assert "AND imap_uidvalidity = %s AND imap_last_uid < %s" in sql
@@ -179,12 +192,13 @@ def refused(stub):
 def test_every_message_above_the_mark_is_filed_in_order_and_the_mark_follows_each_one(
         provider, bindir):
     result, advanced = collect(provider, bindir)
-    assert result == outcome.Outcome(outcome.OK, None, None)
+    assert result == outcome.Outcome(outcome.OK, None, None, scanner_answered=True)
     assert filed(bindir) == ["1", "2", "3", "4", "5"]
     assert advanced == [1, 2, 3, 4, 5]  # one statement per message, after it was filed
-    # the mpop delivery line's arguments, less `--retrieval`: the message is whole
+    # the mpop delivery line's arguments, less `--retrieval`, and the bytes of this message
+    size = len((provider.inbox / "5").read_bytes().replace(b"\n", b"\r\n"))
     assert json.loads((bindir / "argv").read_text()) == [
-        "--domain", "alpha", "--spam-threshold", "8.00"]
+        "--domain", "alpha", "--spam-threshold", "8.00", "--bytes", str(size)]
     assert refused(provider) == []
     assert "UID FETCH" in commands(provider) and "LOGOUT" in commands(provider)
 
@@ -258,7 +272,7 @@ def test_a_message_over_the_cap_is_passed_without_its_body_and_the_rest_are_file
 def test_a_message_at_the_cap_is_filed(provider, bindir, monkeypatch):
     monkeypatch.setattr(imap, "MESSAGE_CAP", len(b"Subject: 3\r\n\r\nmessage 3\r\n"))
     result, advanced = collect(provider, bindir)
-    assert result == outcome.Outcome(outcome.OK, None, None)
+    assert result == outcome.Outcome(outcome.OK, None, None, scanner_answered=True)
     assert filed(bindir) == ["1", "2", "3", "4", "5"]
 
 
@@ -266,7 +280,7 @@ def test_a_message_at_the_cap_is_filed(provider, bindir, monkeypatch):
 
 
 @pytest.mark.parametrize("code, cause, fields", [
-    (75, outcome.TRANSIENT, {"held": True}),                                  # the antivirus hold
+    (75, outcome.TRANSIENT, {"held": True, "scanner_answered": True}),        # the antivirus hold
     (73, outcome.STORE, {"store_held": True, "scanner_answered": True}),      # the store's hold
     (74, outcome.STUCK_MESSAGE, {"message_level": True, "retr_number": 3,     # this message
                                  "scanner_answered": True}),
@@ -291,12 +305,67 @@ def test_a_failure_on_the_third_of_five_leaves_the_mark_at_the_second(
         "argument"].startswith("3 ")  # nothing above the third was read
 
 
+@pytest.mark.parametrize("code, ended", [(-9, "was ended by SIGKILL"), (1, "exited 1")])
+def test_a_filter_that_ended_without_an_answer_is_this_messages_only_when_its_own_check_passes(
+        provider, bindir, code, ended):
+    """Killed for the memory a message takes, say, or a release Python cannot load: the
+    filter's own check tells the first, which the bounded retry counts, from the second,
+    which would skip a message in every mailbox."""
+    script(bindir, exit={"3": code})
+    result, advanced = collect(provider, bindir)
+    assert (result.status, result.cause) == (outcome.ERROR, outcome.STUCK_MESSAGE)
+    assert (result.message_level, result.retr_number, result.scanner_answered) == (True, 3, True)
+    assert result.detail.startswith(f"message 3: the delivery filter {ended}; ")
+    assert "a message of the filter's own goes through" in result.detail
+    assert (filed(bindir), advanced) == (["1", "2"], [1, 2])
+
+    script(bindir, exit={"3": code}, check="maildivvy-deliver: no message can be filed: why\n")
+    result, advanced = collect(provider, bindir, imap_last_uid=2)
+    assert (result.status, result.cause) == (outcome.ERROR, outcome.STORE)
+    assert result.store_held and not result.message_level
+    assert not result.scanner_answered  # nothing was filed in this run
+    assert "no message can be filed: why" in result.detail
+    assert advanced == []
+
+
+PAST_BOUND = (deliver_filter.PAST_BOUND_SAID + "2026-12-20T10:00:00, past the 3600-second bound; "
+              "delivering this message marked unavailable\n")
+
+
+def test_a_run_that_failed_nowhere_is_the_antiviruss_answer_only_when_it_read_a_message(
+        provider, bindir):
+    for says, answered in (({}, True), ({"4": PAST_BOUND}, True),
+                           ({"4": PAST_BOUND, "5": PAST_BOUND}, False)):
+        script(bindir, says=says)
+        result, _ = collect(provider, bindir, imap_last_uid=3)
+        assert (result.status, result.scanner_answered) == (outcome.OK, answered)
+    result, _ = collect(provider, bindir, imap_last_uid=5)
+    assert (result.status, result.scanner_answered) == (outcome.NO_NEW_MAIL, False)
+
+
+@pytest.mark.parametrize("fault, exits, slow", [
+    ({"action": "no"}, {}, {}), ({"action": "drop"}, {}, {}), (None, {"3": 74}, {}),
+    (None, {"3": -9}, {}), (None, {"3": 75}, {}), (None, {}, {"3": 30})])
+def test_a_run_that_filed_mail_the_antivirus_read_says_so_however_it_then_stopped(
+        provider, bindir, fault, exits, slow):
+    """Whatever stops the run at message 3, the two before it were scanned: the antivirus is
+    not down. Filed past the hold's bound they were not, and say nothing of it."""
+    rescript(provider, faults=[{"command": "UID FETCH", "uid": 3, **fault}] if fault else [])
+    for says, answered in (({}, True), ({"1": PAST_BOUND}, True),
+                           ({str(n): PAST_BOUND for n in range(1, 4)}, False)):
+        (bindir / "filed").unlink(missing_ok=True)
+        script(bindir, exit=exits, says=says, sleep=slow)
+        result, _ = collect(provider, bindir, timeout=1 if slow else 10, grace=0.2)
+        assert filed(bindir) == ["1", "2"]
+        assert result.scanner_answered == answered
+
+
 def test_the_servers_no_on_a_message_is_that_messages_failure_without_the_scanner(
         provider, bindir):
     rescript(provider, faults=[{"command": "UID FETCH", "uid": 3, "action": "no"}])
     result, advanced = collect(provider, bindir)
     assert (result.status, result.cause) == (outcome.ERROR, outcome.STUCK_MESSAGE)
-    assert (result.message_level, result.retr_number, result.scanner_answered) == (True, 3, False)
+    assert (result.message_level, result.retr_number, result.scanner_answered) == (True, 3, True)
     assert not result.held and not result.store_held
     assert "the server refused message 3" in result.detail
     assert (filed(bindir), advanced) == (["1", "2"], [1, 2])
@@ -316,7 +385,7 @@ def test_a_message_refused_with_a_code_or_a_bye_is_that_messages_failure(provide
     rescript(provider, faults=[{"command": "UID FETCH", "uid": 3, **fault}])
     result, advanced = collect(provider, bindir)
     assert (result.status, result.cause) == (outcome.ERROR, outcome.STUCK_MESSAGE)
-    assert (result.message_level, result.retr_number, result.scanner_answered) == (True, 3, False)
+    assert (result.message_level, result.retr_number, result.scanner_answered) == (True, 3, True)
     assert "the server refused message 3: " in result.detail and fault["text"] in result.detail
     assert (filed(bindir), advanced) == (["1", "2"], [1, 2])
 
@@ -334,7 +403,7 @@ def test_a_message_the_server_will_not_hand_over_is_that_messages_failure(
     rescript(provider, faults=[{"command": "UID FETCH", "uid": 3, **fault}])
     result, advanced = collect(provider, bindir)
     assert (result.status, result.cause) == (outcome.ERROR, outcome.STUCK_MESSAGE)
-    assert (result.message_level, result.retr_number, result.scanner_answered) == (True, 3, False)
+    assert (result.message_level, result.retr_number, result.scanner_answered) == (True, 3, True)
     assert (filed(bindir), advanced) == (["1", "2"], [1, 2])
     assert refused(provider) == []
 
@@ -398,7 +467,7 @@ def test_a_connection_that_fails_over_a_message_is_its_failure_and_loses_nothing
     rescript(provider, faults=[{"command": "UID FETCH", "uid": 3, **fault}])
     result, advanced = collect(provider, bindir)
     assert (result.status, result.cause) == (outcome.ERROR, outcome.STUCK_MESSAGE)
-    assert (result.message_level, result.retr_number, result.scanner_answered) == (True, 3, False)
+    assert (result.message_level, result.retr_number, result.scanner_answered) == (True, 3, True)
     assert not result.held and not result.store_held
     assert "UID FETCH 3" in result.detail
     assert (filed(bindir), advanced) == (["1", "2"], [1, 2])
@@ -433,7 +502,7 @@ class Refusing(Cursor):
     """The row refuses the mark's statement outright."""
 
     def execute(self, sql, params=None):
-        if sql.startswith("UPDATE external_mailbox SET imap_last_uid"):
+        if sql.startswith("UPDATE external_mailbox_run SET imap_last_uid"):
             raise RuntimeError("the statement failed")
         super().execute(sql, params)
 
@@ -488,9 +557,85 @@ def test_a_literal_that_trickles_past_the_deadline_is_a_timeout(provider, bindir
     result, advanced = collect(provider, bindir, timeout=1.5)
     assert (result.status, result.cause) == (outcome.ERROR, outcome.TIMEOUT)
     assert (filed(bindir), advanced) == ([], [])
+    # the run had it alone and could not finish it, so it is this message the bounded retry counts
+    assert (result.message_level, result.retr_number) == (True, 1)
+    assert result.detail == ("timed out after 1 s with nothing filed: message 1 was not whole by "
+                             "the run's bound of 1 s; 5 still waiting above the mark")
+
+
+@pytest.mark.parametrize("fault, filed_first", [
+    ({"command": "UID FETCH", "uid": 2, "action": "trickle", "delay": 0.1}, ["1"]),
+    ({"command": "EXAMINE", "action": "hang"}, []),
+])
+def test_a_deadline_after_mail_was_filed_or_before_any_was_asked_for_is_no_messages_failure(
+        provider, bindir, fault, filed_first):
+    """A backlog that converges is `ok` however slow its last message is, and a provider slow
+    before the first message says nothing of any."""
+    rescript(provider, faults=[fault])
+    result, _ = collect(provider, bindir, timeout=1.5)
+    assert result.status == (outcome.OK if filed_first else outcome.ERROR)
+    assert filed(bindir) == filed_first and not result.message_level
 
 
 # --- the runner's side of it ---------------------------------------------------------------------
+
+
+# --- a runner stopped in the middle of a message -------------------------------------------------
+
+BIN = Path(__file__).resolve().parents[2] / "bin"
+CUT = b"Subject: cut\r\n\r\n" + b"sixty-four bytes of a message far longer than a pipe can hold.\r\n" * 8192
+# the runner's hand-off alone, in a process a signal can end
+HAND_OFF = f"""
+import signal, sys, time
+sys.path.insert(0, {str(BIN.parent / "src")!r})
+from maildivvy.fetch import imap_collect
+signal.signal(signal.SIGINT, signal.default_int_handler)
+sys.exit(imap_collect.deliver(sys.argv[1:], open("message", "rb").read(), time.monotonic() + 60, 0)[0])
+"""
+# the real filter, held until the test says go; no scanner answers it and its hold is past the
+# bound, so whatever it takes for a message it files, with the agent below
+HELD_FILTER = f"""#!/bin/sh
+echo >started
+while [ ! -e go ]; do sleep 0.02; done
+{sys.executable} {BIN}/maildivvy-deliver --lda ./agent --clamd-socket ./none \\
+    --rspamd-socket ./none --held-since 2020-01-01T00:00:00+00:00 "$@" 2>said
+echo $? >ended
+exit "$(cat ended)"
+"""
+
+
+def appears(path):
+    end = time.monotonic() + 30
+    while not path.exists() or not path.read_text():
+        assert time.monotonic() < end, f"{path.name} never came"
+        time.sleep(0.02)
+
+
+@pytest.mark.parametrize("stop", [signal.SIGKILL, signal.SIGINT, None])
+def test_a_message_cut_by_its_runner_being_stopped_is_never_filed(tmp_path, stop):
+    """The filter outlives its runner and reads end-of-file on what was in the pipe. The
+    control is the same hand-off with nobody stopped: filed, and whole."""
+    (tmp_path / "message").write_bytes(CUT)
+    for name, text in (("maildivvy-deliver", HELD_FILTER), ("agent", "#!/bin/sh\ncat >stored\n")):
+        (tmp_path / name).write_text(text)
+        (tmp_path / name).chmod(0o755)
+    with subprocess.Popen([sys.executable, "-c", HAND_OFF, "./maildivvy-deliver", "--domain",
+                           "alpha"], cwd=tmp_path, stderr=subprocess.DEVNULL) as hand_off:
+        appears(tmp_path / "started")
+        if stop is not None:
+            hand_off.send_signal(stop)
+        if stop == signal.SIGKILL:
+            hand_off.wait()   # gone before the filter reads, its end of the pipe with it
+        (tmp_path / "go").touch()
+        appears(tmp_path / "ended")
+    said = (tmp_path / "said").read_text()
+    if stop is None:
+        assert hand_off.returncode == 0, said
+        assert (tmp_path / "stored").read_bytes().endswith(CUT)
+    else:
+        assert not (tmp_path / "stored").exists(), "a cut message was handed to the agent"
+        assert (tmp_path / "ended").read_text() == f"{deliver_filter.EX_IOERR}\n", said
+        assert f"of the {len(CUT)} bytes" in said and "nothing was stored" in said
 
 
 class RunnerCursor:
@@ -538,8 +683,8 @@ def test_the_runner_collects_an_imap_row_with_its_own_client_and_never_mpop(
     args = runner.parse_args(["--state-dir", str(tmp_path)])
     assert runner.run_one(cur, render.Mailbox(*imap_row()), args) == outcome.OK
     assert seen == [(render.IMAP, runner.STOP_GRACE)]
-    assert any(sql.startswith("UPDATE external_mailbox SET last_fetch_at") for sql in cur.statements)
-    assert not os.listdir(tmp_path)  # no configuration, no state directory
+    assert any(sql.startswith("UPDATE external_mailbox_run SET last_fetch_at") for sql in cur.statements)
+    assert os.listdir(tmp_path) == [".began"]  # no configuration, no state directory
 
 
 def test_a_trace_of_an_imap_row_is_refused_and_writes_nothing(monkeypatch, tmp_path, capsys):
@@ -558,7 +703,7 @@ def test_a_trace_of_an_imap_row_is_refused_and_writes_nothing(monkeypatch, tmp_p
 class CheckCursor:
     """The runner's statements around the check of one IMAP row, the row a dictionary: the
     lock, the credential, the mark's transaction with its journal row, and the check's own
-    three columns. A ROLLBACK puts back the mark and the journal as BEGIN found them."""
+    three columns with what they are about. A ROLLBACK puts back the mark and the journal as BEGIN found them."""
 
     def __init__(self, row):
         self.row = row
@@ -572,6 +717,10 @@ class CheckCursor:
         row = self.row
         if "pg_try_advisory_lock" in sql or "pg_advisory_unlock" in sql:
             self.answer = (True,)
+        elif sql == runner.TESTED_AGAINST + " FOR SHARE":
+            assert self.begun is not None, "the settings row was locked outside the transaction"
+            self.answer = tuple(row[name] for name in ("credential", "login", "host", "port", "pin",
+                                                       "protocol"))
         elif sql.startswith("SELECT credential"):
             self.answer = (row["credential"],)
         elif sql == "BEGIN":
@@ -581,11 +730,15 @@ class CheckCursor:
         elif sql == "ROLLBACK":
             row["mark"], row["journal"] = self.begun
             self.begun = None
-        elif sql.startswith("UPDATE external_mailbox SET imap_uidvalidity"):
+        elif sql.startswith("SELECT 1 FROM external_mailbox WHERE") and sql.endswith("FOR SHARE"):
+            assert self.begun is not None, "the settings row was locked outside the transaction"
+            self.locked = params[1:] == (row["protocol"], row["host"], row["login"])
+            self.answer = (1,) if self.locked else None
+        elif sql.startswith("UPDATE external_mailbox_run SET imap_uidvalidity"):
             assert self.begun is not None, "the mark was written outside its transaction"
-            uidvalidity, last_uid, _id, protocol, host, login, *was = params
-            held = (row["protocol"], row["host"], row["login"], row["mark"] or (None, None))
-            if (protocol, host, login, tuple(was)) == held:
+            assert self.locked, "the mark was written over settings that changed"
+            uidvalidity, last_uid, _id, *was = params
+            if tuple(was) == (row["mark"] or (None, None)):
                 row["mark"] = (uidvalidity, last_uid)
                 self.answer = row["last_fetch"]
             else:
@@ -593,7 +746,8 @@ class CheckCursor:
         elif sql.startswith("INSERT INTO audit"):
             assert self.begun is not None, "the journal row was written outside the transaction"
             row["journal"].append((params[0], params[1], params[2], json.loads(params[3])))
-        elif sql.startswith("UPDATE external_mailbox SET last_test_at"):
+        elif sql.startswith("UPDATE external_mailbox_run SET last_test_at"):
+            assert self.begun is not None, "the verdict was written outside its transaction"
             row["test"] = params[:2]
         else:
             pytest.fail(f"an unexpected statement: {sql}")
@@ -613,13 +767,15 @@ class CheckCursor:
 
 def check_row(mark=None, credential=PASSWORD, last_fetch=(None, None)):
     return {"credential": credential, "protocol": render.IMAP, "host": "127.0.0.1",
-            "login": None, "mark": mark, "last_fetch": last_fetch, "journal": [], "test": None}
+            "login": None, "pin": None, "mark": mark, "last_fetch": last_fetch, "journal": [],
+            "test": None}
 
 
 def check(stub, row, tmp_path, *flags, **changes):
     """`maildivvy-fetch --auth-only` on the row as the runner reads it; (status, cursor)."""
     mark = row["mark"] or (None, None)
     box = mailbox(stub, imap_uidvalidity=mark[0], imap_last_uid=mark[1], **changes)
+    row["port"] = box.pop3_port
     cur = CheckCursor(row)
     args = runner.parse_args(["--state-dir", str(tmp_path / "state"), "--auth-only", "--only",
                               "7", *flags])
@@ -628,7 +784,19 @@ def check(stub, row, tmp_path, *flags, **changes):
 
 def wrote_a_fetch_column(cur):
     return [s for s in cur.statements if s.startswith("UPDATE")
-            and not s.startswith("UPDATE external_mailbox SET last_test_at")]
+            and not s.startswith("UPDATE external_mailbox_run SET last_test_at")]
+
+
+@pytest.mark.parametrize("flags", [(), ("--start-mark",)], ids=["check", "activation"])
+@pytest.mark.parametrize("faults", ODD_GREETINGS.values(), ids=ODD_GREETINGS)
+def test_a_check_of_a_server_with_an_odd_greeting_is_an_error_with_its_words(
+        provider, tmp_path, faults, flags):
+    """It ended in a traceback, with no verdict on the row and nothing for the screen."""
+    rescript(provider, faults=faults)
+    row = check_row()
+    assert check(provider, row, tmp_path, *flags)[0] == outcome.ERROR
+    assert row["test"][0] == "error" and f":{provider.port}: " in row["test"][1]
+    assert row["mark"] is None
 
 
 @pytest.mark.parametrize("mark", [None, (6, 2)])
@@ -640,7 +808,7 @@ def test_a_plain_check_logs_in_examines_the_inbox_and_writes_only_its_three_colu
     status, cur = check(provider, row, tmp_path)
     assert status == outcome.OK and row["test"] == ("ok", None)
     assert row["mark"] == mark and row["journal"] == []
-    assert wrote_a_fetch_column(cur) == [] and "BEGIN" not in cur.statements
+    assert wrote_a_fetch_column(cur) == [] and cur.statements.count("BEGIN") == 1
     # a login and EXAMINE INBOX, nothing searched or read, and no configuration written
     # CAPABILITY is imaplib's to send or not, by Python's version (test_fetch_imap.py)
     assert {c for c in commands(provider)} - {"CAPABILITY"} == {"AUTHENTICATE", "EXAMINE", "LOGOUT"}
@@ -672,7 +840,8 @@ def test_the_activations_check_sets_an_empty_mark_where_the_inbox_stands_and_jou
     assert "UID FETCH" not in commands(provider) and refused(provider) == []
     # the mark and its journal row commit before the check's verdict is written
     assert cur.statements.index("COMMIT") < next(
-        i for i, s in enumerate(cur.statements) if s.startswith("UPDATE external_mailbox SET last_test_at"))
+        i for i, s in enumerate(cur.statements)
+        if s.startswith("UPDATE external_mailbox_run SET last_test_at"))
 
 
 def test_a_mark_from_another_uidvalidity_is_reset_with_the_old_one_and_the_last_fetch_journaled(
@@ -708,17 +877,27 @@ def test_a_server_that_does_not_say_uidnext_has_the_mark_set_at_its_last_uid(
 
 
 def test_a_mark_the_row_no_longer_matches_is_not_written_and_the_check_is_not_ok(
-        provider, tmp_path):
-    """The row's server changed while the check ran (the trigger cleared what it held): the
-    mark the check found belongs to the server it logged in to, and is not carried to the
-    other. The activation reads `error` and switches nothing on."""
-    row = check_row()
-    row["host"] = "imap.elsewhere.test"
+        provider, tmp_path, monkeypatch):
+    """The mark moved while the check ran, on the same server: the one the check found is not
+    written over it. The activation reads `error` and switches nothing on."""
+    row, asked = check_row(), imap_collect.check
+    monkeypatch.setattr(imap_collect, "check",
+                        lambda *a: row.update(mark=(UIDVALIDITY - 1, 2)) or asked(*a))
     status, cur = check(provider, row, tmp_path, "--start-mark")
     assert status == outcome.ERROR and row["test"][0] == outcome.ERROR
     assert "the mark collection starts from was not set" in row["test"][1]
-    assert row["mark"] is None and row["journal"] == []
-    assert "ROLLBACK" in cur.statements and "COMMIT" not in cur.statements
+    assert row["mark"] == (UIDVALIDITY - 1, 2) and row["journal"] == []
+    assert "ROLLBACK" in cur.statements
+
+
+def test_a_check_of_a_server_the_row_no_longer_has_writes_neither_mark_nor_verdict(
+        provider, tmp_path, capsys):
+    """Both belong to the server the check logged in to."""
+    row = check_row()
+    row["host"] = "imap.elsewhere.test"
+    assert check(provider, row, tmp_path, "--start-mark")[0] is None
+    assert row["mark"] is None and row["journal"] == [] and row["test"] is None
+    assert "changed while it was being checked" in capsys.readouterr().err
 
 
 def test_a_message_arriving_after_the_activations_check_is_collected_by_the_first_run(
@@ -750,9 +929,10 @@ def an_imap_row(database, label, port, mark=(UIDVALIDITY, 0), credential=PASSWOR
     rid = database.value(
         "INSERT INTO external_mailbox (address, address_canonical, pop3_login, pop3_host, "
         "pop3_port, pop3_cert_fingerprint, smtp_host, credential, protocol, keep_at_provider, "
-        "state, imap_uidvalidity, imap_last_uid) VALUES (%s, %s, %s, 'localhost', %s, %s, "
-        "'smtp.example.test', %s, 'imap', true, 'active', %s, %s) RETURNING id",
-        (f"{label}@example.test", f"{label}@example.test", USER, port, pin, credential, *mark))
+        "state) VALUES (%s, %s, %s, 'localhost', %s, %s, 'smtp.example.test', %s, 'imap', true, "
+        "'active') RETURNING id",
+        (f"{label}@example.test", f"{label}@example.test", USER, port, pin, credential))
+    database.left(rid, "imap_uidvalidity = %s, imap_last_uid = %s", mark)
     database.sql("INSERT INTO domain (label, archive_password_hash, external_mailbox_id) "
                  "VALUES (%s, %s, %s)", (label, HASH, rid))
     return rid
@@ -767,8 +947,8 @@ def test_the_marks_statements_hold_their_guards_on_the_real_row(database):
     changed = "the row's mark changed during the run"
 
     def mark():
-        return database.one("SELECT imap_uidvalidity, imap_last_uid FROM external_mailbox "
-                            "WHERE id = %s", (rid,))
+        return database.one("SELECT imap_uidvalidity, imap_last_uid FROM external_mailbox_run "
+                            "WHERE external_mailbox_id = %s", (rid,))
 
     conn = database.connect("pipeline")
     conn.autocommit = True
@@ -780,12 +960,11 @@ def test_the_marks_statements_hold_their_guards_on_the_real_row(database):
             assert imap_collect.advance(cur, box, 2) == changed and mark() == (7, 3)
             name, at = imap_collect.skip(cur, box, 4)
             assert name == "7/4" and at is not None and mark() == (7, 4)
-            assert database.one("SELECT last_skip_uidl, skip_streak FROM external_mailbox "
-                                "WHERE id = %s", (rid,)) == ("7/4", 1)
+            assert database.one("SELECT last_skip_uidl, skip_streak FROM external_mailbox_run "
+                                "WHERE external_mailbox_id = %s", (rid,)) == ("7/4", 1)
 
             # the provider renumbered and an activation reset the mark: neither writes over it
-            database.sql("UPDATE external_mailbox SET imap_uidvalidity = 8, imap_last_uid = 0 "
-                         "WHERE id = %s", (rid,))
+            database.left(rid, "imap_uidvalidity = 8, imap_last_uid = 0")
             assert imap_collect.advance(cur, box, 9) == changed
             assert imap_collect.skip(cur, box, 9) is None and mark() == (8, 0)
 
@@ -802,12 +981,14 @@ def test_the_marks_statements_hold_their_guards_on_the_real_row(database):
                                   (None, "pop3_login = 'someone.else'"),
                                   (USER, "pop3_host = 'imap.elsewhere.test'"),
                                   (USER, "protocol = 'pop3'"),
-                                  (USER, "imap_uidvalidity = 7, imap_last_uid = 1")):
+                                  (USER, "a mark")):
                 database.sql("UPDATE external_mailbox SET protocol = 'imap', "
-                             "pop3_host = 'localhost', pop3_login = %s, imap_uidvalidity = NULL, "
-                             "imap_last_uid = NULL WHERE id = %s", (login, rid))
+                             "pop3_host = 'localhost', pop3_login = %s WHERE id = %s", (login, rid))
+                database.left(rid, "imap_uidvalidity = NULL, imap_last_uid = NULL")
                 read = runner.row_to_test(cur, rid)
-                if change is not None:
+                if change == "a mark":
+                    database.left(rid, "imap_uidvalidity = 7, imap_last_uid = 1")
+                elif change is not None:
                     database.sql(f"UPDATE external_mailbox SET {change} WHERE id = %s", (rid,))
                 before = mark()
                 written = imap_collect.set_mark(cur, read, 7, 5)
@@ -818,6 +999,109 @@ def test_the_marks_statements_hold_their_guards_on_the_real_row(database):
                     assert written is None and mark() == before, change
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("change", ["pop3_host = 'imap.elsewhere.test'",
+                                    "pop3_login = 'someone.else'"])
+def test_a_mark_never_stands_on_a_server_a_save_is_changing_meanwhile(database, change):
+    """The server and the mark are two rows, and an activation's check and a person's save may
+    cross. Whichever writes first, the other waits for it: a save under way refuses the mark
+    its check read for the old server, and a save that comes second clears the mark."""
+    save = f"UPDATE external_mailbox SET {change} WHERE id = %s"
+
+    def mark(rid):
+        return database.one("SELECT imap_uidvalidity, imap_last_uid FROM external_mailbox_run "
+                            "WHERE external_mailbox_id = %s", (rid,))
+
+    def set_mark(cur, read, _rid):
+        done.append(imap_collect.set_mark(cur, read, 7, 5))
+
+    def saved(cur, _read, rid):
+        cur.execute(save, (rid,))
+        done.append(cur.rowcount)
+
+    interface, pipeline = database.connect("admin"), database.connect("pipeline")
+    try:
+        for label, one, first, other, second, wrote in (
+                ("overtaken", interface, saved, pipeline, set_mark, [1, None]),
+                ("cleared", pipeline, set_mark, interface, saved, [(None, None), 1])):
+            rid, done = an_imap_row(database, label, 993, mark=(None, None)), []
+            with pipeline.cursor() as cur:
+                read = runner.row_to_test(cur, rid)
+            pipeline.commit()
+            with one.cursor() as cur, other.cursor() as waiting:
+                first(cur, read, rid)                       # written, and not committed yet
+                worker = threading.Thread(target=second, args=(waiting, read, rid))
+                worker.start()
+                assert database.waits_for_a_lock(other) and len(done) == 1, label
+                one.commit()
+                worker.join(30)
+            other.commit()
+            assert done == wrote, label
+            assert mark(rid) == (None, None), label
+    finally:
+        interface.close()
+        pipeline.close()
+
+
+def checks(database, monkeypatch, rid, protocol, meanwhile, tmp_path):
+    """`maildivvy-fetch --auth-only` on the real row, the provider accepting the password
+    after `meanwhile` has run; (its exit code, the row's last check)."""
+    if protocol == render.IMAP:
+        monkeypatch.setattr(imap_collect, "check", lambda *a: meanwhile() or (
+            outcome.Outcome(outcome.OK, None, None), None))
+    else:
+        monkeypatch.setattr(runner, "run_mpop", lambda argv, *_: meanwhile() or
+                            subprocess.CompletedProcess(argv, 0, "", ""))
+    code = runner.main(["--etc", str(database.etc), "--state-dir", str(tmp_path / "state"),
+                        "--auth-only", "--only", str(rid)])
+    return code, database.one("SELECT last_test_status, last_test_at IS NOT NULL FROM "
+                              "external_mailbox_run WHERE external_mailbox_id = %s", (rid,))
+
+
+@pytest.mark.parametrize("protocol", [render.IMAP, "pop3"])
+@pytest.mark.parametrize("change", [
+    "smtp_host = 'smtp2.example.test'",     # clears the password, and the last verdict
+    "pop3_host = 'mail2.example.test', credential = NULL",
+    "credential = 'another'", "pop3_login = 'someone.else'", "pop3_port = 1995",
+    "comment = 'nothing it logs in with'", None])
+def test_a_check_writes_its_verdict_only_while_the_row_holds_what_it_checked(
+        database, monkeypatch, tmp_path, capsys, protocol, change):
+    rid = an_imap_row(database, "checked", 993)
+    database.sql("UPDATE external_mailbox SET protocol = %s WHERE id = %s", (protocol, rid))
+
+    def meanwhile():
+        if change:
+            database.sql(f"UPDATE external_mailbox SET {change} WHERE id = %s", (rid,))
+
+    code, verdict = checks(database, monkeypatch, rid, protocol, meanwhile, tmp_path)
+    said = capsys.readouterr().err
+    if change is None or "comment" in change:      # the controls
+        assert (code, verdict) == (0, ("ok", True)) and said == ""
+    else:
+        assert (code, verdict) == (1, (None, False))
+        assert "changed while it was being checked" in said and PASSWORD not in said
+
+
+def test_a_check_waits_for_a_save_that_is_clearing_the_password_and_then_writes_nothing(
+        database, monkeypatch, tmp_path):
+    """The password and the verdict are two rows: compared in the verdict's own statement,
+    the settings are read as they were before a save that is not committed yet."""
+    rid = an_imap_row(database, "crossed", 993)
+    interface, done = database.connect("admin"), []
+    try:
+        with interface.cursor() as cur:
+            cur.execute("UPDATE external_mailbox SET smtp_host = 'smtp2.example.test' "
+                        "WHERE id = %s", (rid,))
+        worker = threading.Thread(target=lambda: done.append(checks(
+            database, monkeypatch, rid, render.IMAP, lambda: None, tmp_path)))
+        worker.start()
+        assert database.keeps_another_waiting(interface)
+        interface.commit()
+        worker.join(30)
+    finally:
+        interface.close()
+    assert done == [(1, (None, False))]
 
 
 def test_a_pass_over_the_cap_moves_the_mark_and_journals_it_on_the_real_row(database):
@@ -835,9 +1119,10 @@ def test_a_pass_over_the_cap_moves_the_mark_and_journals_it_on_the_real_row(data
     finally:
         conn.close()
     assert database.one("SELECT imap_last_uid, last_skip_uidl, skip_streak, stuck_runs "
-                        "FROM external_mailbox WHERE id = %s", (rid,)) == (3, "7/3", 0, 0)
-    assert database.value("SELECT oversize_skipped - 'at' FROM external_mailbox WHERE id = %s",
-                          (rid,)) == {"uid": 3, "uidvalidity": 7, "size": 60_000_000}
+                        "FROM external_mailbox_run WHERE external_mailbox_id = %s",
+                        (rid,)) == (3, "7/3", 0, 0)
+    assert database.value("SELECT oversize_skipped - 'at' FROM external_mailbox_run "
+                          "WHERE external_mailbox_id = %s", (rid,)) == {"uid": 3, "uidvalidity": 7, "size": 60_000_000}
     (action, detail), = database.sql(
         "SELECT action, detail FROM audit WHERE target = 'oversize@example.test'")
     assert action == "oversize_skip_message"
@@ -852,7 +1137,7 @@ def test_a_refused_password_is_recorded_on_the_imap_row_as_auth_failed(provider,
                         "--only", str(rid)]) == 1
     status, cause, detail, mark = database.one(
         "SELECT last_fetch_status, last_fetch_cause, last_fetch_detail, imap_last_uid "
-        "FROM external_mailbox WHERE id = %s", (rid,))
+        "FROM external_mailbox_run WHERE external_mailbox_id = %s", (rid,))
     assert (status, cause, mark) == (outcome.AUTH_FAILED, None, 0)
     assert "AUTHENTICATIONFAILED" in detail and "the password changed" not in detail
     assert filed(bindir) == []
@@ -866,15 +1151,15 @@ def test_a_drop_after_the_mark_moved_is_the_next_messages_first_failure_and_skip
     link, each run stopping somewhere else, a message that failed once is never skipped."""
     rid = an_imap_row(database, "flaky", provider.port, mark=(UIDVALIDITY, 2),
                       pin=pin_of(certificate))
-    database.sql("UPDATE external_mailbox SET stuck_since = now() - interval '2 hours', "
-                 "stuck_runs = 5 WHERE id = %s", (rid,))
+    database.left(rid, "stuck_since = now() - interval '2 hours', stuck_runs = 5")
     rescript(provider, faults=[{"command": "UID FETCH", "uid": 4, "action": "drop"}])
     assert runner.main(["--etc", str(database.etc), "--bindir", str(bindir), "--timeout", "10",
                         "--only", str(rid)]) == 1
     assert filed(bindir) == ["3"]
     assert database.one(
         "SELECT imap_last_uid, now() - stuck_since < interval '1 minute', stuck_runs, "
-        "skip_streak, last_skip_uidl, last_fetch_cause FROM external_mailbox WHERE id = %s",
+        "skip_streak, last_skip_uidl, last_fetch_cause FROM external_mailbox_run "
+        "WHERE external_mailbox_id = %s",
         (rid,)) == (3, True, 1, 0, None, outcome.STUCK_MESSAGE)
     assert database.value("SELECT count(*) FROM audit") == 0
 
@@ -890,18 +1175,19 @@ def test_two_drops_over_one_message_with_two_hours_of_no_runs_between_skip_nothi
     run = ["--etc", str(database.etc), "--bindir", str(bindir), "--timeout", "10",
            "--only", str(rid)]
     assert runner.main(run) == 1
-    database.sql("UPDATE external_mailbox SET stuck_since = stuck_since - interval '2 hours', "
-                 "last_fetch_at = last_fetch_at - interval '2 hours' WHERE id = %s", (rid,))
+    database.left(rid, "stuck_since = stuck_since - interval '2 hours', "
+                       "last_fetch_at = last_fetch_at - interval '2 hours'")
     assert runner.main(run) == 1
     assert database.one(
         "SELECT imap_last_uid, stuck_runs, skip_streak, last_skip_uidl, last_fetch_cause "
-        "FROM external_mailbox WHERE id = %s", (rid,)) == (2, 2, 0, None, outcome.STUCK_MESSAGE)
+        "FROM external_mailbox_run WHERE external_mailbox_id = %s",
+        (rid,)) == (2, 2, 0, None, outcome.STUCK_MESSAGE)
     assert database.value("SELECT count(*) FROM audit") == 0
     assert filed(bindir) == []
 
 
 def test_a_fault_of_one_imap_mailbox_is_its_own_and_the_run_goes_on_to_the_next(
-        provider, bindir, database, certificate):
+        provider, bindir, database, certificate, capsys):
     """The delivery filter is not installed, so the first mailbox's run cannot start it for
     its first message: that mailbox records `error`/`transient` naming why, its mark where it
     was, and the next mailbox, nothing above its mark, is still collected."""
@@ -910,10 +1196,12 @@ def test_a_fault_of_one_imap_mailbox_is_its_own_and_the_run_goes_on_to_the_next(
     first = an_imap_row(database, "first", provider.port, pin=pin)
     second = an_imap_row(database, "second", provider.port, mark=(UIDVALIDITY, 5), pin=pin)
     assert runner.main(["--etc", str(database.etc), "--bindir", str(bindir),
-                        "--timeout", "10"]) == 1
+                        "--timeout", "10"]) == runner.EX_UNAVAILABLE
     rows = {rid: rest for rid, *rest in database.sql(
-        "SELECT id, last_fetch_status, last_fetch_cause, last_fetch_detail, imap_last_uid "
-        "FROM external_mailbox")}
+        "SELECT external_mailbox_id, last_fetch_status, last_fetch_cause, last_fetch_detail, imap_last_uid "
+        "FROM external_mailbox_run")}
+    said = [line for line in capsys.readouterr().err.splitlines() if ": error: " in line]
+    assert len(said) == 1 and "transient: the run stopped on a fault of its own" in said[0]
     status, cause, detail, mark = rows[first]
     assert (status, cause, mark) == (outcome.ERROR, outcome.TRANSIENT, 0)
     assert detail.startswith("the run stopped on a fault of its own: FileNotFoundError")
@@ -966,23 +1254,22 @@ def test_a_frozen_mailbox_is_tried_once_an_hour_and_nothing_is_written_between(
         provider, bindir, database, certificate):
     rid = an_imap_row(database, "frozen", provider.port, pin=pin_of(certificate))
     rescript(provider, faults=[{"command": "UID FETCH", "uid": 1, "action": "no"}])
-    database.sql("UPDATE external_mailbox SET frozen_since = now() - interval '2 hours', "
-                 "last_fetch_at = now() - interval '10 minutes', last_fetch_status = 'error', "
-                 "last_fetch_cause = 'stuck_message' WHERE id = %s", (rid,))
+    database.left(rid, "frozen_since = now() - interval '2 hours', last_fetch_status = 'error', "
+                       "last_fetch_at = now() - interval '10 minutes', "
+                       "last_fetch_cause = 'stuck_message'")
     argv = ["--etc", str(database.etc), "--bindir", str(bindir), "--timeout", "10",
             "--only", str(rid)]
 
     def last():
-        return database.one("SELECT last_fetch_at, stuck_runs FROM external_mailbox "
-                            "WHERE id = %s", (rid,))
+        return database.one("SELECT last_fetch_at, stuck_runs FROM external_mailbox_run "
+                            "WHERE external_mailbox_id = %s", (rid,))
 
     before = last()
-    assert runner.main(argv[:-2]) == 1   # the timer's run, of every mailbox
+    assert runner.main(argv[:-2]) == runner.EX_UNAVAILABLE   # the timer's run, of every mailbox
     assert last() == before and commands(provider) == []
 
-    database.sql("UPDATE external_mailbox SET last_fetch_at = now() - interval '61 minutes' "
-                 "WHERE id = %s", (rid,))
-    assert runner.main(argv[:-2]) == 1
+    database.left(rid, "last_fetch_at = now() - interval '61 minutes'")
+    assert runner.main(argv[:-2]) == runner.EX_UNAVAILABLE
     assert "UID FETCH" in commands(provider)
     assert last()[1] == before[1] + 1
 
@@ -1000,10 +1287,10 @@ def test_a_nul_in_the_servers_answer_is_recorded_and_the_run_goes_on_to_the_next
     rescript(provider, faults=[{"command": "UID FETCH", "uid": 1, "action": "no",
                                 "text": "cannot\u0000read"}])
     assert runner.main(["--etc", str(database.etc), "--bindir", str(bindir),
-                        "--timeout", "10"]) == 1
+                        "--timeout", "10"]) == runner.EX_UNAVAILABLE
     rows = {rid: rest for rid, *rest in database.sql(
-        "SELECT id, last_fetch_status, last_fetch_cause, last_fetch_detail "
-        "FROM external_mailbox")}
+        "SELECT external_mailbox_id, last_fetch_status, last_fetch_cause, last_fetch_detail "
+        "FROM external_mailbox_run")}
     assert rows[first][:2] == [outcome.ERROR, outcome.STUCK_MESSAGE]
     assert "cannot read" in rows[first][2]
     assert rows[second][:2] == [outcome.NO_NEW_MAIL, None]

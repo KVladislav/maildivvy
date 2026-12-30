@@ -7,9 +7,11 @@ machine is tested on the test machine.
 
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -362,6 +364,30 @@ def test_ansible_passes_a_template_like_secret_on_unchanged(tmp_path):
     assert (tmp_path / "out").read_text() == TEMPLATE_LIKE[0] + TEMPLATE_LIKE[1]
 
 
+@pytest.mark.skipif(not ANSIBLE_PLAYBOOK.exists(), reason="no ansible-playbook beside this python")
+@pytest.mark.parametrize("pipelined", [True, False])
+def test_a_tasks_values_are_never_a_file_on_the_disk_while_it_runs(tmp_path, pipelined):
+    """Ansible writes a module with its arguments, a secret on a command's stdin included, to
+    root's ~/.ansible/tmp unless it is pipelined, and a run that is killed leaves it there.
+    The task looks for its own stdin; without pipelining it is found, which is the control."""
+    (tmp_path / "play.yml").write_text(
+        "- hosts: localhost\n  gather_facts: false\n  tasks:\n"
+        "    - ansible.builtin.shell: \"cat > /dev/null; grep -rl 'can[a]ry' .ansible | wc -l\"\n"
+        f"      args: {{chdir: '{tmp_path}', stdin: canary}}\n"
+        "      register: found\n"
+        "    - ansible.builtin.debug: {msg: 'FOUND={{ found.stdout }}'}\n")
+    env = {**run.environment(REPO, {"PATH": os.environ["PATH"], "HOME": str(tmp_path)}),
+           # its default is under the home of the password database, not of $HOME
+           "ANSIBLE_REMOTE_TMP": str(tmp_path / ".ansible" / "tmp")}
+    if not pipelined:
+        env["ANSIBLE_PIPELINING"] = "0"
+    (tmp_path / ".ansible").mkdir()
+    done = subprocess.run([str(ANSIBLE_PLAYBOOK), "-i", "localhost,", "-c", "local", "play.yml"],
+                          cwd=tmp_path, capture_output=True, text=True, env=env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert f"FOUND={0 if pipelined else 1}" in done.stdout, done.stdout
+
+
 def test_no_secret_is_on_the_command_line_or_in_the_environment(tmp_path):
     argv = run.playbook_argv(REPO, tmp_path / "values.yml")
     env = run.environment(REPO, {"PATH": "/usr/bin", "MAILDIVVY_X": PASSWORD})
@@ -372,9 +398,22 @@ def test_no_secret_is_on_the_command_line_or_in_the_environment(tmp_path):
     assert env["ANSIBLE_CONFIG"] == str(REPO / "ansible" / "ansible.cfg")
 
 
-def test_the_upgrades_check_runs_step_1_alone():
-    argv = run.playbook_argv(REPO, "/run/x/values.yml", preflight_only=True)
+def test_an_upgrade_runs_step_1_alone_and_then_what_can_wait_before_the_stop():
+    argv = run.playbook_argv(REPO, "/run/x/values.yml", upgrade.PREFLIGHT)
     assert argv[-3:] == ["--tags", "preflight", str(REPO / "ansible" / "site.yml")]
+    argv = run.playbook_argv(REPO, "/run/x/values.yml", upgrade.BEFORE_THE_STOP)
+    assert argv[-3:-1] == ["--tags", "disks,firewall,docker_block,certificate,rspamd_image,mpop"]
+    # the names are the play's own, in its order, and what they name is steps 2 to 5, and 12
+    import yaml
+    tags = [step["tags"][0] for step in site()["tasks"][0]["block"] if "ansible.builtin.import_role" in step]
+    assert (*tags[:5], "rspamd_image", "mpop") == upgrade.PREFLIGHT + upgrade.BEFORE_THE_STOP
+    assert "mpop" in tags
+    # and of step 11 only the image, asked for where the registry may be slow with mail working
+    rspamd = yaml.safe_load((REPO / "ansible" / "roles" / "rspamd" / "tasks" / "main.yml").read_text())
+    asked = [task for task in rspamd if "rspamd_image" in task.get("tags", [])]
+    assert "DNSBLs" in asked.pop(0)["name"]   # and the lists, when they are on: servers outside too
+    tagged = [task["ansible.builtin.command"]["argv"][:3] for task in asked]
+    assert tagged == [["docker", "image", "inspect"], ["docker", "pull", "{{ maildivvy_rspamd_image }}"]]
 
 
 def test_the_proxies_of_the_installers_environment_reach_apt_and_the_play():
@@ -385,6 +424,13 @@ def test_the_proxies_of_the_installers_environment_reach_apt_and_the_play():
     given = run.run_values({}, {}, insecure=False, base=base)
     assert given[settings.RUN_ENVIRONMENT] == {"https_proxy": "http://proxy:3128", "NO_PROXY": "localhost"}
     assert settings.RUN_ENVIRONMENT not in run.run_values({}, {}, insecure=False, base={"PATH": "/usr/bin"})
+
+
+def site():
+    """site.yml's one play."""
+    import yaml
+    [play] = yaml.safe_load((REPO / "ansible" / "site.yml").read_text())
+    return play
 
 
 def preflight_tasks():
@@ -408,8 +454,7 @@ def test_a_control_machines_run_records_its_version_and_the_installers_leaves_th
     backup; a run from a control machine records it at the end of a full run (untagged, so a
     run with --tags records nothing), and step 1 refuses it on a machine at another version."""
     import yaml
-    play = yaml.safe_load((REPO / "ansible" / "site.yml").read_text())[0]
-    record = [t for t in play["post_tasks"] if t["name"] == "Record the version this run installed"]
+    record = [t for t in site()["tasks"][0]["block"] if t["name"] == "Record the version this run installed"]
     assert len(record) == 1 and "tags" not in record[0]
     assert record[0]["ansible.builtin.copy"]["dest"] == str(upgrade.VERSION_FILE)
     assert record[0]["when"] == f"not {settings.INSTALLER_RUN} | default(false)"
@@ -423,18 +468,136 @@ def test_a_control_machines_run_records_its_version_and_the_installers_leaves_th
     assert settings.COLLECTION_PAUSED in start["ansible.builtin.systemd_service"]["state"]
 
 
+def tasks_of(tasks, whens=()):
+    """Every task of a role's file, with the conditions of the blocks around it and its own."""
+    for task in tasks:
+        when = task.get("when", [])
+        held = (*whens, *(when if isinstance(when, list) else [when]))
+        for part in ("block", "rescue", "always"):
+            yield from tasks_of(task.get(part, []), held)
+        if "block" not in task:
+            yield task, held
+
+
+# What asks a server outside the machine only when something is missing, by what makes it: a
+# pin that changed, which an upgrade's steps before the stop install or pull
+ONLY_WHEN_MISSING = {"Download the release archive; one with another sha256 is refused": "maildivvy_lego_installed",
+                     "Pull the pinned image": "maildivvy_rspamd_present",
+                     # the first issue, which a machine an upgrade runs on has behind it
+                     "Issue the certificate and publish it": "not maildivvy_lego_cert.stat.exists",
+                     "Download the tarball; a sha256 other than the pin is removed, never unpacked":
+                         "maildivvy_mpop_installed"}
+# Units whose run asks a server outside the machine: a task that starts one waits for it
+ASKING_UNITS = {"{{ maildivvy_cert_renew_unit }}.service", "fangfrisch.service"}
+
+
+def starts(task, words):
+    """The unit a task starts and waits for, by the command or through the module; else ""."""
+    if words[:1] == ["systemctl"] and words[1:2] in (["start"], ["restart"]):
+        return " ".join(words[2:])
+    unit = task.get("ansible.builtin.systemd") or task.get("ansible.builtin.systemd_service") or {}
+    return unit.get("name", "") if unit.get("state") in ("started", "restarted") else ""
+
+
+def test_no_step_after_the_stop_waits_for_a_server_outside_the_machine():
+    """An upgrade that stopped mail asked every outside server before it did. One that is down
+    since must not fail the step that would start mail again."""
+    import yaml
+    asking, started, before = {}, set(), set()
+    for path in sorted((REPO / "ansible" / "roles").glob("*/tasks/*.yml")):
+        for task, whens in tasks_of(yaml.safe_load(path.read_text()) or []):
+            if {path.parent.parent.name, *task.get("tags", [])} & set(upgrade.BEFORE_THE_STOP):
+                before.add(task["name"])
+            argv = task.get("ansible.builtin.command")
+            argv = argv.get("argv", argv.get("cmd", "")) if isinstance(argv, dict) else argv or ""
+            words = argv.split() if isinstance(argv, str) else [str(word) for word in argv]
+            if ("ansible.builtin.uri" in task or "ansible.builtin.get_url" in task or words[:1] == ["dig"]
+                    or words[:2] in (["getent", "ahosts"], ["docker", "pull"], ["{{ maildivvy_cert_program }}", "run"])
+                    or starts(task, words) in ASKING_UNITS):
+                started.add(starts(task, words))
+                asking[task["name"]] = " ".join(map(str, whens))
+            apt = task.get("ansible.builtin.apt", {})
+            if apt.get("update_cache") or apt.get("cache_valid_time"):   # either reads the mirrors' lists
+                asking[task["name"]] = " ".join([*map(str, whens), str(apt.get("update_cache"))])
+    assert set(ONLY_WHEN_MISSING) < set(asking) and ASKING_UNITS <= started, asking   # the control: they were found
+    # what is there is not asked for again, since the upgrade ran the step that brings it before
+    # the stop: mpop's was not among those, and a release that changed its build asked two
+    # servers with mail off
+    assert set(ONLY_WHEN_MISSING) <= before
+    for name, whens in asking.items():
+        needed = ONLY_WHEN_MISSING.get(name, f"not {settings.MAIL_STOPPED} | default(false)")
+        assert needed in whens, (name, whens)
+
+
+def test_every_run_reads_the_package_lists_before_its_first_install_however_recent_they_are():
+    """Lists under an hour old were taken as good, and a package that a security update had
+    replaced since was a 404: the install failed, and so did running it again that hour. A
+    `cache_valid_time` anywhere also reads them once mail is stopped, whatever
+    `update_cache` says."""
+    import yaml
+    roles = {}
+    for path in sorted((REPO / "ansible" / "roles").glob("*/tasks/*.yml")):
+        roles.setdefault(path.parent.parent.name, []).extend(
+            task["ansible.builtin.apt"] for task, _ in tasks_of(yaml.safe_load(path.read_text()) or [])
+            if "ansible.builtin.apt" in task)
+    installs = {role: found for role, found in roles.items() if found}
+    assert len(installs) > 10   # the control: the roles' installs were found
+    assert not [role for role, found in installs.items() for apt in found if "cache_valid_time" in apt]
+    first, *others = installs.pop("preflight")
+    assert first["update_cache"] == "{{ not %s | default(false) }}" % settings.MAIL_STOPPED
+    assert not [apt for found in [others, *installs.values()] for apt in found if "update_cache" in apt]
+
+
+def test_an_upgrade_downloads_what_every_later_step_installs_before_it_stops_mail():
+    """A package a release adds to a step was downloaded there, with mail off: a mirror that
+    was down then failed the upgrade past its migrations."""
+    import yaml
+    installs, downloads = {}, []
+    for path in sorted((REPO / "ansible" / "roles").glob("*/tasks/*.yml")):
+        for task, whens in tasks_of(yaml.safe_load(path.read_text()) or []):
+            apt = task.get("ansible.builtin.apt", {})
+            if apt and apt.get("state") != "absent":
+                names = apt["name"] if isinstance(apt["name"], list) else [apt["name"]]
+                installs.setdefault(path.parent.parent.name, set()).update(names)
+            if "--download-only" in str(task.get("ansible.builtin.command")):
+                downloads.append((path.parent.parent.name, set(task["vars"]["later"]), whens))
+    # both run before the stop: step 1, and mpop's, whose every build removes its compiler again
+    assert "mpop" in upgrade.BEFORE_THE_STOP
+    del installs["preflight"], installs["mpop"]
+    assert len(installs) > 8   # the control: the roles' installs were found
+    [(role, later, whens)] = downloads
+    assert role == "preflight" and later == set.union(*installs.values())
+    assert whens == (f"{settings.COLLECTION_PAUSED} | default(false)", f"not {settings.MAIL_STOPPED} | default(false)")
+
+
+def test_a_signature_feed_turned_on_with_the_upgrade_does_not_fail_it_once_mail_is_stopped():
+    """The feed is not fetched then, so there may be no signature of it yet: its timer brings
+    them. On any other run none is a failure."""
+    import jinja2
+    import yaml
+    role = yaml.safe_load((REPO / "ansible" / "roles" / "clamav" / "tasks" / "main.yml").read_text())
+    [proof] = [t for t in role if t["name"].startswith("They are beside the official databases")]
+    some = jinja2.Environment().compile_expression(proof["ansible.builtin.assert"]["that"][0])
+    none, two = ({"stdout_lines": lines} for lines in ([], ["clamav junk.ndb", "clamav rogue.hdb"]))
+    assert some(maildivvy_clamav_community=none, maildivvy_mail_stopped=True)
+    assert not some(maildivvy_clamav_community=none) and some(maildivvy_clamav_community=two)
+
+
 def test_a_control_machines_first_install_is_unfinished_until_its_version_and_leaves_no_upgrade_record():
     """A control machine's first install that stops past step 6 must not look like a machine
     from before 0.1.0 (schema, no version file) to maildivvy-install: step 1 records it as
     unfinished, as the installer does, and the version post_task removes that record and a
     failed upgrade's, which the old version's run is the way back from."""
-    import yaml
-    play = yaml.safe_load((REPO / "ansible" / "site.yml").read_text())[0]
-    names = [t["name"] for t in play["post_tasks"]]
-    cleanup = play["post_tasks"][names.index("Remove the unfinished install's and a failed upgrade's records")]
+    block = site()["tasks"][0]["block"]
+    names = [t["name"] for t in block]
+    cleanup = block[names.index("Remove the unfinished install's and a failed upgrade's records")]
     assert names.index(cleanup["name"]) > names.index("Record the version this run installed")
     assert "tags" not in cleanup and cleanup["when"] == f"not {settings.INSTALLER_RUN} | default(false)"
-    assert set(cleanup["loop"]) == {str(upgrade.UNFINISHED), str(upgrade.PAUSE_RECORD), str(upgrade.HELD)}
+    assert set(cleanup["loop"]) == {str(upgrade.UNFINISHED), str(upgrade.HELD)}
+    ends = block[names.index("End a failed upgrade's pause")]
+    assert names.index(ends["name"]) > names.index(cleanup["name"]) and "tags" not in ends
+    assert ends["when"] == cleanup["when"]
+    assert f"pause.remove('{upgrade.PAUSE_RECORD}')" in ends["ansible.builtin.command"]["argv"][-1]
     preflight = preflight_tasks()
     record = next(t for t in preflight if t["name"].startswith("Record a first install from a control machine"))
     assert record["ansible.builtin.copy"]["dest"] == str(upgrade.UNFINISHED)
@@ -591,8 +754,10 @@ class Child:
             self.seen.append((line, self.path.exists()))
             yield line + "\n"
 
+    returncode = 0
+
     def wait(self):
-        return 0
+        return self.returncode
 
 
 def test_the_values_file_is_gone_once_the_play_has_begun(tmp_path, monkeypatch):
@@ -613,6 +778,92 @@ def test_the_values_file_is_gone_once_the_play_has_begun(tmp_path, monkeypatch):
     assert seen == [(lines[0], True), (lines[1], True), (lines[2], False), (lines[3], False)]
     assert log.read_text() == "".join(line + "\n" for line in lines)
     assert shown == ["step 1: preflight"]
+
+
+# an installer in a process of its own: run_playbook with the installer's own signal handling
+DRIVER = """
+import os, signal, sys
+from pathlib import Path
+from maildivvy.installer import cli, run
+run.STOP_WAIT = float(sys.argv[2])
+cli.stop_on_signals()
+try:
+    with open("log", "w") as log:
+        code = run.run_playbook([sys.argv[1], "-i", "localhost,", "play.yml"], dict(os.environ), log,
+                                run.Screen([], lambda line: None))
+except cli.Stopped:
+    code = "stopped"
+def of_the_play(environ):
+    try:
+        return f"PLAY_OF_THE_TEST={os.getcwd()}".encode() in environ.read_bytes() and environ.parent.name != str(os.getpid())
+    except OSError:   # another account's, or ended
+        return False
+# what the pause would find still going, at the moment it would start collection again
+left = sum(map(of_the_play, Path("/proc").glob("[0-9]*/environ")))
+print(code, left, Path("package").exists(), Path("task").exists(), flush=True)
+"""
+
+
+@pytest.mark.skipif(not ANSIBLE_PLAYBOOK.exists(), reason="no ansible-playbook beside this python")
+@pytest.mark.parametrize("whom, wait, package, says", [
+    ("installer", 60, "sleep 1.5; touch package", "stopped 0 True False"),   # what dpkg does ends by itself
+    ("installer", 0.5, "sleep 60", "stopped 0 False False"),                 # and is not waited for without end
+    ("play", 60, "sleep 1.5; touch package", "-9 0 True False"),             # ansible alone killed, its worker not
+])
+def test_a_run_that_ends_early_leaves_nothing_of_the_play_running(tmp_path, whom, wait, package, says):
+    """ansible gives each task a session of its own, and dpkg takes another: a signal to the
+    play's process, or to its group, reaches neither. A step still running when the pause
+    ends would work beside collection, or beside the next installer."""
+    (tmp_path / "play.yml").write_text(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n  tasks:\n"
+        "    - ansible.builtin.shell: |\n"
+        f"        setsid sh -c 'touch begun; {package}' &\n"
+        "        sleep 20; touch task\n"
+        f"      args: {{chdir: '{tmp_path}'}}\n"
+        f"    - ansible.builtin.file: {{path: '{tmp_path}/later', state: touch, mode: '0600'}}\n")
+    (tmp_path / "driver.py").write_text(DRIVER)
+    driver = subprocess.Popen([sys.executable, "driver.py", str(ANSIBLE_PLAYBOOK), str(wait)], cwd=tmp_path,
+                              stdout=subprocess.PIPE, text=True,
+                              env={**os.environ, "PLAY_OF_THE_TEST": str(tmp_path),
+                                   "PYTHONPATH": f"{REPO / 'src'}:{REPO / 'ansible' / 'library'}"})
+    try:
+        while not (tmp_path / "begun").exists() and driver.poll() is None:
+            time.sleep(0.05)
+        [play] = Path(f"/proc/{driver.pid}/task/{driver.pid}/children").read_text().split()
+        os.kill(driver.pid if whom == "installer" else int(play),
+                signal.SIGTERM if whom == "installer" else signal.SIGKILL)
+        said, _ = driver.communicate(timeout=30)
+    finally:
+        driver.kill()
+    assert said.strip() == says
+    assert not (tmp_path / "later").exists()
+
+
+def test_a_second_installer_is_refused_naming_the_first_before_it_reads_or_changes_anything(tmp_path, monkeypatch):
+    root = tmp_path / "release"
+    root.mkdir()
+    (root / "VERSION").write_text("0.2.0\n")
+    manifest.write(root)
+    monkeypatch.setattr(cli, "read_os_release", lambda: UBUNTU_2604)
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(cli, "LOCK", tmp_path / "lock")
+    monkeypatch.setattr(cli.upgrade, "installed", lambda release: pytest.fail("read beside the first one"))
+    out = []
+    with cli.only_one():
+        assert cli.main([], root=root, write=out.append) == cli.REFUSED
+    assert f"process {os.getpid()}, begun " in out[0] and out[-1] == "nothing was changed"
+
+    # the steps hold it too: they may outlive an installer that was killed
+    with cli.only_one() as lock:
+        left = subprocess.Popen(["sleep", "30"], pass_fds=(lock,))
+    try:
+        with pytest.raises(settings.Refusal, match="another maildivvy-install"), cli.only_one():
+            pass
+    finally:
+        left.kill()
+        left.wait()
+    with cli.only_one():
+        pass
 
 
 # --- the prompts --------------------------------------------------------------------

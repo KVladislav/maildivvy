@@ -1,8 +1,8 @@
-# Install step 5: the certificate. ssl-cert and the deploy hook come before the first
-# issuance; lego is the pinned upstream release, checked against its
-# checksums file; DNS-01 through any provider lego supports, its credentials
-# on stdin, each kept root-only for renewal and handed to lego as a file (#); republished out of lego's store; a daily renewal timer whose first
-# run is read from its journal.
+# Install step 5: the certificate. ssl-cert and maildivvy-cert come before the first
+# issuance; lego is the pinned upstream release, by its sha256;
+# DNS-01 through any provider lego supports, its credentials on stdin, each kept root-only
+# for renewal and handed to lego as a file; republished out of
+# lego's store; a daily renewal timer whose first run is read from its journal.
 #
 # cert_mode provided publishes the operator's certificate, chain and key, which step 1
 # has already checked; nothing renews it, and health warns a month before it expires.
@@ -10,8 +10,12 @@
 # issuance by a self-signed certificate. Both use the same paths and modes, so every
 # consumer works unchanged.
 
+# Not once an upgrade has stopped mail: it ran this step before the stop, and a CA, a DNS
+# provider or a resolver that is down must not leave the machine without mail.
 - name: Check what issuance and renewal need, before anything changes
-  when: maildivvy_cert_mode in ['acme', 'acme-staging']
+  when:
+    - maildivvy_cert_mode in ['acme', 'acme-staging']
+    - not maildivvy_mail_stopped | default(false)
   block:
     - name: The CA's directory answers over HTTPS
       ansible.builtin.uri:
@@ -72,26 +76,13 @@
     group: root
     mode: "0755"
 
-- name: Read the certificate an earlier version served from the CA directory
-  ansible.builtin.stat:
-    path: "{{ maildivvy_retired_cert }}"
-    get_checksum: false
-  register: maildivvy_retired
-
-# The same bytes at the new path, so nothing below finds the pair changed: no reissue, no
-# new self-signed key, no reload while the consumers still name the old path. The old
-# file and its hash links go once every consumer names the new one, after the last step
-# (site.yml's post_tasks).
-- name: Carry an earlier version's certificate over to its new path
-  when: maildivvy_retired.stat.exists
+- name: Install maildivvy-cert, which lists every consumer
   ansible.builtin.copy:
-    src: "{{ maildivvy_retired_cert }}"
-    dest: "{{ maildivvy_published_cert }}"
-    remote_src: true
-    force: false
+    src: maildivvy_cert.py
+    dest: "{{ maildivvy_cert_program }}"
     owner: root
     group: root
-    mode: "0644"
+    mode: "0755"
 
 - name: Write the certificate configuration; no secret, readable by health (mode, name, paths)
   ansible.builtin.template:
@@ -101,15 +92,7 @@
     group: root
     mode: "0644"
 
-- name: Install maildivvy-cert, the deploy hook listing every consumer
-  ansible.builtin.copy:
-    src: maildivvy_cert.py
-    dest: "{{ maildivvy_cert_program }}"
-    owner: root
-    group: root
-    mode: "0755"
-
-# --- lego, from the checksum-verified upstream release ------------------
+# --- lego, the pinned upstream release ------------------------------------
 
 - name: Read the architecture
   ansible.builtin.command: dpkg --print-architecture
@@ -134,24 +117,12 @@
         suffix: -lego
       register: maildivvy_lego_tmp
 
-    - name: Download the release archive
+    - name: Download the release archive; one with another sha256 is refused
       ansible.builtin.get_url:
         url: "{{ maildivvy_lego_base }}/{{ maildivvy_lego_archive }}"
         dest: "{{ maildivvy_lego_tmp.path }}/{{ maildivvy_lego_archive }}"
+        checksum: "sha256:{{ maildivvy_lego_sha256[maildivvy_arch.stdout] }}"
         mode: "0600"
-
-    - name: Download the release's checksums file
-      ansible.builtin.get_url:
-        url: "{{ maildivvy_lego_base }}/lego_{{ maildivvy_lego_version }}_checksums.txt"
-        dest: "{{ maildivvy_lego_tmp.path }}/checksums.txt"
-        mode: "0600"
-
-    - name: The archive matches its one checksums line, anchored, and the pin
-      maildivvy_checksum:
-        checksums: "{{ maildivvy_lego_tmp.path }}/checksums.txt"
-        file: "{{ maildivvy_lego_tmp.path }}/{{ maildivvy_lego_archive }}"
-        name: "{{ maildivvy_lego_archive }}"
-        sha256: "{{ maildivvy_lego_sha256[maildivvy_arch.stdout] }}"
 
     - name: Unpack lego only
       ansible.builtin.unarchive:
@@ -188,11 +159,6 @@
 
 # --- the certificate --------------------------------------------------------------
 
-- name: Remove the first version's token file, replaced by the credentials directory
-  ansible.builtin.file:
-    path: "{{ maildivvy_first_version_token }}"
-    state: absent
-
 - name: Remove every DNS credential, since this mode issues nothing
   when: maildivvy_cert_mode not in ['acme', 'acme-staging']
   ansible.builtin.file:
@@ -211,7 +177,14 @@
         stdin: "{{ {'credentials': maildivvy_acme_dns_credentials} | to_json }}"
       register: maildivvy_credentials_store
       changed_when: maildivvy_credentials_store.stdout_lines | select('match', '^(stored|removed) ') | list | length > 0
+      failed_when: false    # the next task says why, which no_log would hide
       no_log: true
+
+    - name: Every credential is one lego reads from a file, now and at the renewal
+      ansible.builtin.assert:
+        that: maildivvy_credentials_store.rc == 0
+        fail_msg: "{{ maildivvy_credentials_store.stderr_lines }}"
+        quiet: true
 
     # the store's own lines hold names, never values; the provider's line says whether
     # Maildivvy's tests issue through it
@@ -247,33 +220,30 @@
         path: "{{ maildivvy_lego_source_cert }}"
       register: maildivvy_lego_cert
 
-    - name: Issue the certificate; the deploy hook publishes it
+    - name: Issue the certificate and publish it
       ansible.builtin.command:
         argv: ["{{ maildivvy_cert_program }}", run]
       when: not maildivvy_lego_cert.stat.exists
       register: maildivvy_issuance
 
-    # lego prints its deploy hook's lines among its own: they are read, not only lego's
-    # exit code, and printed, so the run says what each consumer got
-    - name: The deploy hook published the pair and said what it did with each consumer
+    # The publication's lines come after lego's own: they are read, not only the exit code,
+    # and printed, so the run says what each consumer got
+    - name: The pair was published, and what was done with each consumer
       when: maildivvy_issuance is not skipped
       ansible.builtin.assert:
         that:
           - ("published " ~ maildivvy_published_cert ~ " and " ~ maildivvy_published_key) in maildivvy_issuance.stdout_lines
-        fail_msg: "lego issued, and its output has no line from the deploy hook: {{ maildivvy_issuance.stdout_lines }}"
+        fail_msg: "lego issued, and no line says that the pair was published: {{ maildivvy_issuance.stdout_lines }}"
         success_msg: "{{ maildivvy_issuance.stdout_lines | select('match', '^(published|reload|restart|skipped) ') | list }}"
         quiet: false
 
-    - name: Read lego's certificate and the published one
-      ansible.builtin.stat:
-        path: "{{ item }}"
-      loop: ["{{ maildivvy_lego_source_cert }}", "{{ maildivvy_published_cert }}"]
-      register: maildivvy_cert_pair
-
-    - name: Republish when the published certificate is not lego's
+    # The program compares, as it does after every renewal: a store that was restored, or a
+    # publication that did not finish. It asks no server, so it runs once mail is stopped too.
+    - name: Publish what lego holds, unless it is in use already
       ansible.builtin.command:
         argv: ["{{ maildivvy_cert_program }}", deploy]
-      when: maildivvy_cert_pair.results[0].stat.checksum | default('a') != maildivvy_cert_pair.results[1].stat.checksum | default('b')
+      register: maildivvy_cert_deploy
+      changed_when: maildivvy_cert_deploy.stdout_lines | select('match', '^published ') | list | length > 0
 
 # Checked in step 1 already; the program checks again, since it is also how the
 # operator replaces the certificate later
@@ -359,31 +329,56 @@
     daemon_reload: true
 
 # A proof read on every run, as the timer's daily run: it changes nothing unless a
-# certificate is due, which the timer would have renewed anyway.
-- name: Run the renewal through systemd, not by hand
-  ansible.builtin.command: systemctl start {{ maildivvy_cert_renew_unit }}.service
-  changed_when: false
+# certificate is due, which the timer would have renewed anyway. Not once an upgrade has
+# stopped mail: lego reads the CA's directory before it decides that nothing is due, so a
+# CA that is down fails the run, and the upgrade proved the renewal before the stop.
+- name: Prove the renewal
+  when: not maildivvy_mail_stopped | default(false)
+  block:
+    - name: Read where the journal ends before the run
+      ansible.builtin.command: journalctl --no-pager -q -n 0 --show-cursor
+      register: maildivvy_renew_cursor
+      changed_when: false
 
-- name: Read the renewal's last result and invocation
-  ansible.builtin.command: systemctl show -p Result -p InvocationID {{ maildivvy_cert_renew_unit }}.service
-  register: maildivvy_renew_show
-  changed_when: false
+    - name: Run the renewal through systemd, not by hand
+      ansible.builtin.command: systemctl start {{ maildivvy_cert_renew_unit }}.service
+      changed_when: false
+      failed_when: false    # judged below, with what the run said
 
-- name: Read that run from the journal
-  ansible.builtin.command: >-
-    journalctl --no-pager -o cat
-    _SYSTEMD_INVOCATION_ID={{ maildivvy_renew_show.stdout_lines | select('match', '^InvocationID=') | first | regex_replace('^InvocationID=', '') }}
-  register: maildivvy_renew_journal
-  changed_when: false
+    - name: Read the renewal's last result
+      ansible.builtin.command: systemctl show -p Result {{ maildivvy_cert_renew_unit }}.service
+      register: maildivvy_renew_show
+      changed_when: false
 
-- name: The renewal ran and said what it did
-  ansible.builtin.assert:
-    that:
-      - "'Result=success' in maildivvy_renew_show.stdout_lines"
-      - >-
-        (maildivvy_cert_mode in ['self-signed', 'provided']
-            and (maildivvy_cert_mode ~ ' mode: no ACME renewal') in maildivvy_renew_journal.stdout)
-        or (maildivvy_cert_mode in ['acme', 'acme-staging'] and ('Skip renewal' in maildivvy_renew_journal.stdout
-            or 'Server responded with a certificate' in maildivvy_renew_journal.stdout))
-    fail_msg: "the renewal's last run: {{ maildivvy_renew_show.stdout_lines }}; journal: {{ maildivvy_renew_journal.stdout }}"
-    quiet: true
+    # `systemctl start` returns when the run ends, not when the journal has its lines. They are
+    # read by the unit from the cursor on, never by the run's invocation id: a line the journal
+    # takes in after a short run has ended carries the unit and no invocation, so a run that
+    # succeeded read as one that said nothing.
+    - name: The journal has taken in what the run said
+      ansible.builtin.command: journalctl --sync
+      changed_when: false
+
+    - name: Read that run from the journal
+      ansible.builtin.command:
+        argv:
+          - journalctl
+          - --no-pager
+          - -o
+          - cat
+          - -u
+          - "{{ maildivvy_cert_renew_unit }}.service"
+          - "--after-cursor={{ maildivvy_renew_cursor.stdout | regex_replace('^-- cursor: ', '') }}"
+      register: maildivvy_renew_journal
+      changed_when: false
+
+    - name: The renewal ran and said what it did
+      ansible.builtin.assert:
+        that:
+          - "'Result=success' in maildivvy_renew_show.stdout_lines"
+          - >-
+            (maildivvy_cert_mode in ['self-signed', 'provided']
+                and (maildivvy_cert_mode ~ ' mode: no ACME renewal') in maildivvy_renew_journal.stdout)
+            or (maildivvy_cert_mode in ['acme', 'acme-staging'] and ('Skip renewal' in maildivvy_renew_journal.stdout
+                or 'Server responded with a certificate' in maildivvy_renew_journal.stdout))
+        fail_msg: "the renewal's last run: {{ maildivvy_renew_show.stdout_lines }}; journal: {{ maildivvy_renew_journal.stdout }}"
+        quiet: true

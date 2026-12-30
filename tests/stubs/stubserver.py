@@ -179,6 +179,8 @@ class Stub:
     def __init__(self, cert, key, log, control, host="127.0.0.1", port=0):
         self.tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
         self.tls.load_cert_chain(cert, key)
+        # the server name the client asked for, None when it named none
+        self.tls.sni_callback = lambda sock, name, context: setattr(sock, "asked_for", name)
         self.log_path = Path(log)
         self.log = Log(log)
         self.control_path = Path(control)

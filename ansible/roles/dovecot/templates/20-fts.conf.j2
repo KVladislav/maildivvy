@@ -9,6 +9,11 @@ fts_driver = flatcurve
 # The block form: the flat alias is a different setting the driver never reads.
 fts flatcurve {
   substring_search = no
+  # ⛔ No copy of a whole index: by default Dovecot joins an index's parts into a
+  # new one beside them, which is what took a build to two and a half times its size, faster
+  # than any guard could stop. Larger parts instead, so a search opens few of them.
+  optimize_limit = {{ maildivvy_dovecot_fts_optimize }}
+  rotate_count = {{ maildivvy_dovecot_fts_part }}
 }
 
 # Background indexing stays off until a schedule is decided.

@@ -31,6 +31,12 @@ ExecStartPre=+/bin/rm -f {{ maildivvy_milter_socket }}
 ExecStart={{ maildivvy_milter_program }} --socket {{ maildivvy_milter_socket }} --db-conf {{ maildivvy_milter_db_conf }} --clamd-socket {{ maildivvy_clamav_socket }}
 Restart=on-failure
 RestartSec=5
+# Every submission under way is held in this one process, once, while it arrives and is
+# scanned (measured 2026-12-24: 17 MiB, and 1 for each MiB of a message): 50 MiB
+# for the largest Postfix takes, so twenty such at the same moment, or ten for each of
+# Postfix's hundred processes. Past it the kernel ends the daemon rather than ClamAV or the
+# database, `Restart=` starts it again, and each client is told to try again later.
+MemoryMax=1G
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true

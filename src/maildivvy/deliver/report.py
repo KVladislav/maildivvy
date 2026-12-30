@@ -18,7 +18,8 @@ for the next reader to decode.
 inside the branch that writes the report, and the message it describes is already in
 the archive. Uncaught, the sender picks the exception: the filter exits on a traceback,
 no report is written, nobody is told anything was withheld, and the delivery failure
-walks into the fetch runner's bounded retry.
+walks into the fetch runner's bounded retry. A message too slow to read is reported with
+nothing quoted from it (`compose` with no original).
 
 ⛔ THE SPAM NOTICE MAY NOT SAY WHO WILL RECEIVE THE MESSAGE. It is composed
 here, before the message is stored and long before the fan-out reads the domain's
@@ -43,6 +44,7 @@ CONTROLS = {chr(c) for c in [*range(0x20), 0x7F]}
 RULE = "-" * 70
 WRAP = 70
 ATTACHMENT_LIMIT = 20
+NOT_LISTED = "(not listed: reading the whole message would take too much memory)"
 
 
 class UnknownReason(Exception):
@@ -118,9 +120,11 @@ FAILED_WORDS = (
 )
 
 
-def compose(reason, original, withheld_id, domain, failed=False):
-    """The report's bytes. `original` is the withheld message, parsed; `failed` is the
-    verdict's own, the scanner failing on an *unscanned* message."""
+def compose(reason, original, withheld_id, domain, failed=False, whole=True):
+    """The report's bytes. `original` is the withheld message, parsed, or None for one that
+    was not read in time: each field it would quote is then said to be unreadable. `failed`
+    is the verdict's own, the scanner failing on an *unscanned* message. `whole` is False when
+    `original` is the message's header block alone, which names no attachment."""
     if reason not in WORDS:
         raise UnknownReason(
             f"no report wording for reason {reason!r} - refusing rather than defaulting, "
@@ -131,7 +135,7 @@ def compose(reason, original, withheld_id, domain, failed=False):
     sender = quoted(original, "From", "(no From header)")
     subject = quoted(original, "Subject", "(no Subject header)")
     message_id = quoted(original, "Message-ID", "")
-    names = attachment_names(original)
+    names = attachment_names(original) if whole else [NOT_LISTED]
 
     lines = [
         f"From: maildivvy@{domain}",

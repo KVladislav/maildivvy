@@ -5,12 +5,13 @@
 # Preflight checks the setting.
 maildivvy_cert_mode: acme
 
-# lego from the upstream release, pinned by version and sha256 per architecture, and
-# checked against the release's checksums file with an anchored match.
-maildivvy_lego_version: 5.9.0
+# lego from the upstream release, pinned by version and by the sha256 of each architecture's
+# archive. A repin takes both from the release's checksums file, whose lines for
+# `<archive>.sbom.json` are other files.
+maildivvy_lego_version: 5.10.3
 maildivvy_lego_sha256:
-  amd64: 996d191bd3684e812df703d8dd72cf4f8afe8965f41c5bf49da1f2df9904a793
-  arm64: 3bce4a80ae89416ce3f31dc661e2a6e3c1e98e2c96217091f20bee46a9647dcc
+  amd64: 7cc659e72831edb002a772269b8c23eddb258f620ab2b3406bda52ea3223aa24
+  arm64: 0332bfe7917da3799c1d0e0cba9e4720bdcb757cd7bd2d25495580079be42999
 maildivvy_lego_release_url: https://github.com/go-acme/lego/releases/download
 
 # DNS-01: lego's code for the DNS provider; its credential names are read from

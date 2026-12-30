@@ -1,0 +1,21 @@
+#!/usr/bin/python3
+"""Keep room for mail on the index filesystem. See lib/textindex.py.
+
+maildivvy-index-guard.service runs this for as long as the machine is up, as the mail owner.
+"""
+
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True  # /opt/maildivvy is the deployed tree exactly
+
+# /opt/maildivvy/bin -> /opt/maildivvy/lib; bin/ -> src/ in a checkout
+for lib in ("lib", "src"):
+    candidate = Path(__file__).resolve().parents[1] / lib
+    if (candidate / "maildivvy").is_dir():
+        sys.path.insert(0, str(candidate))
+        break
+
+from maildivvy.lib.textindex import main  # noqa: E402
+
+sys.exit(main())

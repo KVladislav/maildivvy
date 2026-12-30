@@ -46,7 +46,6 @@
     owner: root
     group: root
     mode: "0644"
-  register: maildivvy_ban_filter
 
 - name: The jails, with ignoreip under [DEFAULT]
   ansible.builtin.template:
@@ -55,7 +54,6 @@
     owner: root
     group: root
     mode: "0644"
-  register: maildivvy_ban_jails
 
 - name: Install the proof
   ansible.builtin.copy:
@@ -73,6 +71,14 @@
       changed_when: false
       failed_when: false
 
+    # Not "this run wrote them": a run stopped before the restart wrote them too, and the
+    # proof reads the filter from its file (ansible/library/maildivvy_stale.py)
+    - name: Is the filter or a jail newer than the running fail2ban?
+      maildivvy_stale:
+        unit: fail2ban
+        paths: ["{{ maildivvy_ban_filter_file }}", "{{ maildivvy_ban_jail_file }}"]
+      register: maildivvy_ban_stale
+
     # ⚠️ The package starts the daemon when it is installed, so `enable --now` applies the
     # files to nothing: the jails would never appear while `is-active` reads active.
     # A restart is what makes the running daemon read them.
@@ -81,8 +87,7 @@
         name: fail2ban
         state: restarted
         enabled: true
-      when: maildivvy_ban_filter is changed or maildivvy_ban_jails is changed
-            or maildivvy_ban_active.stdout != 'active'
+      when: maildivvy_ban_stale.stale or maildivvy_ban_active.stdout != 'active'
 
     - name: fail2ban starts at boot
       ansible.builtin.systemd_service:
@@ -119,9 +124,9 @@
         msg: >-
           {% set proof = maildivvy_ban_proof.stdout | from_json %}
           {% for name, jail in proof.jails.items() %}{{ name }}: reads the {{ jail.daemon.backend }}
-          journal, maxretry {{ jail.daemon.maxretry }}; the filter matched
-          {{ jail.filter.failures.values() | list }} real failure line(s) and
-          {{ jail.filter.control.values() | list }} for the control; the live jail read the
+          journal, maxretry {{ jail.daemon.maxretry }}; the filter read
+          {{ jail.filter.failures.values() | list }} from the real failure line(s) and
+          {{ jail.filter.control.values() | list }} from the control; the live jail read the
           failure; {{ jail.ban.address }} banned at {{ maildivvy_ban_maxretry }} and not at
           {{ maildivvy_ban_maxretry - 1 }}, unbanned. {% endfor %}
 

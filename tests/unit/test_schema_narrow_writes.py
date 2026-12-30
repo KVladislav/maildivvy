@@ -1,5 +1,5 @@
 """What the interface's role may write, the request rows nobody may insert, and the
-ledger's one row per archive UID, on the unit tier's database.
+ledger's one row per archive file, on the unit tier's database.
 
 Each refusal is tried as the role the programs connect as, with the control beside it:
 what a screen or the pipeline writes still goes through.
@@ -88,6 +88,15 @@ def test_the_interface_opens_a_session_and_moves_its_last_seen_time_and_nothing_
                              "VALUES ('probe-2', true, now() + interval '1 day')")
 
 
+def test_the_interface_sets_an_archives_password_and_cannot_read_what_is_stored(database, admin):
+    run(admin, "INSERT INTO domain (label, archive_password_hash) VALUES ('beta', %s)", (HASH,))
+    run(admin, "UPDATE domain SET archive_password_hash = %s WHERE label = 'beta'", (HASH,))
+    refused(database, admin, "SELECT archive_password_hash FROM domain")
+    refused(database, admin, "SELECT * FROM domain")
+    run(admin, "SELECT id, label, external_mailbox_id, spam_threshold, spam_reaches_people, "
+               "outbound_unscanned, created_at FROM domain")
+
+
 # --- an external mailbox: deactivated, never activated or readdressed, by the interface -----------
 
 @pytest.fixture
@@ -114,6 +123,33 @@ def test_the_interface_deactivates_an_external_mailbox_and_cannot_activate_or_re
     assert database.value("SELECT state FROM external_mailbox WHERE id = %s", (mailbox,)) == "active"
 
 
+def test_a_run_row_and_a_snapshot_have_one_writer_each_and_the_interface_asks_and_resumes(
+        database, admin, pipeline, mailbox):
+    one = (mailbox,)
+    for statement in (
+            "INSERT INTO external_mailbox_run (external_mailbox_id) VALUES (%s)",
+            "UPDATE external_mailbox_run SET stuck_runs = 0 WHERE external_mailbox_id = %s",
+            "DELETE FROM external_mailbox_run WHERE external_mailbox_id = %s",
+            "INSERT INTO external_mailbox_snapshot (external_mailbox_id, status) VALUES (%s, 'done')",
+            "UPDATE external_mailbox_snapshot SET status = 'asked' WHERE external_mailbox_id = %s",
+            "DELETE FROM external_mailbox_snapshot WHERE external_mailbox_id = %s"):
+        refused(database, admin, statement, one)
+    for statement in ("INSERT INTO external_mailbox_snapshot (external_mailbox_id) VALUES (%s)",
+                      "INSERT INTO external_mailbox_run (external_mailbox_id) VALUES (%s)",
+                      "DELETE FROM external_mailbox_run WHERE external_mailbox_id = %s"):
+        refused(database, pipeline, statement, one)
+    # the controls: a Resume, an ask, a slice's write and a discard
+    run(admin, "UPDATE external_mailbox_run SET frozen_since = NULL, skip_streak = 0 "
+               "WHERE external_mailbox_id = %s", one)
+    asked = run(admin, "INSERT INTO external_mailbox_snapshot (external_mailbox_id) VALUES (%s) "
+                       "RETURNING status, asked_at = now()", one)
+    assert asked == [("asked", True)]
+    run(pipeline, "UPDATE external_mailbox_snapshot SET status = 'running' "
+                  "WHERE external_mailbox_id = %s", one)
+    assert run(pipeline, "DELETE FROM external_mailbox_snapshot WHERE external_mailbox_id = %s "
+                         "RETURNING status", one) == [("running",)]
+
+
 @pytest.mark.parametrize("change, named", [
     ("GRANT INSERT (state) ON request TO maildivvy_admin", "maildivvy_admin can INSERT request.state"),
     ("REVOKE INSERT (payload) ON request FROM maildivvy_admin", "maildivvy_admin cannot INSERT request.payload"),
@@ -122,6 +158,38 @@ def test_the_interface_deactivates_an_external_mailbox_and_cannot_activate_or_re
      "maildivvy_admin can UPDATE external_mailbox.address_canonical"),
     ("ALTER TABLE external_mailbox DISABLE TRIGGER external_mailbox_the_interface_only_deactivates",
      "external_mailbox_the_interface_only_deactivates is missing or disabled"),
+    ("GRANT UPDATE (stuck_runs) ON external_mailbox_run TO maildivvy_admin",
+     "maildivvy_admin can UPDATE external_mailbox_run.stuck_runs"),
+    ("REVOKE UPDATE (frozen_since) ON external_mailbox_run FROM maildivvy_admin",
+     "maildivvy_admin cannot UPDATE external_mailbox_run.frozen_since"),
+    ("GRANT INSERT (status) ON external_mailbox_snapshot TO maildivvy_admin",
+     "maildivvy_admin can INSERT external_mailbox_snapshot.status"),
+    ("GRANT INSERT ON external_mailbox_snapshot TO maildivvy_pipeline",
+     "maildivvy_pipeline can INSERT external_mailbox_snapshot.external_mailbox_id"),
+    ("REVOKE UPDATE ON external_mailbox_run FROM maildivvy_pipeline",
+     "maildivvy_pipeline cannot UPDATE external_mailbox_run"),
+    ("GRANT DELETE ON external_mailbox_run TO maildivvy_pipeline",
+     "maildivvy_pipeline can DELETE external_mailbox_run"),
+    ("REVOKE SELECT (state) ON message FROM maildivvy_senthook", "maildivvy_senthook must read"),
+    ("REVOKE SELECT (message_id_header) ON message FROM maildivvy_senthook", "maildivvy_senthook must read"),
+    ("REVOKE SELECT ON external_mailbox_snapshot FROM maildivvy_health",
+     "maildivvy_health cannot SELECT external_mailbox_snapshot"),
+    ("ALTER TABLE external_mailbox DISABLE TRIGGER external_mailbox_has_a_run_row",
+     "external_mailbox_has_a_run_row is missing or disabled"),
+    ("ALTER FUNCTION external_mailbox_clear_mark_on_server_change() SECURITY INVOKER",
+     "external_mailbox_clear_mark_on_server_change must be SECURITY DEFINER"),
+    ("GRANT SELECT ON domain TO maildivvy_admin",
+     "maildivvy_admin can SELECT domain.archive_password_hash"),
+    ("REVOKE SELECT (label) ON domain FROM maildivvy_admin",
+     "maildivvy_admin cannot SELECT domain.label"),
+    ("DROP TRIGGER external_mailbox_clear_check_with_credential ON external_mailbox",
+     "external_mailbox_clear_check_with_credential is missing or disabled"),
+    ("ALTER TABLE account DISABLE TRIGGER account_change_ends_its_sessions",
+     "account_change_ends_its_sessions is missing or disabled"),
+    ("ALTER FUNCTION account_change_ends_its_sessions() SECURITY INVOKER",
+     "account_change_ends_its_sessions must be SECURITY DEFINER"),
+    ("ALTER FUNCTION external_mailbox_has_a_run_row() RESET search_path",
+     "external_mailbox_has_a_run_row must SET search_path"),
 ])
 def test_the_grant_check_reads_the_interfaces_narrow_writes_back(database, change, named):
     assert database.value("SELECT check_grants()") is True   # the control
@@ -131,7 +199,7 @@ def test_the_grant_check_reads_the_interfaces_narrow_writes_back(database, chang
     database.conn.rollback()
 
 
-# --- the ledger: one row per archive folder and UID -----------------------------------------------
+# --- the ledger: one row per archive file --------------------------------------------------------
 
 @pytest.fixture
 def domain(database):
@@ -139,47 +207,18 @@ def domain(database):
                           "RETURNING id", (HASH,))
 
 
-def test_an_archive_uid_has_one_row_per_folder(database, pipeline, domain):
-    record = "INSERT INTO message (domain_id, archive_uid, state) VALUES (%s, %s, %s)"
-    run(pipeline, record, (domain, 7, "delivered"))
-    run(pipeline, record, (domain, 7, "withheld"))      # the quarantine's 7 is another message
-    run(pipeline, record, (domain, None, "delivered"))  # the Sent hook's rows hold none
-    run(pipeline, record, (domain, None, "delivered"))
-    refused(database, pipeline, record, (domain, 7, "delivered"), "UniqueViolation")
-    refused(database, pipeline, record, (domain, 7, "released"), "UniqueViolation")
-    run(pipeline, "UPDATE message SET state = 'released' WHERE archive_uid = 7 AND state = 'withheld'")
-
-
-def test_a_folder_renumbered_with_its_numbers_swapped_is_given_them_by_base_name(
-        database, pipeline, domain):
-    record = ("INSERT INTO message (domain_id, archive_uid, archive_base, state) "
-              "VALUES (%s, %s, %s, %s) RETURNING id")
-    first, second, gone = (run(pipeline, record, (domain, uid, f"b{uid}", "delivered"))[0][0]
-                           for uid in (1, 2, 3))
-    held = run(pipeline, record, (domain, 1, "q1", "withheld"))[0][0]   # the quarantine's own 1
-    refused(database, pipeline, "UPDATE message SET archive_uid = 2 WHERE id = %s", (first,),
-            "UniqueViolation")
-    with pipeline.cursor() as cur:
-        # b1 and b2 swapped, b3 gone, and a file no row names numbered 3
-        rowless, without_file = ledger.renumber_rows(cur, domain, ledger.INBOX,
-                                                     [(1, "b2"), (2, "b1"), (3, "new")])
-    pipeline.commit()
-    assert (rowless, without_file) == ([3], 1)
-    assert database.sql("SELECT id, archive_uid FROM message ORDER BY id") == [
-        (first, 2), (second, 1), (gone, None), (held, 1)]
-
-
 def test_an_archive_base_name_is_one_row_per_domain_and_the_window_looks_it_up(
         database, pipeline, domain):
-    record = ("INSERT INTO message (domain_id, archive_uid, archive_base, state) "
-              "VALUES (%s, %s, %s, %s) RETURNING id")
-    inbox = run(pipeline, record, (domain, 3, "1757.M3.host,S=1,W=1", "delivered"))[0][0]
-    held = run(pipeline, record, (domain, 3, "1757.M9.host,S=1,W=1", "withheld"))[0][0]
-    run(pipeline, record, (domain, None, None, "delivered"))   # the Sent hook's rows hold none
-    run(pipeline, record, (domain, None, None, "delivered"))
-    refused(database, pipeline, record, (domain, 4, "1757.M3.host,S=1,W=1", "withheld"),
+    record = ("INSERT INTO message (domain_id, archive_base, state) "
+              "VALUES (%s, %s, %s) RETURNING id")
+    inbox = run(pipeline, record, (domain, "1757.M3.host,S=1,W=1", "delivered"))[0][0]
+    held = run(pipeline, record, (domain, "1757.M9.host,S=1,W=1", "withheld"))[0][0]
+    run(pipeline, record, (domain, None, "sent"))   # the Sent hook's rows hold none
+    run(pipeline, record, (domain, None, "sent"))
+    refused(database, pipeline, record, (domain, "1757.M3.host,S=1,W=1", "withheld"),
             "UniqueViolation")
     for wrong in ("1757.M3.host:2,S", "../1757.M3.host", ""):
-        refused(database, pipeline, record, (domain, 5, wrong, "delivered"), "CheckViolation")
+        refused(database, pipeline, record, (domain, wrong, "delivered"), "CheckViolation")
+    refused(database, pipeline, record, (domain, "b", "archived"), "CheckViolation")
     found = run(pipeline, ledger.MESSAGES_BY_BASE, ("alpha", ["1757.M9.host,S=1,W=1", "nothing"]))
     assert found == [(held, "1757.M9.host,S=1,W=1")] and inbox != held

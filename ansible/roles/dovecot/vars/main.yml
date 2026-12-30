@@ -44,8 +44,21 @@ maildivvy_dovecot_sent_script: /etc/dovecot/sieve/sent.sieve
 maildivvy_dovecot_sent_binary: /etc/dovecot/sieve/sent.svbin
 maildivvy_dovecot_sent_hook: maildivvy-sent-hook
 
+# IMAP connections held at once: four for each of the hundred people of the stated scale.
+# Each is about 4 MB of memory while it is open. The database does not count them: every
+# lookup goes through the auth process's own pool, five connections at most.
+maildivvy_dovecot_sessions: 400
+
+# The text indexes: never copied whole, and in parts of this many messages. The
+# guard that keeps room for mail beside them is src/maildivvy/lib/textindex.py's.
+maildivvy_dovecot_fts_optimize: 0
+maildivvy_dovecot_fts_part: 25000
+maildivvy_dovecot_guard: maildivvy-index-guard
+maildivvy_dovecot_guard_unit: /etc/systemd/system/maildivvy-index-guard.service
+
 # The effective values the step reads back with `doveconf -h`.
 maildivvy_dovecot_expected:
+  service/imap-login/process_limit: "{{ maildivvy_dovecot_sessions | string }}"
   protocols: imap
   mail_driver: maildir
   mail_inbox_path: "%{home}/Maildir"
@@ -59,5 +72,7 @@ maildivvy_dovecot_expected:
   ssl_min_protocol: TLSv1.2
   fts_autoindex: "no"
   fts_search_read_fallback: "no"
+  fts/flatcurve/optimize_limit: "{{ maildivvy_dovecot_fts_optimize | string }}"
+  fts/flatcurve/rotate_count: "{{ maildivvy_dovecot_fts_part | string }}"
   acl_driver: vfile
   acl_defaults_from_inbox: "yes"

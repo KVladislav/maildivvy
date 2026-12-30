@@ -2,11 +2,14 @@
 
 import threading
 
+import pytest
 from flask import Flask
+from markupsafe import escape
 
+from admin_db import ADMIN, Browser, text
 from maildivvy.admin import app as application
 from maildivvy.admin import auth
-from maildivvy.admin.throttle import MAX_FAILURES, MAX_LOGINS, Throttle
+from maildivvy.admin.throttle import MAX_FAILURES, MAX_LOGINS, SignIns, Throttle
 
 
 def test_a_login_is_throttled_after_its_limit_of_failures_from_one_address():
@@ -75,7 +78,7 @@ def test_one_address_has_a_bounded_number_of_logins_failing_at_once():
     throttle = Throttle(window=100, limit=3, logins=4, clock=lambda: now[0])
     for n in range(4):
         assert throttle.attempt("192.0.2.1", f"guess{n}")
-    assert not throttle.attempt("192.0.2.1", "guess4")    # one more login is turned away
+    assert throttle.attempt("192.0.2.1", "guess4") is None    # one more login is not kept
     assert throttle.attempt("192.0.2.1", "guess0")        # a login it has a count for is not
     assert throttle.attempt("192.0.2.2", "guess4")        # nor is another address
     throttle.record_success("192.0.2.1", "guess1")
@@ -119,8 +122,7 @@ def test_a_parallel_burst_gets_no_more_guesses_than_the_limit():
 def test_a_login_no_account_could_have_is_refused_before_it_costs_anything(monkeypatch):
     made = Flask("maildivvy-test")
     application.register(made)
-    application.guard_every_endpoint(made)
-    store = Throttle()
+    store = SignIns()
     made.config.update(MAILDIVVY_SECRET="x" * 32, MAILDIVVY_THROTTLE=store)
 
     def touched(*_args, **_kwargs):
@@ -135,43 +137,82 @@ def test_a_login_no_account_could_have_is_refused_before_it_costs_anything(monke
     assert len(store) == 0                             # and none of them was kept as a key
 
 
-def test_past_the_addresss_cap_an_administrators_login_is_still_tried_and_still_counted():
-    throttle = Throttle(window=900, limit=3, logins=4, clock=lambda: 0.0)
+def test_past_the_addresss_cap_an_administrators_login_has_its_limit_and_says_nothing_of_it():
+    now = [0.0]
+    sign_ins = SignIns(window=900, limit=3, logins=4, clock=lambda: now[0])
     asked = []
 
     def exists(login):
         asked.append(login)
         return login in ("admin", "break-glass")
 
+    def tried(login):
+        return sign_ins.attempt("192.0.2.1", login, exists)
+
     for n in range(4):
-        assert throttle.attempt("192.0.2.1", f"guess{n}", exists=exists)
+        assert tried(f"guess{n}") == (False, True, False)
     assert asked == []                                 # nothing is asked below the cap
-    # the cap is full: the administrator's login gets a count of its own past it ...
+    now[0] = 800
+    # the cap is full: every login is answered alike, and the administrator's is heard three times
+    assert [tried("admin") for _ in range(4)] == [(False, True, True)] * 3 + [(False, False, True)]
+    assert [tried("guess-more") for _ in range(4)] == [(False, True, True)] * 4
+    assert tried("break-glass").heard
+    assert asked == ["admin"] * 4 + ["guess-more"] * 4 + ["break-glass"]   # the same work for each
+    # the flood is over: what is told of a login is counted afresh for both, and the
+    # administrator's is still not heard until its own window passes
+    now[0] = 901
+    assert [tried("admin") for _ in range(4)] == [(False, False, False)] * 3 + [(True, False, False)]
+    assert [tried("guess-more") for _ in range(4)] == [(False, True, False)] * 3 + [(True, True, False)]
+    now[0] = 1802
+    assert tried("admin") == (False, True, False)
+
+
+def test_a_right_password_clears_the_count_kept_past_the_cap_as_well():
+    sign_ins = SignIns(window=900, limit=3, logins=1, clock=lambda: 0.0)
+    sign_ins.attempt("192.0.2.1", "guess", lambda login: False)
     for _ in range(3):
-        assert throttle.attempt("192.0.2.1", "admin", exists=exists)
-    assert not throttle.attempt("192.0.2.1", "admin", exists=exists)   # ... and its limit
-    assert throttle.attempt("192.0.2.1", "break-glass", exists=exists)
-    # a login nobody signs in with is let through to its refusal, and not kept
-    kept = len(throttle)
-    for _ in range(20):
-        assert throttle.attempt("192.0.2.1", "guess-more", exists=exists)
-    assert len(throttle) == kept
-    assert asked.count("admin") == 1                   # asked once, while it had no count
+        for _ in range(2):
+            assert sign_ins.attempt("192.0.2.1", "admin", lambda login: True).heard
+        sign_ins.record_success("192.0.2.1", "admin")
+
+
+@pytest.fixture
+def flooded(app_db, ids):
+    """The office's address with its cap of logins full, and the clock its throttle reads."""
+    now = [0.0]
+    app_db.config["MAILDIVVY_THROTTLE"] = SignIns(clock=lambda: now[0])
+    browser = Browser(app_db)
+    for n in range(MAX_LOGINS):
+        browser.sign_in(f"made-up-{n}", "wrong")
+    return now
 
 
 def test_a_flood_of_made_up_logins_from_the_office_leaves_the_administrators_sign_in(
-        app_db, ids, database):
-    from admin_db import ADMIN, Browser
-
+        app_db, flooded):
     browser = Browser(app_db)
-    for n in range(MAX_LOGINS + 5):
-        browser.sign_in(f"made-up-{n}", "wrong")
     answer = browser.sign_in()
     assert answer.status_code == 303 and answer.headers["Location"] == "/"
     assert browser.get("/").status_code == 200
-    # the administrator's own failures still throttle it
-    other = Browser(app_db)
-    for _ in range(MAX_FAILURES):
-        assert other.sign_in(ADMIN, "wrong").status_code == 200
-    assert other.sign_in().status_code == 429
 
+
+def test_a_flood_does_not_make_the_throttle_say_which_login_is_an_administrators(
+        app_db, flooded, database):
+    def answers(login):
+        return [(answer.status_code, text(answer).replace(login, "")) for answer in
+                (Browser(app_db).sign_in(login, "wrong") for _ in range(MAX_FAILURES + 2))]
+
+    flooded[0] = 800
+    crowded = answers(ADMIN)
+    assert crowded == answers("nobody-here") == answers("olga")   # olga is no administrator
+    assert {status for status, _ in crowded} == {200} and escape(auth.CROWDED) in crowded[0][1]
+    # its own failures still end the guessing: the right password is refused in the same words
+    right = Browser(app_db).sign_in()
+    assert (right.status_code, text(right).replace(ADMIN, "")) == crowded[0]
+    assert database.value("SELECT count(*) FROM session") == 0
+    # once the flood's window has passed, and the administrator's own has not
+    flooded[0] = 901
+    quiet = answers(ADMIN)
+    assert quiet == answers("nobody-here")
+    assert [status for status, _ in quiet] == [200] * MAX_FAILURES + [429] * 2
+    flooded[0] = 1802
+    assert Browser(app_db).sign_in().status_code == 303

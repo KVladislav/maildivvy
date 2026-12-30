@@ -11,6 +11,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 
 from maildivvy.health import probe, services
@@ -233,6 +234,53 @@ def swap(ctx):
     return judge_swap(read_meminfo())
 
 
+# apt's daily script touches it when `unattended-upgrade` succeeded, and never otherwise
+UPDATED = Path("/var/lib/apt/periodic/upgrade-stamp")
+PERIODIC = {"enabled": "APT::Periodic::Enable", "interval": "APT::Periodic::Unattended-Upgrade"}
+
+
+def judge_updates(installed, periodic, updated, now, conf):
+    """The distribution's unattended updates: installed, on, and lately run to the end.
+
+    ⛔ THE PRODUCT LEAVES ITS SERVERS TO THEM: ClamAV, Dovecot, Postfix, PostgreSQL
+    and nginx are patched by nothing else, and an image may ship without them, or somebody
+    turn them off. Never more than a WARN: a machine may be patched another way."""
+    if conf.security_updates_elsewhere is not None:
+        return passed("security updates", "not read: health.conf says that they come another way "
+                                          "(security_updates_elsewhere)")
+    ran = "none recorded" if updated is None else updated.isoformat(timespec="seconds")
+    # apt's own defaults: enabled, and no interval for the upgrade
+    on = periodic.get("enabled", "1") != "0" and periodic.get("interval", "0") != "0"
+    reading = (f"unattended-upgrades {'installed' if installed else 'not installed'}, "
+               f"{'on' if on else 'off'}, last successful run: {ran}")
+    if not installed:
+        problem = "nothing installs them: `apt install unattended-upgrades`"
+    elif not on:
+        problem = (f"they are turned off in apt's configuration ({PERIODIC['enabled']}, "
+                   f"{PERIODIC['interval']}): `dpkg-reconfigure -plow unattended-upgrades`")
+    elif updated is None or now - updated > datetime.timedelta(days=conf.security_updates_days):
+        problem = (f"none succeeded in {conf.security_updates_days} days: read `systemctl list-timers "
+                   "apt-daily-upgrade.timer` and /var/log/unattended-upgrades")
+    else:
+        return passed("security updates", reading)
+    return Check("security updates", WARN, reading,
+                 f"{problem}; if this machine is patched another way, write "
+                 "`security_updates_elsewhere=1` in /etc/maildivvy/health.conf")
+
+
+@check("security updates")
+def security_updates(ctx):
+    asked = probe.command(["apt-config", "shell", *(word for pair in PERIODIC.items() for word in pair)],
+                          check=True).stdout
+    try:
+        updated = datetime.datetime.fromtimestamp(UPDATED.stat().st_mtime, datetime.timezone.utc)
+    except FileNotFoundError:
+        updated = None
+    return judge_updates(shutil.which("unattended-upgrade") is not None,
+                         dict(re.findall(r"^(\w+)='([^']*)'$", asked, re.MULTILINE)),
+                         updated, ctx.now, ctx.settings)
+
+
 # The root filesystem holds PostgreSQL's data, the journal and the container images, and
 # by default the kept backups.
 ROOT = Path("/")
@@ -242,7 +290,7 @@ HOST = [mount_check("store", store.STORE_ROOT), mount_check("index", store.INDEX
         shared_free_check("system", ROOT, [("store", store.STORE_ROOT), ("index", store.INDEX_ROOT)]),
         shared_free_check("backups", BACKUPS, [("store", store.STORE_ROOT), ("index", store.INDEX_ROOT),
                                                ("system", ROOT)]),
-        memory, swap]
+        memory, swap, security_updates]
 
 
 # --- network ------------------------------------------------------------
@@ -447,10 +495,22 @@ NETWORK = [listeners, firewall, containers, publication]
 JAILS = ("dovecot", "postfix")
 FILTER = "/etc/fail2ban/filter.d/dovecot.conf"
 # What Dovecot 2.4.2 writes for a failed login (measured 2026-09-23), from a documentation
-# address; the control is the same server's line for a login that succeeded.
+# address, for a machine whose own Dovecot has written none yet (`own_failure`); the control
+# is the same server's line for a login that succeeded.
 FAILURE_LINE = ("2026-09-23T11:49:35+00:00 mail dovecot[1]: imap-login: Login aborted: "
                 "Connection closed (auth failed, 1 attempts in 2 secs) (auth_failed): "
                 "user=<nobody@example.org>, method=PLAIN, rip=192.0.2.5, lip=192.0.2.1, TLS")
+# A login name written to look like the end of the line, another address in it: Dovecot
+# logs the name as it was sent.
+HOSTILE_NAME = "a>, method=PLAIN, rip=198.51.100.1, x=<"
+FAILED_NAME, FAILED_FROM = "nobody@example.org", "192.0.2.5"
+# The same failure when the client then resets the connection, or sends one more command:
+# the line is worded by that, and the filter once read neither.
+ODD_ENDS = tuple(FAILURE_LINE.replace("Connection closed (auth failed, 1 attempts in 2 secs) (auth_failed)", end)
+                 for end in ("Connection closed: read(size=380) failed: Connection reset by peer "
+                             "(auth failed, 1 attempts in 2 secs) (auth_failed)",
+                             "Connection closed (tried to use unsupported auth mechanism, 2 attempts "
+                             "in 2 secs) (invalid_mech)"))
 CONTROL_LINE = ("2026-09-23T11:49:35+00:00 mail dovecot[1]: imap-login: Login: "
                 "user=<somebody@example.org>, method=PLAIN, rip=192.0.2.5, lip=192.0.2.1, TLS")
 
@@ -487,25 +547,66 @@ def fail2ban(ctx):
     return judge_fail2ban(ctx.helper("system", "fail2ban"))
 
 
-def matched(output):
-    match = re.search(r"^Lines: \d+ lines, \d+ ignored, (\d+) matched", output, re.MULTILINE)
-    if not match:
-        raise Unreadable("fail2ban-regex printed no count of matched lines")
-    return int(match.group(1))
+def addresses(line):
+    """The addresses fail2ban's Dovecot filter reads from one line, one per failure."""
+    return probe.command(["fail2ban-regex", "--out", "ip", line, FILTER], check=True).stdout.split()
+
+
+# A login the server did not refuse but could not judge, by the code Dovecot 2.4.2 gives it
+# (`client_get_extra_disconnect_reason`): no failure to the filter, and rightly.
+NOT_REFUSED = re.compile(r": imap-login: [^<]*\((?:temp_fail|auth_process_comm_fail|shutting_down|"
+                         r"process_full)\): user=<")
+
+
+def own_failure(lines):
+    """The newest line this Dovecot wrote for health's own login, which cannot exist and which
+    `services.imap_login` tries every five minutes; None with none.
+
+    ⛔ THE LINE IS KNOWN BY ITS NAME, NOT BY THE WORDS THE FILTER READS. Dovecot comes from
+    the distribution and is patched unattended: the filter was held to a line measured once
+    and kept in this file, so another wording would have blinded the ban with this check
+    still PASS. A stranger can send that name too, so the line read is one from this machine
+    itself, by the last `rip=`, which is the server's, whenever there is one."""
+    named = [line for line in lines if ": imap-login: " in line and services.PROBE_LOGIN in line
+             and not NOT_REFUSED.search(line)]
+    ours = [line for line in named
+            if re.match(rf"{re.escape(probe.LOCAL)}(?:,|$)", line.rpartition("rip=")[2])]
+    return next(reversed(ours or named), None)
+
+
+def judge_ban_filter(real, hostile, control, source, whose, odd):
+    """What the filter read from the lines, as lists of addresses: a failed login's, `whose`
+    it is and `source` where it came from; the same with HOSTILE_NAME for its login name; a
+    login's; and `odd`, one list for each of ODD_ENDS."""
+    said = [", ".join(read) or "none" for read in (real, hostile, control)]
+    reading = (f"read from {whose}: {said[0]}; from the same with another address in its login "
+               f"name: {said[1]}; from a login: {said[2]}")
+    if real != [source] or control:
+        return Check("filter", FAIL, reading, "the filter does not match what this Dovecot "
+                                              "writes: the jail is blind")
+    if hostile != [source]:
+        return Check("filter", FAIL, reading, "the filter takes the address from the login name: "
+                                              "anyone can have any address banned")
+    if any(read != [FAILED_FROM] for read in odd):
+        return Check("filter", FAIL, reading, "the filter misses a failed login whose connection is reset "
+                                              "or sends one more command: a guesser who does either is "
+                                              "never banned; run the installer again")
+    return passed("filter", reading)
 
 
 @check("filter")
 def ban_filter(ctx):
-    """The filter matches a real line of the installed Dovecot and not a control."""
+    """The filter reads the source from a real line of the installed Dovecot, whatever the
+    login name holds, and nothing from a control."""
     if not os.path.exists(FILTER):
         return Check("filter", FAIL, f"{FILTER} absent", "fail2ban's Dovecot filter is not there")
-    real = matched(probe.command(["fail2ban-regex", FAILURE_LINE, FILTER], check=True).stdout)
-    control = matched(probe.command(["fail2ban-regex", CONTROL_LINE, FILTER], check=True).stdout)
-    reading = f"a Dovecot 2.4 failure line: {real} matched; a login: {control} matched"
-    if real != 1 or control != 0:
-        return Check("filter", FAIL, reading, "the filter does not match what this Dovecot "
-                                              "writes: the jail is blind")
-    return passed("filter", reading)
+    line = own_failure(probe.journal(ctx.ago(hours=1), "--unit=dovecot.service", output="short-iso"))
+    name, source, whose = services.PROBE_LOGIN, probe.LOCAL, "this Dovecot's line for health's own failed login"
+    if line is None:
+        line, name, source = FAILURE_LINE, FAILED_NAME, FAILED_FROM
+        whose = "a line of Dovecot 2.4.2, this one having written none for health's login in the last hour"
+    return judge_ban_filter(*(addresses(one) for one in (line, line.replace(name, HOSTILE_NAME), CONTROL_LINE)),
+                            source, whose, [addresses(one) for one in ODD_ENDS])
 
 
 # Step 19's chain, reached from ufw's input chain of each family (ansible/roles/publish).

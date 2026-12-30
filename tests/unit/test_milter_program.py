@@ -1,9 +1,10 @@
 """The milter program's shape, and the probe that proves the daemon answers.
 
 pymilter is the distribution's `python3-milter` and is not installed here, so the
-daemon module is read rather than imported: what these tests hold is the shape the
-library's own failure modes demand (``, ``). The class
-itself is driven against the real library on the test VM.
+daemon module is read rather than imported: what most of these tests hold is the shape the
+library's own failure modes demand (``, ``). What it hands
+the antivirus is driven over a stand-in for the library. The class itself is driven against
+the real library on the test VM.
 
 The probe is a libmilter negotiation against the socket. It is what install step 14
 runs before it binds anything, so it is exercised here against a server
@@ -11,14 +12,20 @@ that answers and against three that do not.
 """
 
 import ast
+import importlib
 import socket
 import struct
+import sys
+import tracemalloc
 import threading
+import types
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from maildivvy.milter import probe
+from maildivvy.lib import scan
+from maildivvy.milter import decision, probe
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "src" / "maildivvy" / "milter"
@@ -100,11 +107,83 @@ def test_the_login_is_read_at_mail_from_and_the_collection_is_reset_there():
     envfrom = ast.unparse(method_of(class_of("SenderBinding"), "envfrom"))
     assert "{auth_authen}" in envfrom
     assert "getsymval" in envfrom
-    for reset in ("self.from_headers = []", "self.headers = []", "self.chunks = []"):
+    for reset in ("self.from_headers = []", "self.message = bytearray()"):
         assert reset in envfrom, reset
 
 
 # --- the probe: the proof the daemon answers, before anything is bound --------------
+
+@pytest.fixture
+def daemon(monkeypatch):
+    """The daemon module over a stand-in for the library: no harness, so no decorator."""
+    library = types.ModuleType("Milter")
+    library.Base, library.noreply = object, lambda method: method
+    library.CONTINUE, library.REJECT, library.TEMPFAIL = "continue", "reject", "tempfail"
+    monkeypatch.setitem(sys.modules, "Milter", library)
+    yield importlib.import_module("maildivvy.milter.daemon")
+    del sys.modules["maildivvy.milter.daemon"]
+
+
+def test_the_antivirus_is_handed_the_bytes_that_are_sent_and_the_milter_keeps_none(daemon, monkeypatch):
+    """A MIME boundary with a byte that is no UTF-8 reaches the antivirus as it is in the
+    body, or its parts are not told apart. pymilter hands a header over decoded, its bad bytes
+    as surrogates (`Milter.Base.header_bytes`)."""
+    content_type = b'multipart/mixed; boundary="=_\xff_1"'
+    message = daemon.SenderBinding()
+    message.note_header("Content-Type", content_type.decode("utf-8", "surrogateescape"))
+    message.note_header("Subject", "\u0434\u0430")
+    message.note_header("X-Raw", b"\xfe")                 # or as bytes, in another library version
+    monkeypatch.setattr(daemon, "decide", lambda *asked: decision.GO)
+    message.eoh()
+    message.body(b"--=_\xff_1\r\n")
+    message.body(b"a part")
+    scanned = []
+    monkeypatch.setattr(daemon.scan, "scan_virus", lambda body, path: scanned.append(
+        (bytes(body), bytes(message.message))) or scan.Verdict(scan.CLEAN))
+    assert message.eom() == "continue"
+    # and up to 50 MiB are not held while the scan runs, nor after it for as long as the client stays
+    assert scanned == [(b"Content-Type: " + content_type + b"\r\nSubject: \xd0\xb4\xd0\xb0\r\nX-Raw: \xfe\r\n"
+                        b"\r\n--=_\xff_1\r\na part", b"")]
+    message.body(b"a message given up half way")
+    message.abort()
+    assert not message.message
+
+
+def test_a_message_is_held_once_while_it_arrives_and_while_it_is_scanned(daemon, monkeypatch):
+    """Every submission in flight shares the unit's memory limit, and a body's pieces beside
+    the whole joined from them were the message three times over."""
+    piece, pieces = b"x" * 65535, 128
+    monkeypatch.setattr(daemon.scan, "scan_virus", lambda body, path: scan.Verdict(scan.CLEAN))
+    monkeypatch.setattr(daemon, "decide", lambda *asked: decision.GO)
+    message = daemon.SenderBinding()
+    tracemalloc.start()
+    try:
+        message.eoh()
+        for _ in range(pieces):
+            message.body(piece)
+        assert message.eom() == "continue"
+        assert tracemalloc.get_traced_memory()[1] < 1.3 * len(piece) * pieces
+    finally:
+        tracemalloc.stop()
+
+
+def test_every_message_of_a_connection_is_judged_by_when_the_connection_began(daemon, monkeypatch):
+    asked = []
+
+    def decide(login, from_headers, lookup, began):
+        asked.append(began)
+        return decision.GO
+
+    monkeypatch.setattr(daemon, "decide", decide)
+    before = datetime.now(timezone.utc)
+    connection = daemon.SenderBinding()
+    connection.getsymval = lambda name: "ivan@alpha"
+    after = datetime.now(timezone.utc)
+    for _ in range(2):
+        connection.envfrom("<send@provider.test>")
+        connection.eoh()
+    assert asked[0] == asked[1] and before <= asked[0] <= after
+
 
 class Server:
     """A unix socket that answers one negotiation, as libmilter does."""

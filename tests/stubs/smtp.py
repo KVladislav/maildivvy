@@ -14,8 +14,8 @@ Control file (JSON, read again at every session):
 - `refuse_data`: recipients whose message is refused after DATA with 552, as a provider
   refuses a message larger than its own limit.
 
-The log has every command line received (the AUTH continuation lines as `(auth)`),
-an `auth` event with the user, the password and whether it was accepted, and one
+The log has every command line received (the AUTH continuation lines as `(auth)`), a
+`tls` event per handshake with `sni`, the server name the client asked for (or null), an `auth` event with the user, the password and whether it was accepted, and one
 `message` event per accepted message: `auth_user`, `mail_from`, `rcpt_to`, and `data`,
 the message as received with the dot-stuffing removed, decoded as Latin-1 so that
 `data.encode("latin-1")` gives its bytes back.
@@ -76,8 +76,13 @@ class SMTPStub(Stub):
                 return user, decode(continuation("UGFzc3dvcmQ6"))
             return mechanism
 
+        def secure():
+            early = conn.starttls(self.tls)
+            self.log.write(stub=self.name, session=number, event="tls", sni=conn.sock.asked_for)
+            return early
+
         if control.get("implicit_tls"):
-            conn.starttls(self.tls)
+            secure()
             state["tls"] = True
         reply("220 maildivvy-stub ESMTP relay")
         while True:
@@ -97,7 +102,7 @@ class SMTPStub(Stub):
                     reply("503 5.5.1 TLS already active")
                     continue
                 reply("220 2.0.0 Ready to start TLS")
-                early = conn.starttls(self.tls)
+                early = secure()
                 if early:
                     self.log.write(stub=self.name, session=number, event="discarded",
                                    detail=early.decode("latin-1"))

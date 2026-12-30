@@ -8,24 +8,19 @@ health; nothing in it is a credential or a row.
 """
 
 import json
-import os
 from pathlib import Path
 
+from maildivvy.lib.files import replace_whole
+
 STATUS = Path("/var/lib/maildivvy/backup/status.json")
+# what `store_copy` says from the dump until the copy ends, and for good of a run that was
+# stopped or killed in between
+UNFINISHED = "not finished"
 
 
 def write(path, record):
     """Replace the status file whole: a reader never sees half of one."""
-    path = Path(path)
-    temporary = path.with_name(f".{path.name}.partial")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-    with os.fdopen(fd, "w") as handle:
-        os.fchmod(handle.fileno(), 0o644)   # the unit's mask is 0077
-        json.dump(record, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, path)
+    replace_whole(path, json.dumps(record, indent=2, sort_keys=True) + "\n")
 
 
 def read(path=STATUS):

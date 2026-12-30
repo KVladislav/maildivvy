@@ -5,17 +5,25 @@ made through Dovecot and subscribed, with every flag it carries, named
 `cur/<received epoch>.<sha256>.import,S=<bytes>,W=<vsize>:2,<flags>`; the archive gains a
 hardlink to the same file in `Sent/<account>` with `S` alone, the folders made by name
 with the archive's ACL as the hook makes them; then, in one transaction, a message row
-with no archive number (its `received_at` the received moment, `imported_at` the insert)
-and the person's own delivery row, as the hook writes them. A failure after the names
-takes them back: a renamed file goes back where it came from, a copy is removed.
+in the state `sent` (its `received_at` the received moment, `imported_at` the insert)
+and the person's own delivery row, as the hook writes them. A failure after the names and
+before the COMMIT, or a COMMIT the database itself refused, takes them back: a renamed
+file goes back where it came from, a copy is removed.
 
-⛔ DEDUPLICATED AS THE HOOK IS: against the domain's rows with NO archive number (the
-hook's `RECORDED`), so the feed's copy of a sending, recorded with one, never stops it.
+⛔ DEDUPLICATED AS THE HOOK IS: against this person's own `sent` rows (the hook's
+`RECORDED`), so neither the feed's copy of a sending, an incoming row, nor another
+person's copy ever stops it.
+
+⛔ A COMMIT THAT WAS NOT ANSWERED TAKES NOTHING BACK, as for the requests. The rows
+may be there, and without the names they would stand for a message that is nowhere, whose
+file the next run calls a duplicate. The names stay, and the next run settles it.
 
 ⛔ A RUN STOPPED BETWEEN THE NAMES AND THE ROWS IS FINISHED BY THE NEXT. Every run first
-reads the imported names of every one of the person's `Sent/<YYYY>`, and gives one whose Message-ID has no row
-its archive name and its rows, from the file in the store: its source is gone by then,
-renamed. A message with no Message-ID cannot be told from one recorded; it stays as it is.
+lists the imported names of every one of the person's `Sent/<YYYY>`, and gives one whose
+Message-ID has no row its archive name and its rows, from the file in the store: its source
+is gone by then, renamed. A message with no Message-ID cannot be told from one recorded; it
+stays as it is. Only the names of a received second with fewer rows than names are opened
+(`unaccounted`), not every message ever imported.
 """
 
 import datetime
@@ -31,20 +39,29 @@ MAILBOX = """
     SELECT m.id FROM mailbox m JOIN account a ON a.id = m.account_id
      WHERE a.login = %s AND m.domain_id = %s
 """
-# The domain's rows with no archive number, the hook's, above the last one read.
+# The person's sent rows, the hook's and the import's, above the last one read.
 SENT_ROWS = """
-    SELECT id, message_id_header FROM message
-     WHERE domain_id = %s AND archive_uid IS NULL AND id > %s ORDER BY id
+    SELECT m.id, m.message_id_header FROM message m JOIN delivery d ON d.message_id = m.id
+     WHERE m.domain_id = %s AND d.mailbox_id = %s AND m.state = 'sent' AND m.id > %s
+     ORDER BY m.id
 """
 RECORD = """
-    INSERT INTO message (domain_id, message_id_header, archive_uid, state, message_date,
-                         sender, subject, is_spam, received_at, imported_at)
-    VALUES (%s, %s, NULL, 'delivered', %s, %s, %s, false, %s, clock_timestamp()) RETURNING id
+    INSERT INTO message (domain_id, message_id_header, state, message_date, sender, subject,
+                         is_spam, received_at, imported_at)
+    VALUES (%s, %s, 'sent', %s, %s, %s, false, %s, clock_timestamp()) RETURNING id
 """
-# Which of these Message-IDs the domain's rows with no archive number hold.
+# Which of these Message-IDs the person's sent rows hold.
 RECORDED = """
-    SELECT DISTINCT message_id_header FROM message
-     WHERE domain_id = %s AND archive_uid IS NULL AND message_id_header = ANY(%s)
+    SELECT DISTINCT m.message_id_header FROM message m JOIN delivery d ON d.message_id = m.id
+     WHERE m.domain_id = %s AND d.mailbox_id = %s AND m.state = 'sent'
+       AND m.message_id_header = ANY(%s)
+"""
+# How many sent messages imported for this person were received in each second.
+IMPORTED_AT = """
+    SELECT extract(epoch FROM m.received_at)::bigint, count(*)
+      FROM message m JOIN delivery d ON d.message_id = m.id
+     WHERE m.domain_id = %s AND d.mailbox_id = %s AND m.state = 'sent'
+       AND m.imported_at IS NOT NULL GROUP BY 1
 """
 # A year folder of the person's Sent on disk: `Sent/2019` is `.Sent.2019`, digits
 # never escaped (`store.escape`).
@@ -76,6 +93,7 @@ class Sent:
         self.archive_box = None
         self.years = set()
         self.last_id = 0
+        self.committing = False   # `record` has begun its COMMIT
 
     def held(self):
         """The hashes the person's `Sent/<YYYY>` folders hold; a name a stopped run left
@@ -100,10 +118,30 @@ class Sent:
             self.finish(names)
         return set(names)
 
+    def unaccounted(self, paths):
+        """Those of these imported names that may have no row. A row carries no name, but it
+        and the name carry the same received second: where a second has as many rows as
+        names, each name has its own.
+
+        ⚠️ A name with no row is passed over when the person has deleted another imported
+        message of that very second, whose row stands for it here. It is a run killed between
+        two statements and such a deletion before the next run; the message stays in their
+        Sent and has no row.
+        """
+        with self.conn.cursor() as cur:
+            cur.execute(IMPORTED_AT, (self.domain_id, self.mailbox_id))
+            rows = dict(cur.fetchall())
+        self.conn.commit()
+        at = {}
+        for path in paths:
+            at.setdefault(store.imported(store.name_parts(path)[0]), []).append(path)
+        return [path for received, held in at.items() if len(held) > rows.get(received, 0)
+                for path in held]
+
     def finish(self, names):
         """Give each imported name whose Message-ID has no row its archive name and rows."""
         by_id = {}
-        for path in names.values():
+        for path in self.unaccounted(names.values()):
             with open(path, "rb") as file:
                 section = source.header_section(file.read(source.HEAD_LIMIT)) or []
             message_id = messageid.stored(source.first_value(section, "message-id") or None)
@@ -112,7 +150,7 @@ class Sent:
         if not by_id:
             return
         with self.conn.cursor() as cur:
-            cur.execute(RECORDED, (self.domain_id, list(by_id)))
+            cur.execute(RECORDED, (self.domain_id, self.mailbox_id, list(by_id)))
             recorded = {row[0] for row in cur.fetchall()}
         self.conn.commit()
         for message_id, path in by_id.items():
@@ -130,7 +168,7 @@ class Sent:
 
     def ids(self):
         with self.conn.cursor() as cur:
-            cur.execute(SENT_ROWS, (self.domain_id, self.last_id))
+            cur.execute(SENT_ROWS, (self.domain_id, self.mailbox_id, self.last_id))
             rows = cur.fetchall()
         self.conn.commit()
         if rows:
@@ -168,6 +206,7 @@ class Sent:
         own = box / "cur" / f"{base}:2,{record.flags}"
         archived = archive_box / "cur" / f"{base}:2,S"
         made = []
+        self.committing = False
         try:
             try:
                 os.link(own, archived)
@@ -177,7 +216,9 @@ class Sent:
             store.fsync_dirs([archived.parent])
             self.record(record, own)
         except BaseException as err:
-            self.take_back(record, own, how, made)
+            refused = getattr(err, "pgcode", None) and run.went_away(err) is None
+            if refused or not self.committing:
+                self.take_back(record, own, how, made)
             if isinstance(err, run.Stop | ValueError):
                 raise
             if getattr(err, "pgcode", None) and err.pgcode[:2] in ITS_OWN:
@@ -189,7 +230,8 @@ class Sent:
 
     def record(self, record, own):
         """The message row and the person's delivery row, in one transaction, read as the
-        hook reads a sent message's header block."""
+        hook reads a sent message's header block. Once `committing` is set, only the
+        database's own refusal says that they are not there."""
         with open(own, "rb") as file:
             outgoing = hook.read_message(file.read(source.HEAD_LIMIT))
         with self.conn.cursor() as cur:
@@ -198,10 +240,11 @@ class Sent:
                                  datetime.datetime.fromtimestamp(record.received, datetime.UTC)))
             message_id = cur.fetchone()[0]
             cur.execute(ledger.LINK, (message_id, self.mailbox_id))
+        self.committing = True
         self.conn.commit()
 
     def take_back(self, record, own, how, made):
-        """The names this file was given, back off: its rows were never committed."""
+        """The names this file was given, back off: its rows are known not to be there."""
         try:
             self.conn.rollback()
         except Exception:  # noqa: BLE001, S110 - the connection's own failure; the names go all the same

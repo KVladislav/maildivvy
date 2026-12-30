@@ -16,11 +16,12 @@ in it, takes the same lock blocking; so that a deletion never holds the request 
 long, the run stops as soon as it sees one asked for.
 
 ⛔ A RUN STOPS, AND IS RUN AGAIN, RATHER THAN WAITING FOR THE MACHINE. Before each file,
-and while it waits for the pass, it reads the backup's and the upgrade's pause records and
-stops on either; it stops before a copy would take the store's filesystem under health's
-warn level (the snapshot's reserve); it stops when the pass does not record a slice
-within its bound, when the store refuses a write, and when the database goes away under
-it, as a restart of PostgreSQL in the middle of an import of many hours does (`went_away`).
+and while it waits for the pass, it reads the backup's and the upgrade's pause records
+and stops on either, and a pause waits for the file in hand (`writing`); it stops before
+a copy would take the store's filesystem under health's warn level (the snapshot's
+reserve); it stops when the pass does not record a slice within its bound, when the
+store refuses a write, and when the database goes away under it, as a restart of
+PostgreSQL in the middle of an import of many hours does (`went_away`).
 Every stop exits 75 with what it finished written, and a second run repeats nothing: a
 file's name in the store carries its SHA-256.
 
@@ -39,6 +40,7 @@ fails there just as a server that is down does.
 """
 
 import argparse
+import contextlib
 import hashlib
 import os
 import string
@@ -47,7 +49,7 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-from maildivvy.backup import status as backup_status
+from maildivvy.backup import pause as pausing
 from maildivvy.fetch import locks
 from maildivvy.importer import result, source
 from maildivvy.lib import config, db, store
@@ -64,16 +66,14 @@ pause = time.sleep    # how a run waits between two readings
 CHUNK = 1 << 20
 FILE_MODE = 0o600     # every file the import puts in the store, renamed or copied
 
-BACKUP_PAUSED = backup_status.STATUS.parent / "paused.json"
-UPGRADE_PAUSED = Path("/etc/maildivvy/upgrade-paused.json")
-
-# A deletion of the domain, of a mailbox in it, or of a person holding one, asked for and
-# not finished: it waits for this run's lock, so the run stops for it.
+# A deletion of the domain, of a mailbox in it, or of a person holding one, or a transfer of
+# a mailbox in it, asked for and not finished: it waits for this run's lock, so the run
+# stops for it.
 DELETION = """
     SELECT kind, id FROM request
      WHERE state IN ('queued', 'running') AND (
            (kind = 'delete_domain' AND payload ->> 'domain_id' = %s::text)
-        OR (kind = 'delete_mailbox' AND payload ->> 'mailbox_id' IN
+        OR (kind IN ('delete_mailbox', 'transfer') AND payload ->> 'mailbox_id' IN
                 (SELECT id::text FROM mailbox WHERE domain_id = %s))
         OR (kind = 'delete_account' AND payload ->> 'account_id' IN
                 (SELECT account_id::text FROM mailbox WHERE domain_id = %s)))
@@ -117,8 +117,9 @@ class Paths(NamedTuple):
     """Where a run works. The product fixes its layout; none of this is a setting."""
 
     store_root: Path = store.STORE_ROOT
-    backup_paused: Path = BACKUP_PAUSED
-    upgrade_paused: Path = UPGRADE_PAUSED
+    backup_paused: Path = pausing.BACKUP_RECORD
+    upgrade_paused: Path = pausing.UPGRADE_RECORD
+    writers: Path = pausing.WRITERS
 
 
 # --- what stops a run ---------------------------------------------------------------------------
@@ -126,29 +127,34 @@ class Paths(NamedTuple):
 
 def paused(paths):
     """Why the machine is paused for a backup or an upgrade, or None."""
-    for path, who in ((paths.backup_paused, "a backup or a restore"),
-                      (paths.upgrade_paused, "an upgrade")):
-        try:
-            exists = Path(path).exists()
-        except OSError:
-            exists = True   # a record we cannot even look for is read as one
-        if exists:
-            return f"{who} paused the machine ({path}): run the import again after it"
-    return None
+    why = pausing.recorded(paths.backup_paused, paths.upgrade_paused)
+    return why and f"{why}: run the import again after it"
+
+
+@contextlib.contextmanager
+def writing(paths):
+    """Hold a pause off while one file goes in with its rows, or stop when one is recorded: it
+    waits for the file in hand and never for the import."""
+    try:
+        with pausing.writing(paths.backup_paused, paths.upgrade_paused, paths.writers):
+            yield
+    except pausing.Paused as err:
+        raise Stop(f"{err}: run the import again after it") from None
 
 
 def deletion(cur, domain_id):
-    """Why a deletion waits for this run, or None."""
+    """Why a deletion or a transfer waits for this run, or None."""
     cur.execute(DELETION, (domain_id, domain_id, domain_id))
     row = cur.fetchone()
     if row is None:
         return None
-    return (f"request {row[1]} ({row[0]}) deletes what this import writes into and waits "
-            "for it")
+    return (f"request {row[1]} ({row[0]}) deletes or moves what this import writes into and "
+            "waits for it")
 
 
 def check(conn, paths, domain_id):
-    """Stop before the next file when the machine is paused or a deletion waits."""
+    """Stop before the next file when the machine is paused, or a deletion or a transfer
+    waits."""
     why = paused(paths)
     if why is None:
         with conn.cursor() as cur:
@@ -332,17 +338,25 @@ def run(conn, args, paths, out, scanner=None, clock=None, sleep=None):
         raise Fault(f"no domain {args.domain!r}")
     domain = row
     stage = stage_of(args, conn, domain, paths)
-    seen = source.Seen(held=stage.held())
-    seen.add_ids(stage.ids())
-    report = result.Result(out, held_before=seen.before)
+    report = result.Result(out)
+    seen = source.Seen()
     reserve = None
     stopped = None
+    at = ""   # the file in hand, for a fault to name
     pending_files = pending_bytes = 0
 
     def checked():
         check(conn, paths, domain[0])
 
     try:
+        # ⛔ Before `held`, which writes: it finishes the names a stopped run left.
+        if not args.dry_run:
+            checked()
+        with contextlib.nullcontext() if args.dry_run else writing(paths):
+            held = stage.held()
+        seen = source.Seen(held=held)
+        report.held_before = seen.before
+        seen.add_ids(stage.ids())
         if seen.before and not args.dry_run:
             # A run stopped after a slice and before the pass recorded it left names with
             # no row: their hashes are known here and their Message-IDs are not, so a
@@ -367,11 +381,14 @@ def run(conn, args, paths, out, scanner=None, clock=None, sleep=None):
                 continue
             if reserve is None:
                 reserve = Reserve(paths.store_root)
+            at = f" at {record.shown}"
             try:
-                how = stage.put(record, reserve)
+                with writing(paths):
+                    how = stage.put(record, reserve)
             except ValueError as err:
                 report.line(record, source.REFUSED, str(err))
                 continue
+            at = ""
             seen.took(record)
             report.line(record, source.IMPORTED, how if how != "renamed" else "")
             pending_files += 1
@@ -388,9 +405,11 @@ def run(conn, args, paths, out, scanner=None, clock=None, sleep=None):
         if stopped is None:
             # what it finished stays written, with the fault as its last line
             report.unrecorded = getattr(stage, "unrecorded", 0)
-            report.totals(f"a fault: {type(err).__name__}: {err}")
+            report.repeated = seen.repeated
+            report.totals(f"a fault{at}: {db.said(err)}")
             raise
     report.unrecorded = getattr(stage, "unrecorded", 0)   # incoming's alone
+    report.repeated = seen.repeated
     report.totals(stopped)
     return (EX_STOPPED if stopped else EX_OK), stopped
 
@@ -433,7 +452,7 @@ def main(argv=None, paths=Paths()):  # noqa: B008 - Paths is an immutable NamedT
         except Exception as err:  # noqa: BLE001 - a fault of ours: one line and exit 1
             if went_away(err) is not None:
                 raise   # before the run's first line: stopped below, as before its first query
-            say(f"stopped by a fault: {type(err).__name__}: {err}")
+            say(f"stopped by a fault: {db.said(err)}")
             return EX_FAULT
         if stopped:
             say(f"stopped: {stopped}")

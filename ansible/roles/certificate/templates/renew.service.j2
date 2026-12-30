@@ -1,3 +1,7 @@
+# Managed by Ansible (roles/certificate). Install step 5.
+# The daily renewal: lego, a third party's program, as root and on the network, in a sandbox
+# where it writes its own store alone and starts nothing outside; then, with no sandbox, what
+# lego holds is published and the daemons that serve it reload.
 [Unit]
 Description=Renew the machine's certificate if it is due (lego run)
 After=network-online.target
@@ -5,4 +9,40 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart={{ maildivvy_cert_program }} run
+User=root
+Group=root
+ExecStart={{ maildivvy_cert_program }} renew
+# ⛔ `+`: with no part of the sandbox below, and after lego whatever it did. Root that can open
+# systemd's socket is root with no sandbox at all: it starts a unit of its own. The reloads
+# need that socket, so they are not lego's to ask for. A failure here fails the unit.
+ExecStopPost=+{{ maildivvy_cert_program }} deploy --after-renewal
+
+# Install step 13's hardening, one set on every program of ours.
+ProtectSystem=strict
+# lego's store. The credentials lego reads, inside it, are read only; a machine whose
+# certificate lego does not issue has none.
+ReadWritePaths={{ maildivvy_lego_dir }}
+ReadOnlyPaths=-{{ maildivvy_credentials_dir }}
+# Root reads no device and sets no kernel variable here, and ProtectSystem= leaves both
+# writable to it.
+PrivateDevices=true
+ProtectKernelTunables=true
+PrivateTmp=true
+# ⛔ tmpfs, not true: the home directories are empty, not forbidden. Some DNS providers' clients
+# (OVH's) look for a file of their own in root's home and go on without it, but fail on one
+# they may not look at, and the renewal with them.
+ProtectHome=tmpfs
+NoNewPrivileges=true
+UMask=0077
+# Every file it reads or writes is root's own.
+CapabilityBoundingSet=
+# The CA, the DNS provider and the nameservers over IP. ⛔ No AF_UNIX: systemd's socket and the
+# container runtime's take root at its uid.
+RestrictAddressFamilies=AF_INET AF_INET6
+# io_uring opens a socket that the line above does not see (systemd.exec(5)).
+SystemCallFilter=~@aio
+SystemCallErrorNumber=EPERM
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native

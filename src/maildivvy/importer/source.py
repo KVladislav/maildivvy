@@ -12,7 +12,8 @@ Message-IDs of the ledger's rows, which the caller fills.
 
 ⛔ A FILE IS READ THROUGH ONE DESCRIPTOR, OPENED WITHOUT FOLLOWING A SYMLINK. A symlink
 is refused, never followed: the import renames or copies what it read, and a link would
-make the file it reads another than the one it moves.
+make the file it reads another than the one it moves. So is a manifest's path through a
+linked directory, which may lead out of the source.
 
 ⛔ THE MESSAGE-ID IS READ AS THE PASS WILL READ IT. The pass stores the first occurrence
 of Dovecot's `hdr.message-id`, unfolded, through `lib/messageid.py`; deduplicating by any
@@ -78,33 +79,13 @@ def header_section(head):
     anything else) has none. The section ends at the first empty line or the bytes read.
     """
     lines = head.split(b"\n")
-    if not lines or not FIELD.match(lines[0]):
-        return None
-    section = []
-    for line in lines:
-        line = line[:-1] if line.endswith(b"\r") else line
-        if not line:
-            break
-        section.append(line)
-    return section
+    return headers.section(lines) if FIELD.match(lines[0]) else None
 
 
 def first_value(section, name):
     """A field's first occurrence as Dovecot's `hdr.<name>` hands it to the pass, through
     `headers.first_occurrence`: its value's lines, unfolded; "" for no such field."""
-    wanted = name.lower().encode()
-    for index, line in enumerate(section):
-        field, colon, value = line.partition(b":")
-        if not colon or field.rstrip(b" \t").lower() != wanted or line[:1] in (b" ", b"\t"):
-            continue
-        lines = [value]
-        for more in section[index + 1:]:
-            if more[:1] not in (b" ", b"\t"):
-                break
-            lines.append(more)
-        text = b"\n".join(lines).decode("utf-8", "replace")
-        return headers.first_occurrence(text)
-    return ""
+    return headers.first_occurrence(headers.value(section, name))
 
 
 # --- the received moment and the flags ---------------------------------------------------------
@@ -314,6 +295,9 @@ def from_manifest(source, manifest, stage, started=None):
         if not relative or source not in path.parents:
             yield Record(path, shown, refused="outside the source")
             continue
+        if path.parent.resolve() != path.parent:
+            yield Record(path, shown, refused="under a symlinked directory, which is never followed")
+            continue
         if path in named:
             yield Record(path, shown, refused=f"named twice in the manifest (line {number})")
             continue
@@ -341,7 +325,8 @@ class Seen:
     `held`: the hashes of the target folder's imported names, listed once a run; a file
     whose hash is there is in the store already, from an earlier run stopped before its
     line. `ids`: each stored Message-ID with what holds it, the ledger's rows (`add_ids`)
-    and the run's own files.
+    and the run's own files. `repeated`: how many duplicates have only the Message-ID of
+    another file of this run, and other bytes.
     """
 
     def __init__(self, held=()):
@@ -349,6 +334,8 @@ class Seen:
         self.before = len(self.held)
         self.ids = {}
         self.hashes = {}
+        self.of_this_run = set()
+        self.repeated = 0
 
     def add_ids(self, rows):
         """`(stored Message-ID, message row id)` pairs of the ledger's rows."""
@@ -368,6 +355,7 @@ class Seen:
         if record.gone:
             return REFUSED, record.refused
         if record.message_id and record.message_id in self.ids:
+            self.repeated += record.message_id in self.of_this_run
             return DUPLICATE, f"the Message-ID of {self.ids[record.message_id]}"
         return None
 
@@ -376,6 +364,7 @@ class Seen:
         self.hashes.setdefault(record.sha256, record.shown)
         if record.message_id:
             self.ids.setdefault(record.message_id, record.shown)
+            self.of_this_run.add(record.message_id)
 
 
 # --- `--scan`: clamd, never rspamd --------------------------------------------------------------

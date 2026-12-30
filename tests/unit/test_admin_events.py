@@ -9,11 +9,11 @@ import re
 
 import pytest
 
-from admin_db import ADMIN, counts, journal_rows, main_of, redirected, requests
+from admin_db import ADMIN, counts, journal_rows, main_of, redirected, requests, text
 from markupsafe import escape
 from maildivvy.admin import journal
 from maildivvy.admin.screens import (accounts, events, external, mailboxes, moderation)
-from admin_pages import main_part, page_head
+from admin_pages import Tree, main_part, page_head
 from admin_stand_in import subject_row
 
 
@@ -21,6 +21,25 @@ def test_the_withheld_list_shows_what_was_held_back_as_text(browser, ids):
     page = main_of(browser.get("/withheld"))
     assert "spam@example.net" in page and "You &lt;i&gt;won&lt;/i&gt;" in page
     assert "Quarterly figures" not in page          # delivered, not withheld
+
+
+def test_what_a_sender_chose_breaks_inside_its_cell_in_every_table_that_prints_it(
+        browser, ids, database):
+    """As long as the ledger keeps them, and with no space: in a cell that does not wrap, either
+    made its table thousands of pixels wide and the release button was off the window."""
+    sender, subject = "a" * 250 + "@" + "b" * 58 + ".example.org", "S" * 998
+    held = database.value(
+        "INSERT INTO message (domain_id, message_id_header, archive_base, state, withheld_id, "
+        "sender, subject) VALUES (%s, '<long@example.org>', 'long', 'withheld', 'w-long', %s, %s) "
+        "RETURNING id", (ids["sales"], sender, subject))
+    database.sql("INSERT INTO message (domain_id, message_id_header, archive_base, subject, "
+                 "report_of) VALUES (%s, '<why@example.org>', 'why', %s, %s)",
+                 (ids["sales"], f"Withheld: {subject}"[:998], held))
+    for path, cells in (("/withheld", 3), (f"/domains/{ids['sales']}/archive/listing", 3)):
+        printed = [cell for cell in Tree(text(browser.get(path))).root.walk() if cell.tag == "td"
+                   and (sender in cell.text() or subject[:900] in cell.text())]
+        assert len(printed) == cells, path
+        assert all("wrap" in cell.classes for cell in printed), path
 
 
 def test_a_release_is_a_request_journaled_by_the_messages_id(browser, ids, database):
@@ -80,6 +99,41 @@ def test_every_filter_is_bound_and_narrows_to_its_exact_value(browser, database,
         assert f"<code>{login}</code>" not in rows, (query, login)
 
 
+def test_a_row_is_found_under_the_day_its_own_line_shows(browser, database):
+    database.sql("INSERT INTO audit (at, actor, action, target) VALUES "
+                 "('2026-12-10 22:30Z', %s, 'set_password', 'olga')", (ADMIN,))
+    for day, found in (("2026-12-09", False), ("2026-12-10", True), ("2026-12-11", False)):
+        page = main_of(browser.get(f"/journal?since={day}&until={day}"))
+        assert ("2026-12-10 22:30 UTC" in page) is found, day
+
+
+def test_every_row_of_a_long_journal_is_reached_page_by_page_through_the_same_filter(
+        browser, database, monkeypatch):
+    monkeypatch.setattr(journal, "LIMIT", 3)
+    # seven of olga's rows, four of them of one moment, and as many of nobody's
+    database.sql("INSERT INTO audit (at, actor, action, target, detail) SELECT "
+                 "timestamptz '2026-11-01 12:00Z' + make_interval(mins => greatest(n, 4)), "
+                 "%s, 'set_password', t, jsonb_build_object('n', n) FROM generate_series(1, 7) n, "
+                 "unnest(ARRAY['olga', 'nobody']) t ORDER BY n", (ADMIN,))
+    path, seen, pages = "/journal?target=olga&since=2026-11-01&until=2026-11-01&back=accounts", [], []
+    while path:
+        page = main_of(browser.get(path))
+        pages.append(page)
+        seen += [int(found) for found in re.findall(r"&#34;n&#34;: (\d+)", page)]
+        older = re.findall(r'<a class="btn" href="([^"]+)">Older rows</a>', page)
+        path = older[0].replace("&amp;", "&") if older else None
+    assert seen == [7, 6, 5, 4, 3, 2, 1] and len(pages) == 3
+    assert "Only the newest 3 rows that match are shown." in pages[0]
+    assert all("Back to People" in page for page in pages)
+    assert "Newest rows" not in pages[0] and "Newest rows" in pages[1] and "Only the" not in pages[1]
+    # the way back to the newest keeps the filter
+    newest = re.findall(r'href="(/journal\?[^"]+)">(?:(?!</a>).)*Newest rows', pages[2])
+    assert main_of(browser.get(newest[0].replace("&amp;", "&"))) == pages[0]
+    # a row that is not there, and one that is not a number
+    assert "No older journal row matches." in main_of(browser.get("/journal?before=999999999"))
+    assert main_of(browser.get("/journal?before=x")) == main_of(browser.get("/journal"))
+
+
 @pytest.mark.parametrize("query", ["since=last-tuesday", "until=2026-13-01",
                                    "since=2026-W45", "until=2026-02-30"])
 def test_a_date_that_is_not_a_calendar_date_is_a_400_and_no_rows(browser, query):
@@ -136,7 +190,7 @@ def test_every_act_journals_a_declared_name_and_queues_a_kind_the_schema_allows(
             ("/mailboxes/{olga_sales}/top-up", {"choice": "all"}),
             ("/mailboxes/{olga_sales}/deliver-one", {"message_id": "{delivered}"}),
             ("/mailboxes/{petr_sales}/delete", {}),
-            # a new POP3 host, the same mailbox: its list goes with it (`0101`)
+            # a new POP3 host, the same mailbox: its list goes with it
             ("/external/{office_external}/servers", {"pop3_host": "pop2.example.org",
                                                      "pop3_port": "995",
                                                      "smtp_host": "smtp.example.org",
@@ -165,8 +219,9 @@ def test_every_act_journals_a_declared_name_and_queues_a_kind_the_schema_allows(
     browser.get("/")
     # enabled, as the pipeline enables it: over IMAP since its settings above, with the
     # starting point in its INBOX the activation sets, which a snapshot needs
-    database.sql("UPDATE external_mailbox SET state = 'active', imap_uidvalidity = 7, "
-                 "imap_last_uid = 3 WHERE id = %s", (ids["office_external"],))
+    database.sql("UPDATE external_mailbox SET state = 'active' WHERE id = %s",
+                 (ids["office_external"],))
+    database.left(ids["office_external"], "imap_uidvalidity = 7, imap_last_uid = 3")
     for path in ("/fetch/{office_external}/refetch", "/external/{office_external}/snapshot",
                  "/external/{office_external}/snapshot/discard"):
         assert browser.post(path.format(**ids)).status_code == 303, path
@@ -281,10 +336,10 @@ def test_a_refused_date_is_a_flash_and_a_warn_and_no_row(journal_world):
 
 
 def test_a_capped_journal_says_so_in_a_flash_above_the_table(journal_world, monkeypatch):
-    monkeypatch.setattr(journal, "LIMIT", 2)
+    monkeypatch.setattr(journal, "LIMIT", 1)       # of two
     status, html = main_part(journal_world, "/journal")
     flash = html.split('<div class="flash attn">', 1)[1].split("</div></div>", 1)[0]
-    assert "Only the newest 2 rows are shown." in flash
+    assert "Only the newest 1 rows are shown." in flash
     assert html.index('<div class="flash attn">') < html.index("<table")
 
 
@@ -382,8 +437,8 @@ def test_a_kind_typed_into_the_url_that_nobody_declared_stays_selected():
 
 def test_the_cap_and_the_empty_result_each_have_their_own_sentence():
     assert events.NOTHING == "No journal row matches this filter."
-    assert str(journal.LIMIT) in events.CAPPED.format(limit=journal.LIMIT)
-    assert "Narrow the filter" in events.CAPPED
+    assert str(journal.LIMIT) in events.CAPPED.format(limit=journal.LIMIT, matching="")
+    assert "narrow the filter" in events.CAPPED
     assert "append-only and outlives what it describes" in events.OUTLIVES
     assert "Break-glass" in events.PAGE
 

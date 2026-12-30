@@ -33,3 +33,10 @@ fi
 # denied incoming, so the kernel's policy is the saved one and stays DROP throughout.
 iptables-restore -w -n < /etc/ufw/user.rules
 ip6tables-restore -w -n < /etc/ufw/user6.rules
+# ⛔ THEN THE KERNEL'S OWN RULES, WHERE THEY WERE NOT THE FILES'. A run killed inside `ufw`
+# leaves the two different, and what let the administrator in before the change is
+# what the kernel held. A copy saved by an earlier release has none of these.
+if [ -e "$saved/in-force4.rules" ]; then
+    iptables-restore -w -n < "$saved/in-force4.rules"
+    ip6tables-restore -w -n < "$saved/in-force6.rules"
+fi

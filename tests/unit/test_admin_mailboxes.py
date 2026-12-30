@@ -6,17 +6,19 @@ read back from the rows it wrote, or did not.
 """
 
 import re
+import time
 
 import pytest
 
 from admin_db import (ADMIN, counts, journal_rows, left_by_deletion, main_of, redirected,
                       requests)
-from maildivvy.admin.screens import maintenance, mailboxes
+from maildivvy.admin.screens import fetch, maintenance, mailboxes
 import datetime
 from maildivvy.admin import app as application
 from maildivvy.admin.screens import (common)
 from admin_pages import main_part, page_head
-from admin_stand_in import Connection, GoneConnection, IntegrityError, setting_row, templates
+from admin_stand_in import (Connection, GoneConnection, IntegrityError, row, setting_row,
+                            templates)
 
 
 def test_giving_a_mailbox_writes_its_row_and_queues_the_maildir_and_the_connect(
@@ -206,14 +208,17 @@ def test_one_message_is_delivered_by_its_id(browser, ids, database):
     assert len(journal_rows(database, "deliver_one")) == 2
 
 
-def test_a_message_that_is_not_one_of_the_domains_or_is_withheld_is_a_sentence(
+def test_a_message_that_is_not_one_of_the_domains_or_was_not_received_is_a_sentence(
         browser, ids, database):
     other = database.value("INSERT INTO message (domain_id, subject) VALUES (%s, 'x') "
                            "RETURNING id", (ids["office"],))
+    sent = database.value("INSERT INTO message (domain_id, state, subject) VALUES (%s, 'sent', 'x') "
+                          "RETURNING id", (ids["sales"],))
     path = f"/mailboxes/{ids['olga_sales']}/deliver-one"
     for typed, says in (("the third one", maintenance.NOT_A_NUMBER),
                         ("999999", "There is no message 999999"),
                         (str(other), f"Message {other} is not a message of sales"),
+                        (str(sent), f"Message {sent} was sent from sales, not received"),
                         (str(ids["withheld"]), f"Message {ids['withheld']} is withheld")):
         before = counts(database)
         answer = browser.post(path, {"message_id": typed})
@@ -238,7 +243,7 @@ def test_a_mailbox_row_is_one_shape_on_the_list_the_domain_and_the_person(browse
 
 def test_the_top_ups_counts_are_the_pipelines_own_selector_and_not_a_second_spelling(
         browser, ids, database):
-    from maildivvy.fanout import requests as pipeline
+    from maildivvy.fanout import linking
 
     def message(**columns):
         names = ", ".join(columns)
@@ -246,10 +251,10 @@ def test_the_top_ups_counts_are_the_pipelines_own_selector_and_not_a_second_spel
         return database.value(f"INSERT INTO message (domain_id, {names}) VALUES "
                               f"(%s, {marks}) RETURNING id", (ids["sales"], *columns.values()))
 
-    message(subject="in range", received_at="2026-10-05 09:00+00", archive_uid=10)
-    message(subject="spam", received_at="2026-10-06 09:00+00", archive_uid=11, is_spam=True)
-    message(subject="earlier", received_at="2025-01-05 09:00+00", archive_uid=12)
-    message(subject="withheld", received_at="2026-10-07 09:00+00", archive_uid=13,
+    message(subject="in range", received_at="2026-10-05 09:00+00", archive_base="b10")
+    message(subject="spam", received_at="2026-10-06 09:00+00", archive_base="b11", is_spam=True)
+    message(subject="earlier", received_at="2025-01-05 09:00+00", archive_base="b12")
+    message(subject="withheld", received_at="2026-10-07 09:00+00", archive_base="b13",
             state="withheld")
     database.sql("UPDATE domain SET spam_reaches_people = false WHERE id = %s", (ids["sales"],))
     path = f"/mailboxes/{ids['olga_sales']}/top-up?since=2026-10-01&until=2026-10-31"
@@ -258,8 +263,8 @@ def test_the_top_ups_counts_are_the_pipelines_own_selector_and_not_a_second_spel
     conn = database.connect("pipeline")
     try:
         with conn.cursor() as cursor:
-            counted = [str(pipeline.count_for(cursor, ids["olga_sales"], ids["sales"], since,
-                                              until))
+            counted = [str(linking.count_for(cursor, ids["olga_sales"], ids["sales"], since,
+                                             until))
                        for since, until in (("2026-10-01", "2026-10-31"),
                                             (maintenance.WIDE_SINCE, maintenance.WIDE_UNTIL))]
     finally:
@@ -569,3 +574,24 @@ def test_an_empty_date_is_refused_and_never_widened():
 ])
 def test_the_form_opens_on_the_first_of_the_previous_month_and_today(today, since):
     assert maintenance.default_range(today) == (since, today.isoformat())
+
+
+@pytest.mark.parametrize("zone", ["Pacific/Kiritimati", "Etc/GMT+12"])
+def test_today_is_the_utc_day_whatever_the_machines_zone(monkeypatch, zone):
+    # at any moment at least one of the two zones is on another day than UTC
+    monkeypatch.setenv("TZ", zone)
+    time.tzset()
+    try:
+        before = datetime.datetime.now(datetime.UTC)
+        opened = maintenance.default_range()[1]
+        # the provider deleted the first yesterday, and deletes the second today
+        gone, last_day = (fetch.skip_of(row(last_skip_at=before - datetime.timedelta(days=days),
+                                            last_skip_uidl="UID-9", delete_window_days=14))
+                          for days in (15, 14))
+        after = datetime.datetime.now(datetime.UTC)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    if before.date() == after.date():       # else midnight passed between the two
+        assert opened == before.date().isoformat()
+        assert gone is None and "deletes it on" in last_day

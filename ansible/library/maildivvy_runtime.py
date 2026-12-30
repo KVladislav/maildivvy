@@ -169,6 +169,8 @@ def write_record(path, packages):
     fd, temporary = tempfile.mkstemp(dir=directory, prefix=".mpop-record-")
     with os.fdopen(fd, "w") as f:
         f.write("".join(f"{p}\n" for p in packages))
+        f.flush()
+        os.fsync(f.fileno())   # a power cut else leaves an empty one under the right name
     os.chmod(temporary, 0o600)
     # not module.atomic_move: on a path that does not exist yet it sets the mode from the
     # umask (0644), after the chmod above; the rename in one directory is atomic as it is

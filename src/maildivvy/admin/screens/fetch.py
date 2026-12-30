@@ -4,9 +4,9 @@ Three things bring somebody here: a provider password was changed, so
 the credential is refused and nothing arrives; a message is stuck, so the session stops
 on it every run; or a mailbox is frozen, because it skipped once and would skip again.
 
-⛔ **AN ERROR IS NEVER CLASSIFIED FROM ITS WORDING.** The source read the fetcher's free
+⛔ **AN ERROR IS NEVER CLASSIFIED FROM ITS WORDING.** The predecessor read the fetcher's free
 text and guessed, so a change of wording silently reclassified errors. Here the fetch runner writes a CAUSE from a closed list
-(`fetch/outcome.py`, `external_mailbox.last_fetch_cause`) and this screen only names it.
+(`fetch/outcome.py`, `external_mailbox_run.last_fetch_cause`) and this screen only names it.
 The raw detail is shown beneath, as text.
 
 ⛔ **THE LAST SKIP STAYS VISIBLE UNTIL ITS DELETION DATE PASSES, WHATEVER RETRY STATE IS
@@ -20,7 +20,7 @@ is the last run plus the fetch timer's own `OnCalendar`, read off the installed 
 an operator who changes the cadence does not get a screen quietly lying about it.
 """
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 from flask import g
 
@@ -28,13 +28,14 @@ from maildivvy.admin import app
 from maildivvy.admin.screens import common, external
 from maildivvy.admin.screens.common import (EVERY_MINUTES, EVERY_SECONDS, FETCH_TIMER,
                                             moment, spell, timer_period)
-from maildivvy.fetch.runner import DEFAULT_STUCK_AFTER, IMAP_STUCK_RUNS
+from maildivvy.fetch import outcome
+from maildivvy.fetch.runner import DEFAULT_STUCK_AFTER, STUCK_RUNS
 
 # ⚠️ The timer reading lives in `common.py` now, because every screen with a waiting row
 # needs it; the names are kept here so this screen still reads as one.
 __all__ = ["EVERY_MINUTES", "EVERY_SECONDS", "FETCH_TIMER", "spell", "timer_period"]
 
-# `external_mailbox.last_fetch_cause`'s closed list, in the schema's own order. A cause
+# `external_mailbox_run.last_fetch_cause`'s closed list, in the schema's own order. A cause
 # this screen does not know is named as itself rather than dropped.
 CAUSES = {
     "unrecorded": "the fetcher could not record what it decided",
@@ -78,7 +79,7 @@ PAGE = """{% extends "app.SHELL" %}
 {%- set said = reading[row.id] %}
 <tr>
   <td><a href="{{ url_for('external_mailbox', external_id=row.id) }}"><code>{{ row.address }}</code></a>
-      {%- if row.comment %}<span class="row-sub">{{ row.comment }}</span>{% endif %}</td>
+      {%- if row.comment %}<span class="row-sub wrap">{{ row.comment }}</span>{% endif %}</td>
   <td>{% if row.domain_id %}<a href="{{ url_for('domain', domain_id=row.domain_id) }}"><code>{{ row.label }}</code></a>{% else %}&mdash;{% endif %}</td>
   <td>{% if row.last_fetch_at %}{{ row.last_fetch_at|moment }}{% else %}<span class="muted">never</span>{% endif %}</td>
   <td class="wrap">
@@ -130,22 +131,28 @@ def status_of(row):
         if row["enabling"]:
             return reads("asked to enable", None, "attn", "clock")
         return reads(DISABLED, None, "off", None)
-    if row["held_since"]:
-        # the antivirus could not be reached, so the mail waits at the provider
-        return reads(f"held since {moment(row['held_since'])} — the antivirus could not be "
-                     "reached, so the mail is waiting at the provider",
-                     row["last_fetch_detail"], "attn", "alert")
-    status = row["last_fetch_status"]
+    status, cause = row["last_fetch_status"], row["last_fetch_cause"]
+    # ⛔ What only a person ends is read before the antivirus hold, which ends by itself: the
+    # mail does not arrive when the antivirus is back, so the row must not say it will
     if status == "auth_failed":
         # a refused credential never goes through a cause
         return reads(REFUSED, None, "bad", "alert")
+    if row["held_since"] and cause != outcome.MARK:
+        # the antivirus could not be reached, so the mail waits at the provider; past
+        # the bound it is delivered without it, and the hold lasts until it answers
+        if status in ("ok", "no_new_mail"):
+            return reads(f"held since {moment(row['held_since'])} — the antivirus has not "
+                         "answered yet; mail held for longer than the bound is delivered "
+                         "marked unavailable", row["last_fetch_detail"], "attn", "alert")
+        return reads(f"held since {moment(row['held_since'])} — the antivirus could not be "
+                     "reached, so the mail is waiting at the provider",
+                     row["last_fetch_detail"], "attn", "alert")
     if status == "ok":
         return reads("ok", None, "ok", "check")
     if status == "no_new_mail":
         return reads("no new mail", None, "ok", "check")
     if status is None:
         return reads("has not run yet", None, "off", None)
-    cause = row["last_fetch_cause"]
     return reads(CAUSES.get(cause, NO_CAUSE if cause is None else cause),
                  row["last_fetch_detail"], "attn", "alert")
 
@@ -168,9 +175,9 @@ def retry_of(row, now=None):
     """The retry state, in precedence order: frozen, then stuck, then nothing.
 
     The minutes left are counted against the runner's own `--stuck-after`, imported so
-    that the screen and the fetcher cannot disagree about when a skip becomes due. An IMAP
-    mailbox also skips nothing under the runner's floor of runs stopped on the message,
-    so past the hour its reading names the runs still to come.
+    that the screen and the fetcher cannot disagree about when a skip becomes due. Nothing
+    is skipped under the runner's floor of runs stopped on the message, so past the
+    hour the reading names the runs still to come.
     """
     if row["frozen_since"]:
         return (f"frozen since {moment(row['frozen_since'])}, after an automatic skip. Resume "
@@ -178,10 +185,10 @@ def retry_of(row, now=None):
     if row["stuck_since"]:
         now = now or datetime.now(timezone.utc)
         left = DEFAULT_STUCK_AFTER - (now - row["stuck_since"]).total_seconds()
-        runs_left = (IMAP_STUCK_RUNS - row["stuck_runs"]) if row["protocol"] == "imap" else 0
+        runs_left = STUCK_RUNS - row["stuck_runs"]
         due = (f"{int(left // 60)} minute(s) before the automatic skip" if left > 0 else
-               f"{runs_left} more run(s) stopped on it before the automatic skip"
-               if runs_left > 0 else "the automatic skip is due")
+               f"{runs_left} more run(s) stopped on it before the automatic skip" if runs_left > 0
+               else "the automatic skip is due")
         return (f"stopped on one message since {moment(row['stuck_since'])}, {row['stuck_runs']} "
                 f"run(s); {due}.")
     return None
@@ -196,7 +203,7 @@ def skip_of(row, today=None):
         return (f"skipped message {row['last_skip_uidl']} at {moment(row['last_skip_at'])}; it is "
                 "kept at the provider, which nothing here deletes.")
     deletes_at = row["last_skip_at"].date() + timedelta(days=row["delete_window_days"])
-    if deletes_at < (today or date.today()):
+    if deletes_at < (today or common.today()):
         return None
     return (f"skipped message {row['last_skip_uidl']} at {moment(row['last_skip_at'])}; the "
             f"provider deletes it on {deletes_at}. Nothing will remind anyone before "
@@ -219,15 +226,15 @@ def register(app_):
     def resume_fetch(external_id):
         """the one act for a frozen mailbox, and the only one."""
         conn = app.connection()
-        row = external.needed(conn, external_id)
+        row = external.locked(conn, external_id)
         if not row["frozen_since"]:
             # not frozen: nothing to clear, nothing written, and nothing said
             return common.acted_at(common.origin("fetch"), "")
         with conn.cursor() as cursor:
             # ⛔ the stuck clock is LEFT: a mailbox still stuck past the hour skips again
             # on its next run, which is what "resume permits the next skip" means
-            cursor.execute("UPDATE external_mailbox SET frozen_since = NULL, "
-                           "skip_streak = 0 WHERE id = %s", (external_id,))
+            cursor.execute("UPDATE external_mailbox_run SET frozen_since = NULL, "
+                           "skip_streak = 0 WHERE external_mailbox_id = %s", (external_id,))
         common.record(conn, "resume_fetch", row["address_canonical"],
                       {"frozen_since": row["frozen_since"]})
         return common.acted("fetch", "fetch_resumed")

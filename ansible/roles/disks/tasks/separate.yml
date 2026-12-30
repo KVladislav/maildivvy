@@ -57,11 +57,14 @@
   loop_control:
     label: "{{ item.path }}"
 
-- name: Mount each filesystem by UUID, never by device name
+# `nofail`: without it a disk that is missing or damaged ends the boot in
+# emergency mode, with no SSH. What uses the store or the index waits for its mount by
+# itself (RequiresMountsFor=, on Dovecot and on our units), as the boot no longer does.
+- name: Mount each filesystem by UUID, never by device name, and boot without one that is absent
   ansible.builtin.lineinfile:
     path: /etc/fstab
     regexp: '^\S+\s+{{ item.item.path }}\s'
-    line: "UUID={{ item.stdout }} {{ item.item.path }} xfs defaults 0 2"
+    line: "UUID={{ item.stdout }} {{ item.item.path }} xfs defaults,nofail 0 2"
   loop: "{{ maildivvy_uuids.results }}"
   loop_control:
     label: "{{ item.item.path }}"

@@ -27,8 +27,9 @@ from maildivvy.admin import app, journal, validate
 
 HELP = "Exact match — the address, the label or the login as the journal writes it."
 NOTHING = "No journal row matches this filter."
-CAPPED = ("Only the newest {limit} rows are shown. Narrow the filter - by who, by act, by "
-          "target or by date - to see further back.")
+NO_OLDER = "No older journal row matches."
+CAPPED = ("Only the newest {limit} rows{matching} are shown. Every one is reachable: the older "
+          "ones are on the next page, or narrow the filter by who, by act, by target or by date.")
 OUTLIVES = ("Every row ever written for this target is shown, including rows written "
             "before it was deleted: the journal is append-only and outlives what it "
             "describes.")
@@ -45,9 +46,13 @@ PAGE = """{% extends "app.SHELL" %}
 {%- set lede %}Who did what, when, and to whom. Views and refused attempts are not written here, and
 a provider password never appears in it in any form. An act the pipeline performs carries
 the outcome of the request that was asked for.{% endset %}
+{%- if older %}{% set actions %}<a class="btn" href="{{ url_for('events', before=older, **narrowed) }}">\
+Older rows</a>{% endset %}{% endif %}
 {%- set crumbs %}{%- if crumb -%}
 <a href="{{ crumb.url }}">{{ back() }} Back to {{ crumb.title }}</a>
-{%- endif -%}{% endset %}{% block body %}
+{%- endif -%}
+{%- if before is not none %}{{ ' / ' if crumb }}<a href="{{ url_for('events', **narrowed) }}">{{ back() }} \
+Newest rows</a>{% endif %}{% endset %}{% block body %}
 {{ refused(refusal) }}
 <div class="stack">
 <section class="box"><div class="box-body">
@@ -116,17 +121,11 @@ def crumb_for(back):
     from flask import url_for
 
     for endpoint, title, _, _ in app.SECTIONS:
-        if endpoint == back and endpoint in current_endpoints():
+        if endpoint == back:
             return {"url": url_for(endpoint), "title": title, "section": endpoint}
     # ⛔ a value that is not a declared section is not carried forward either: it is
     # dropped here, so nothing crafted reaches the next screen even as a hidden field
     return None
-
-
-def current_endpoints():
-    from flask import current_app
-
-    return current_app.view_functions
 
 
 def register(app_):
@@ -135,6 +134,7 @@ def register(app_):
         conn = app.connection()
         typed = {name: request.args.get(name, "") or ""
                  for name in ("who", "action", "target", "since", "until", "back")}
+        before = request.args.get("before", type=int)
         fault, refusal = None, None
         since = until = None
         try:
@@ -147,15 +147,26 @@ def register(app_):
             except validate.Refused as refused:
                 fault, refusal = "until", str(refused)
 
-        rows = ([] if refusal else
-                journal.rows(conn, who=typed["who"], action=typed["action"],
-                             target=typed["target"], since=since, until=until))
+        found = ([] if refusal else
+                 journal.rows(conn, who=typed["who"], action=typed["action"],
+                              target=typed["target"], since=since, until=until,
+                              before=before, limit=journal.LIMIT + 1))
+        rows = found[:journal.LIMIT]
+        more = len(found) > journal.LIMIT
+        crumb = crumb_for(typed["back"])
+        # what the links to the other pages carry: the filter, and the way back if it is one
+        narrowed = {name: value for name, value in typed.items()
+                    if value and (name != "back" or crumb)}
+        filtered = bool(set(narrowed) - {"back"})
         return app.render("Journal", "events.PAGE", section="events",
                           status=400 if refusal else 200, typed=typed,
                           acts=acts_for(typed["action"]), any_act=ANY, help=HELP,
-                          rows=rows, nothing=NOTHING, outlives=OUTLIVES,
+                          rows=rows, outlives=OUTLIVES, before=before, narrowed=narrowed,
+                          nothing=NOTHING if before is None else NO_OLDER,
+                          older=rows[-1]["id"] if more else None,
                           detail={row["id"]: journal.detail_text(row["detail"])
                                   for row in rows},
-                          capped=(CAPPED.format(limit=journal.LIMIT)
-                                  if len(rows) >= journal.LIMIT else None),
-                          crumb=crumb_for(typed["back"]), fault=fault, refusal=refusal)
+                          capped=(CAPPED.format(limit=journal.LIMIT,
+                                                matching=" that match" if filtered else "")
+                                  if more and before is None else None),
+                          crumb=crumb, fault=fault, refusal=refusal)

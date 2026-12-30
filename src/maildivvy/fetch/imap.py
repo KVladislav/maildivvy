@@ -39,11 +39,13 @@ caller never holds half a message (the retrieval pipe's hazard does not arise).
 
 ⛔ A MESSAGE'S SIZE IS ASKED BEFORE ITS BODY (`size`): `UID FETCH <uid>
 (RFC822.SIZE)`, an item that reads and sets no flag, so a caller can pass a message over
-MESSAGE_CAP without downloading it. ⛔ AND NO LITERAL OVER MESSAGE_CAP IS READ, whatever
-the size said: a server that announces a larger one has the session closed under it, the
-literal unread, and the command is refused (for a UID FETCH, that message's refusal, the
-session ended). The client holds about twice a message while it parses it, and no unit
-bounds the memory.
+MESSAGE_CAP without downloading it. ⛔ AND NO ANSWER IS READ PAST MESSAGE_CAP OF LITERALS OR
+LINES_MAX OF LINES, whatever the size said, each counted over the whole answer to one
+command: a server that sends more has the session closed under it, the rest unread, and
+the command is refused (for a UID FETCH, that message's refusal, the session ended). Two
+hundred literals of 1 MiB, each under the cap, took the client from 30 to 256 MB. The
+client holds about twice a message while it parses it, which the units' `MemoryMax` counts
+on.
 
 ⛔ A UID SEARCH ASKS FOR AT MOST SEARCH_WINDOW UIDS. imaplib refuses an answer line over
 1,000,000 bytes, and one `UID SEARCH UID n:*` of a folder of 100,000 messages is longer:
@@ -74,9 +76,10 @@ cannot be read is None (the message is still filed, with the time it was collect
 other answer that cannot be read is the command's refusal, through the one place
 (`Session._answers`) that turns the session's exceptions into `Failure`s: a UID FETCH's is
 that message's (`MessageRefused`), anything else's a `ServerError`. A `LIST` delimiter sent
-as an empty string is read as NIL. Control characters in a server's words are dropped
-before they reach a detail: a NUL there was refused by the database, and the runner's
-record of that refusal raised again.
+as an empty string is read as NIL. A greeting that cannot be read is no usable
+connection (`Unreachable`), and an answer to a LOGOUT that cannot be is let go. Control
+characters in a server's words are dropped before they reach a detail: a NUL there was
+refused by the database, and the runner's record of that refusal raised again.
 
 ⛔ BUT EVERY REFUSAL OF A UID FETCH IS THAT MESSAGE'S (`MessageRefused`), WHATEVER ITS CODE,
 and so is a BYE the server sends while answering it. Dovecot answers a message it cannot
@@ -113,6 +116,9 @@ SEARCH_WINDOW = 50_000
 # installed with and Postfix's message_size_limit, both 50 MiB. A larger one could be
 # filed only withheld unscanned, and sent on by nobody.
 MESSAGE_CAP = 50 * 1024 * 1024
+# The bytes of lines, literals apart, read in one command's answer. The longest a
+# healthy server gives is a whole SEARCH_WINDOW, 550 KB, or a LIST: about 40,000 folders fit.
+LINES_MAX = 4 * 1024 * 1024
 # How long the last message passed over the cap is shown, and health warns of it
 OVERSIZE_SHOWN = datetime.timedelta(days=7)
 
@@ -132,7 +138,12 @@ UID = re.compile(rb"\bUID (\d+)")
 RFC822_SIZE = re.compile(rb"\bRFC822\.SIZE (\d+)")
 BODY_LITERAL = re.compile(rb"\bBODY\[\] \{(\d+)\}$")
 # a body sent as a quoted string, which RFC 9051 allows (`nstring`), and not as a literal
-BODY_QUOTED = re.compile(rb'\bBODY\[\] "((?:[^"\\]|\\.)*)"', re.DOTALL)
+# ⛔ Possessive: a repeat that may be gone back on keeps 130 bytes for each one it has read, so
+# an answer within LINES_MAX took 526 MiB, over what the snapshot's unit may hold (MemoryMax)
+BODY_QUOTED = re.compile(rb'\bBODY\[\] "((?:[^"\\]|\\.)*+)"', re.DOTALL)
+# ⛔ Not imaplib's `ParseFlags`: its pattern goes back over the whole answer for every `FLAGS (`
+# in it, over an hour of CPU at LINES_MAX, with no read in it for the deadline to stop.
+FLAGS = re.compile(rb"\bFLAGS \(([^()]*)\)")
 # The response codes of a login's NO that are the password's (RFC 5530), beside a NO with no
 # code; any other code, and a BAD, are the server's. Read on a login's refusal
 # alone; any refusal of EXAMINE, SEARCH or UID FETCH is judged by its caller.
@@ -142,7 +153,7 @@ CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 UNREADABLE = (ValueError, KeyError, IndexError, TypeError, OverflowError)
 # One LIST response: its attributes, its delimiter (a quoted character or NIL) and its
 # name (an atom, a quoted string, or a literal, whose `{size}` imaplib hands on beside it).
-LISTED = re.compile(rb'^\((?P<attributes>[^)]*)\) (?P<delimiter>NIL|"(?:[^"\\]|\\.)*") '
+LISTED = re.compile(rb'^\((?P<attributes>[^)]*)\) (?P<delimiter>NIL|"(?:[^"\\]|\\.)*+") '
                     rb'(?P<name>.+)$', re.IGNORECASE | re.DOTALL)
 ESCAPED = re.compile(rb"\\(.)", re.DOTALL)
 # The attributes of a folder that holds no messages and cannot be opened (RFC 9051 § 7.3.1).
@@ -195,8 +206,8 @@ class Deadline(Failure):
 
 
 class Overlong(Exception):
-    """The server announced a literal over the client's bound: it was not read, and
-    the session is out of step with the server."""
+    """The server's answer is over one of the client's bounds: the rest of it was not
+    read, and the session is out of step with the server."""
 
 
 class Forbidden(Exception):
@@ -285,7 +296,9 @@ class _ReadOnly(imaplib.IMAP4_SSL):
 
     written = False  # whether the last command asked for was written whole to the socket
     completion = None  # the last tagged answer's kind (OK, NO, BAD), None before one came
-    literal_max = MESSAGE_CAP  # the largest literal read
+    literal_max = MESSAGE_CAP  # the bytes of literals read in one command's answer
+    lines_max = LINES_MAX  # and the bytes of its lines
+    literals = lines = 0  # what the answer being read has had of each
 
     def __init__(self, host, port, context, pin, deadline, bound, timeout):
         self._pin, self._deadline, self._bound = pin, deadline, bound
@@ -307,16 +320,31 @@ class _ReadOnly(imaplib.IMAP4_SSL):
         # imaplib returns from here only once the command line has been sent; a socket
         # that fails under it raises, and the command never reached the server
         self.written, self.completion = False, None
+        self.literals = self.lines = 0
+        # ⛔ imaplib keeps a response nothing asked for until the session ends: with one in every
+        # answer, each within its bounds, 31 of them were over the fetch unit's memory. A BYE
+        # among them raised under the command it came in, so no later one looks for it.
+        self.untagged_responses = {}
         tag = super()._command(name, *args)
         self.written = True
         return tag
 
     def read(self, size):
         # imaplib reads a literal, and only a literal, through here, by its announced size
-        if size > self.literal_max:
-            raise Overlong(f"the server announced {size} bytes, over the {self.literal_max}-"
-                           "byte cap; they were not read")
+        before, self.literals = self.literals, self.literals + size
+        if self.literals > self.literal_max:
+            after = f" after {before} in the same answer" if before else ""
+            raise Overlong(f"the server announced {size} bytes{after}, over the "
+                           f"{self.literal_max}-byte cap; they were not read")
         return super().read(size)
+
+    def readline(self):
+        line = super().readline()
+        self.lines += len(line)
+        if self.lines > self.lines_max:
+            raise Overlong(f"the server's answer is over {self.lines_max} bytes of lines; the "
+                           "rest was not read")
+        return line
 
     def _get_tagged_response(self, tag, expect_bye=False):
         # imaplib raises a BAD's text as the NO's, so the kind is kept here
@@ -350,7 +378,8 @@ def connect(host, port, pin, deadline, read_bound=READ_BOUND):
         if left <= read_bound:
             raise Deadline(DEADLINE) from None
         raise Unreachable(f"{where}: no answer within {read_bound:g} s") from None
-    except (OSError, imaplib.IMAP4.error) as err:
+    except (OSError, imaplib.IMAP4.error, Overlong, *UNREADABLE) as err:
+        # the last two: a greeting or a CAPABILITY imaplib cannot read
         raise Unreachable(f"{where}: {said(err)}") from None
 
 
@@ -454,8 +483,9 @@ def message_of(uid, data):
             body = ESCAPED.sub(rb"\1", quoted_body.group(1))
         if body is None:
             continue
+        flags = FLAGS.search(words)
         return Message(uid, body,
-                       tuple(f.decode("ascii", "replace") for f in imaplib.ParseFlags(words)),
+                       tuple(flags.group(1).decode("ascii", "replace").split()) if flags else (),
                        date_of(words))
     if seen:
         raise MessageRefused(uid, "the server sent the message without its body")
@@ -498,8 +528,8 @@ class Session:
 
         An answer the server sent that cannot be read (UNREADABLE, raised by imaplib or by
         a parser of ours inside the block) is `unreadable`'s, by its kind alone.
-        A literal over the bound (`Overlong`) is `overlong`'s, and the session is lost: the
-        literal is still on its way."""
+        An answer over a bound (`Overlong`) is `overlong`'s, and the session is lost: the
+        rest of it is still on its way."""
         def kept(err):
             # ⛔ looked for in the words as they came: `said` folds spaces and cuts them
             return ECHOED if any(h and h in raw(err) for h in hidden) else said(err)
@@ -543,7 +573,8 @@ class Session:
         blob = f"\x00{user}\x00{secret}"
         hidden = (secret, quoted(secret)[1:-1], base64.b64encode(blob.encode()).decode())
         what = "AUTHENTICATE PLAIN" if plain else "LOGIN"
-        coded = re.compile(rf"^{re.escape(what)}: \[([^\]\s]+)")
+        # closed by its bracket: a colour's escape sequence opens one too, and is no code
+        coded = re.compile(rf"^{re.escape(what)}: \[([^\]\s]+)[^\]]*\]")
 
         def refused(words):
             if self._client.completion == "BAD":
@@ -715,7 +746,8 @@ class Session:
         """
         try:
             if not self._lost:
-                with contextlib.suppress(Failure, OSError, imaplib.IMAP4.error):
+                with contextlib.suppress(Failure, OSError, imaplib.IMAP4.error, Overlong,
+                                         *UNREADABLE):
                     self._client.logout()
         finally:
             with contextlib.suppress(OSError):

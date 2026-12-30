@@ -23,16 +23,17 @@ anything yet; it would have gone FAIL on the first ordinary deletion.
 second name for one inode and writes no row, and the specification says that is not an
 unaccounted write.
 
-⛔ KEY ON THE BASE NAME, NEVER ON THE UID (`0100`). A UID names a message only inside its
+⛔ KEY ON THE BASE NAME, NEVER ON THE UID. A UID names a message only inside its
 folder, and only while Dovecot keeps the numbering it gave; the
 file's base name is the same in every folder and under every numbering, and is the name
-of each of its hardlinks. Which folder a row's UID counts in is still the row's own
-state, never something to guess from the UID.
+of each of its hardlinks. Which folder a row's file is in is the row's own state, never
+something to guess.
 
 ⛔ SELECT ON WHAT THE PRODUCT WROTE, NEVER ON A STORED HEADER. A count of
 this machine's own notices by a prefix match on the stored subject read 9 of 10 and
-gave no sign it had missed one: the tenth's subject is stored as an encoded word, which
-is what the product writes whenever the quoted subject is not ASCII.
+gave no sign it had missed one: the tenth's subject was stored as an encoded word, which
+is what the product writes whenever the quoted subject is not ASCII. Subjects are decoded
+now, all but the words that cannot be, and any sender can write our prefix.
 """
 
 import os
@@ -70,38 +71,32 @@ DELIVERIES = """
 """
 MAILBOXES = "SELECT mailbox_id, account FROM mailbox_receives WHERE domain = %s ORDER BY mailbox_id"
 # Where the pass has read each archive folder to, the numbering that UID is of
-# and the file it named (`0100`).
+# and the file it named.
 CURSORS = """
     SELECT c.mailbox, c.last_uid, c.uidvalidity, c.last_base
       FROM pass_cursor c JOIN domain d ON d.id = c.domain_id
      WHERE d.label = %s
 """
 # The window's lookups: only the messages its names point at, by base name, which is the
-# ledger's unique index (`0100`): one lookup per name, never every row of the domain.
+# ledger's unique index: one lookup per name, never every row of the domain.
 MESSAGES_BY_BASE = """
     SELECT m.id, m.archive_base FROM message m
      WHERE m.domain_id = (SELECT id FROM domain WHERE label = %s) AND m.archive_base = ANY(%s)
 """
 DELIVERIES_OF = "SELECT message_id, mailbox_id FROM delivery WHERE message_id = ANY(%s)"
 
-# --- the numbering the cursor's UID belongs to (`0100`) ---------------------------------
+# --- the numbering the cursor's UID belongs to ---------------------------------
 #
 # ⛔ A MESSAGE IS ITS FILE'S BASE NAME; A UID IS ONLY WHERE THE PASS HAS READ TO. The base name
-# (Dovecot's storage id) never changes and is the name of every hardlink (`0100`); a UID names
+# (Dovecot's storage id) never changes and is the name of every hardlink; a UID names
 # one file only while the folder's uidlist is the one it was given by. So before a tick
 # lists a folder above its cursor it asks whether the cursor still means what it did: the
 # folder's UIDVALIDITY is the one its row keeps (both index trees lost: a new one, numbered
 # from 1), and the UID at the cursor is still there and names the file the cursor was moved
 # to (the uidlist alone lost: every file numbered again above the old numbers under the same
 # UIDVALIDITY; an older uidlist put back: the same numbers on other files). A folder that
-# fails is CHANGED, and the tick gives its rows their new UIDs by base name and records
-# whatever file has no row (`fanout/pass_.py`'s `reconcile`); nothing stops.
-#
-# ⛔ A ROW WITH NO BASE NAME YET IS NAMED BY ITS UID, AND ONLY UNDER THE NUMBERING IT WAS GIVEN.
-# Rows the previous release wrote are UNNAMED until their folder's first tick under this one
-# lists the folder and names them, which is right only while two facts hold. A folder
-# renumbered before its rows were named has no exact way to them: it stops, and says the way
-# back.
+# fails is CHANGED, and the tick records whatever file of it has no row and moves the cursor
+# to the newest file (`fanout/pass_.py`'s `reconcile`); no row changes, and nothing stops.
 
 NUMBERING = ("SELECT uidvalidity, last_uid, last_base FROM pass_cursor "
              "WHERE domain_id = %s AND mailbox = %s")
@@ -109,87 +104,43 @@ ADOPT = ("UPDATE pass_cursor SET uidvalidity = %s "
          "WHERE domain_id = %s AND mailbox = %s AND uidvalidity IS NULL")
 ADOPT_BASE = ("UPDATE pass_cursor SET last_base = %s "
               "WHERE domain_id = %s AND mailbox = %s AND last_base IS NULL")
-# the cursor's file once the folder's rows are named: the previous release, run again by the
-# upgrade's way back, moved `last_uid` and left this release's `last_base` behind it
-NAMED_AT = "UPDATE pass_cursor SET last_base = %s WHERE domain_id = %s AND mailbox = %s"
-# the UID the row of the cursor's last file was given, to ask whether it still names that file
-UID_OF = "SELECT archive_uid FROM message WHERE domain_id = %s AND archive_base = %s"
-# the folder's rows still named by their UID alone (migration 0012's `message_unnamed_idx`)
-UNNAMED = """
-    SELECT 1 FROM message WHERE domain_id = %s AND (state = 'delivered') = %s
-       AND archive_uid IS NOT NULL AND archive_base IS NULL LIMIT 1
-"""
-NAME_BY_UID = """
-    UPDATE message m SET archive_base = k.base
-      FROM unnest(%s::bigint[], %s::text[]) AS k (uid, base)
-     WHERE m.domain_id = %s AND (m.state = 'delivered') = %s
-       AND m.archive_uid = k.uid AND m.archive_base IS NULL
-"""
-# a row whose UID names no file under a numbering that holds: its file was expunged by hand
-NO_FILE = """
-    UPDATE message SET archive_uid = NULL WHERE domain_id = %s AND (state = 'delivered') = %s
-       AND archive_uid IS NOT NULL AND archive_base IS NULL
-"""
-# A changed numbering: every UID of the folder goes first (the unique index), then
-# each row takes the UID its file has now; a row whose file is gone keeps none.
-UNNUMBER = ("UPDATE message SET archive_uid = NULL "
-            "WHERE domain_id = %s AND archive_uid IS NOT NULL AND (state = 'delivered') = %s")
-NUMBER_BY_BASE = """
-    UPDATE message m SET archive_uid = k.uid
-      FROM unnest(%s::bigint[], %s::text[]) AS k (uid, base)
-     WHERE m.domain_id = %s AND (m.state = 'delivered') = %s AND m.archive_base = k.base
-"""
 ROWLESS = """
     SELECT k.uid FROM unnest(%s::bigint[], %s::text[]) AS k (uid, base)
      WHERE NOT EXISTS (SELECT 1 FROM message m WHERE m.domain_id = %s AND m.archive_base = k.base)
      ORDER BY k.uid
 """
-WITHOUT_FILE = """
-    SELECT count(*) FROM message WHERE domain_id = %s AND (state = 'delivered') = %s
-       AND archive_base IS NOT NULL AND archive_uid IS NULL
-"""
-# the previous release's way back, which a folder renumbered before its rows were named needs
-PREVIOUS_RENUMBER = f"runuser -u {store.MAIL_USER} -- /opt/maildivvy/bin/maildivvy-pass"
 
-KEPT, UNNAMED_ROWS, CHANGED = "kept", "unnamed", "changed"
+KEPT, CHANGED = "kept", "changed"
 
 
 class Numbering(NamedTuple):
-    """What a folder's cursor means now: `state` KEPT, UNNAMED_ROWS (the numbering holds and
-    rows wait for their names) or CHANGED; Dovecot's UIDVALIDITY and the base name at the
-    cursor's UID (None: no such UID, or no cursor yet)."""
+    """What a folder's cursor means now: `state` KEPT or CHANGED, and Dovecot's UIDVALIDITY
+    (None: no cursor yet, or no folder)."""
 
     state: str
     uidvalidity: int | None
-    base: str | None
 
 
-class Renumbered(Exception):
-    """A folder numbered again before the rows of the previous release were named."""
-
-    def __init__(self, label, folder, why):
-        self.label, self.folder = label, folder
-        super().__init__(
-            f"{label} {folder}: {why}, before its rows had their archive names, so no row can "
-            "be told its file: nothing is recorded or linked from it. Go back to the previous "
-            "release (the upgrade's way back), run its "
-            f"`{PREVIOUS_RENUMBER} --only {label} --folder {folder} --renumber`, and upgrade again")
-
-
-def uidvalidity(label, folder):
-    """The archive folder's UIDVALIDITY as Dovecot reads it now; None for a folder that
-    is not there (a quarantine nothing was withheld into yet)."""
+def status(label, folder, *fields):
+    """The archive folder's `fields` as Dovecot reads them now, each a number; None for a
+    folder that is not there (a quarantine nothing was withheld into yet)."""
     try:
-        status = doveadm.mailbox_status(f"{store.ARCHIVE}@{label}", folder, "uidvalidity")
+        answer = doveadm.mailbox_status(f"{store.ARCHIVE}@{label}", folder, *fields)
     except doveadm.DoveadmError as err:
         if err.returncode == doveadm.EX_NOUSER:
             return None
         raise
     try:
-        return int(status["uidvalidity"])
+        return tuple(int(answer[field]) for field in fields)
     except (KeyError, TypeError, ValueError):
-        raise doveadm.DoveadmError(f"{store.ARCHIVE}@{label} {folder}: no UIDVALIDITY in "
-                                   f"{status!r}") from None
+        raise doveadm.DoveadmError(f"{store.ARCHIVE}@{label} {folder}: no "
+                                   f"{' or '.join(fields)} in {answer!r}") from None
+
+
+def uidvalidity(label, folder):
+    """The archive folder's UIDVALIDITY as Dovecot reads it now; None for no such folder."""
+    found = status(label, folder, "uidvalidity")
+    return found[0] if found else None
 
 
 def storage_at(label, folder, uid):
@@ -215,50 +166,34 @@ def storage_at(label, folder, uid):
 
 
 def numbering(cur, domain_id, label, folder):
-    """The folder's `Numbering`, its cursor row locked by the caller; raises `Renumbered`
-    for a folder numbered again while rows of it still wait for their names.
+    """The folder's `Numbering`, its cursor row locked by the caller.
 
     A row keeping no UIDVALIDITY takes Dovecot's, and one keeping no base name the one at
-    its UID, as the first tick after the upgrade does. A row or a folder that is not there
-    has nothing to protect.
+    its UID. A row or a folder that is not there has nothing to protect.
     """
     cur.execute(NUMBERING, (domain_id, folder))
     row = cur.fetchone()
     if row is None:
-        return Numbering(KEPT, None, None)
-    kept, last_uid, last_base = row
+        return Numbering(KEPT, None)
     now = uidvalidity(label, folder)
     if now is None:
-        return Numbering(KEPT, None, None)
+        return Numbering(KEPT, None)
+    at = storage_at(label, folder, row[1]) if row[1] else None
+    return judged(cur, domain_id, folder, row, now, at)
+
+
+def judged(cur, domain_id, folder, row, now, at):
+    """The `Numbering` of a folder that is there, from its cursor's `NUMBERING` row,
+    Dovecot's UIDVALIDITY `now` and the base name `at` the cursor's UID (None: no such UID)."""
+    kept, last_uid, last_base = row
     if kept is None:
         cur.execute(ADOPT, (now, domain_id, folder))
         kept = now
-    at = storage_at(label, folder, last_uid) if last_uid else None
-    holds = int(kept) == now and (not last_uid or at is not None)
-    cur.execute(UNNAMED, (domain_id, folder == INBOX))
-    if cur.fetchone() is not None:
-        if holds and last_base is not None and at != last_base:
-            # The cursor moved without its base name (the previous release ran again after
-            # this one), or an older uidlist was put back: either way the file this release
-            # last read must still have the UID its row keeps.
-            cur.execute(UID_OF, (domain_id, last_base))
-            found = cur.fetchone()
-            holds = (found is not None and found[0] is not None
-                     and storage_at(label, folder, found[0]) == last_base)
-            if not holds:
-                raise Renumbered(label, folder, f"the archive's UID {int(last_uid)}, the "
-                                                "cursor's, names another file than its rows say")
-        if not holds:
-            raise Renumbered(label, folder, (
-                f"the archive's UIDVALIDITY is {now}, the ledger's UIDs are {int(kept)}'s"
-                if int(kept) != now else
-                f"the archive holds no UID {int(last_uid)}, the cursor's, any more"))
-        return Numbering(UNNAMED_ROWS, now, at)
-    if not holds or (last_base is not None and at != last_base):
-        return Numbering(CHANGED, now, at)
+    if int(kept) != now or (last_uid and at is None) or (last_base is not None and at != last_base):
+        return Numbering(CHANGED, now)
     if last_base is None and at is not None:
         cur.execute(ADOPT_BASE, (at, domain_id, folder))
-    return Numbering(KEPT, now, at)
+    return Numbering(KEPT, now)
 
 
 def folder_records(label, folder):
@@ -267,36 +202,10 @@ def folder_records(label, folder):
     return sorted((int(r["uid"]), r["storageid"]) for r in records if r.get("storageid"))
 
 
-def name_rows(cur, domain_id, label, folder, found):
-    """Give the folder's unnamed rows their base names, by the UIDs they were given under a
-    numbering that still holds (`found` UNNAMED_ROWS); returns (named, without a file).
-
-    A row whose UID names no file is a message expunged by hand: its UID is cleared, as a
-    renumbering clears a row with no file, and it stays without a name.
-    """
-    listed = folder_records(label, folder)
-    inbox = folder == INBOX
-    cur.execute(NAME_BY_UID, ([uid for uid, _ in listed], [base for _, base in listed],
-                              domain_id, inbox))
-    named = cur.rowcount
-    cur.execute(NO_FILE, (domain_id, inbox))
-    gone = cur.rowcount
-    cur.execute(NAMED_AT, (found.base, domain_id, folder))
-    return named, gone
-
-
-def renumber_rows(cur, domain_id, folder, listed):
-    """Each of the folder's rows given the UID its file has now, by base name; returns
-    (the UIDs of `listed` whose file no row names, how many of the folder's rows have no
-    file). `listed` is `folder_records`' answer."""
-    inbox = folder == INBOX
-    uids, bases = [uid for uid, _ in listed], [base for _, base in listed]
-    cur.execute(UNNUMBER, (domain_id, inbox))
-    cur.execute(NUMBER_BY_BASE, (uids, bases, domain_id, inbox))
-    cur.execute(ROWLESS, (uids, bases, domain_id))
-    rowless = [int(uid) for uid, in cur.fetchall()]
-    cur.execute(WITHOUT_FILE, (domain_id, inbox))
-    return rowless, int(cur.fetchone()[0])
+def rowless(cur, domain_id, listed):
+    """The UIDs of `listed` (`folder_records`' answer) whose file no row names."""
+    cur.execute(ROWLESS, ([uid for uid, _ in listed], [base for _, base in listed], domain_id))
+    return [int(uid) for uid, in cur.fetchall()]
 
 
 class Finding(NamedTuple):
@@ -319,17 +228,16 @@ class Finding(NamedTuple):
 
 
 def folder_of(state):
-    """The archive folder a message row's UID counts in: its own state, never its UID.
+    """The archive folder a received message's file is in: its row's own state.
 
-    A withheld message's number is the quarantine folder's, and a RELEASED message is a
-    withheld message whose state changed - its file never moved, so its number still
-    counts there. Only a `delivered` message's counts in INBOX.
+    A RELEASED message is a withheld one whose state changed: its file never moved, so it is
+    in the quarantine still. Only a `delivered` message's is in INBOX.
     """
     return INBOX if state == "delivered" else store.QUARANTINE
 
 
 def by_base(rows):
-    """`base name -> message id` from rows of (id, archive_base) (`0100`)."""
+    """`base name -> message id` from rows of (id, archive_base)."""
     return {base: message_id for message_id, base in rows}
 
 
@@ -361,12 +269,20 @@ def unaccounted(archive_by_inode, mailboxes, deliveries, domain, root=store.STOR
     return findings
 
 
-def unaccounted_in(archive_by_inode, mailbox_id, account, has_row, domain, root=store.STORE_ROOT):
+def unaccounted_in(archive_by_inode, mailbox_id, account, has_row, domain, root=store.STORE_ROOT,
+                   archived=frozenset(), copied=None):
     """`unaccounted` over one mailbox, `has_row(message id)` saying whether the ledger
-    holds that message's row for it: the daily pass reads one mailbox's rows at a time."""
+    holds that message's row for it: the daily pass reads one mailbox's rows at a time.
+
+    `copied`, a set, is given the base names of `archived` this mailbox holds as a file of
+    its own: a name the fan-out makes is the archive's file, so one that is not
+    was put back without its hard link."""
     findings, seen = [], set()
     for path in store.mailbox_files(store.home(domain, account, root)):
-        message_id = archive_by_inode.get(inode_of(path))
+        inode = inode_of(path)
+        message_id = archive_by_inode.get(inode)
+        if message_id is None and inode is not None and store.base_name(path) in archived:
+            copied.add(store.base_name(path))
         if message_id is None or message_id in seen:
             continue  # the person's own file, or a second name for one inode
         seen.add(message_id)
@@ -379,13 +295,13 @@ def archive_listing(domain, root=store.STORE_ROOT):
     """`{folder: {base name: inode}}` of the archive's folders, from their directories; a
     folder that does not exist holds nothing and is left out.
 
-    ⛔ A LISTING, AND NO `doveadm`, SINCE THE ROWS CARRY THE BASE NAME (`0100`). Only the
+    ⛔ A LISTING, AND NO `doveadm`, SINCE THE ROWS CARRY THE BASE NAME. Only the
     directories' entries are read, for their names and inode numbers: no file is opened,
     nothing is picked to link, and a file still being written is in `tmp/`,
     which is not read. A name renamed from `new/` to `cur/` while this reads may be read
-    twice, which one base holds once, or not at all, which the next run reads. Taken once
-    and read twice by the daily pass: for the inodes the ledger has a row for, and for
-    the files it has none for (`under_cursor`).
+    twice (`store.PARTS`), which one base holds once. Taken once and read twice by the
+    daily pass: for the inodes the ledger has a row for, and for the files it has none for
+    (`under_cursor`).
     """
     listing = {}
     for folder in FOLDERS:
@@ -437,10 +353,10 @@ def archive_inodes(domain, bases, root=store.STORE_ROOT, listing=None):
 # name a whole archive whose domain was deleted in between, its rows first and its files
 # after.
 #
-# ⛔ NEVER WHILE THE CURSOR MEANS SOMETHING ELSE (`0100`). A folder whose numbering
-# changed is given its new numbers by the pass's next tick; until then "above the cursor"
+# ⛔ NEVER WHILE THE CURSOR MEANS SOMETHING ELSE. A folder whose numbering
+# changed has its cursor set right by the pass's next tick; until then "above the cursor"
 # is not what it was, and the folder is named apart and not counted. So is a folder whose
-# cursor has no base name yet: its rows are named by the pass's first tick of it.
+# cursor has no base name yet.
 
 # How many UIDs one folder's finding names; the count says how many there are.
 NAMED = 10
@@ -563,7 +479,7 @@ def archive_bases(domain, inodes, root=store.STORE_ROOT):
     """`inode -> base name` for each of `inodes` the archive holds a file for.
 
     The archive's directories are listed for their names and inode numbers alone; which
-    message a name is comes from its base name, which the row carries (`0100`), never
+    message a name is comes from its base name, which the row carries, never
     from Dovecot's numbering.
     """
     found = {}

@@ -76,6 +76,15 @@ def test_the_answer_is_read_as_json_with_newlines_kept_inside_a_field(fake):
         {"uid": "7", "hdr.x-note": "first\n uid: 999999\nuid: 888"}]
 
 
+@pytest.mark.parametrize("value", ["-A", "-uarchive@example", "<sent-1@example.org>"])
+def test_a_header_searched_for_is_never_read_as_an_option(fake, value):
+    """A Message-ID is its sender's text, and doveadm reads options after its arguments too
+    (measured on 2.4.2: `Missing parameter for search key`, and the message had no name)."""
+    fake.answer({"out": '[{"messages":"0"}]'}, {"out": "[]"})
+    assert doveadm.fetch("ivan@example", "Sent", ["uid"], "header", "message-id", value) == []
+    assert fake.calls[1][5:] == ["--", "uid", "mailbox", "Sent", "header", "message-id", value]
+
+
 @pytest.mark.parametrize("field", ["hdr.From", "UID", "hdr.message-id uid", ""])
 def test_a_field_not_lowercase_or_not_one_word_is_refused_before_running(fake, field):
     with pytest.raises(ValueError):
@@ -333,6 +342,62 @@ def test_a_single_uid_still_cut_raises_after_a_few_runs_and_not_one_per_uid(monk
     with pytest.raises(doveadm.Cut):
         doveadm.fetch("archive@example", "INBOX", ["uid", "storageid"], "uid", "1:*")
     assert doveadm_.fetched[-1] == "1" and len(doveadm_.fetched) <= 20, doveadm_.fetched
+
+
+EDGE = 7                                  # the UID whose own headers cut every answer it is in
+EDGE_SUBJECT = "x" * 8070 + '"'           # as measured: the quote on the 8192-byte buffer's edge
+
+
+def one_cut_alone(monkeypatch, tmp_path, uids=range(1, 10), at=EDGE):
+    """Dovecot 2.4.2 on a folder with one message whose own headers are cut however they are
+    asked for (measured 2026-12-21); its UID and storage id alone, in which nothing is
+    escaped, read whole. The message's file is under `tmp_path`, as the store holds it."""
+    fetched = []
+
+    def run(verb, login, *args, **kwargs):
+        if verb == ("mailbox", "status"):
+            return [{"messages": str(len(uids)), "uidnext": str(max(uids) + 1)}]
+        fields, uid_set = args[0].split(), args[4]
+        fetched.append((args[0], uid_set))
+        wanted = set(Cutting.matching(type("Of", (), {"uids": sorted(uids)}), uid_set))
+        if at in wanted and any(field.startswith("hdr.") for field in fields):
+            raise doveadm.Cut("doveadm fetch printed no JSON (8191 bytes): Unterminated string")
+        whole = {"hdr.subject": "whole", "hdr.x-mark": "no"}
+        return [{f: {"uid": str(uid), "storageid": f"b{uid}"}.get(f, whole.get(f, "")) for f in fields}
+                for uid in sorted(wanted)]
+
+    monkeypatch.setattr(doveadm, "run", run)
+    inbox = store.maildir(store.home("example", "archive", tmp_path))
+    (inbox / "cur").mkdir(parents=True)
+    (inbox / "cur" / f"b{at}:2,S").write_bytes(
+        b"X-Mark: no\r\nSubject: " + EDGE_SUBJECT.encode() + b"\r\nFrom: a@example.org,\r\n"
+        b" b@example.org\r\nx-mark : yes\r\n\r\nSubject: the body's\r\n")
+    return fetched
+
+
+def test_one_message_cut_however_it_is_asked_is_read_from_its_own_file(monkeypatch, tmp_path):
+    """Any sender can make one: about 8 KB of a header with a quote at its end."""
+    fetched = one_cut_alone(monkeypatch, tmp_path)
+    fields = ["uid", "storageid", "hdr.subject", "hdr.from", "hdr.x-mark", "hdr.date"]
+    records = doveadm.fetch("archive@example", "INBOX", fields, "uid", "1:*", root=tmp_path)
+    assert [int(r["uid"]) for r in records] == list(range(1, 10))
+    assert records[0]["hdr.subject"] == "whole"  # the control: the others are doveadm's own
+    # as doveadm hands a header back: folded lines and later occurrences inside the string
+    assert records[EDGE - 1] == {
+        "uid": str(EDGE), "storageid": f"b{EDGE}", "hdr.subject": EDGE_SUBJECT,
+        "hdr.from": "a@example.org,\n b@example.org", "hdr.x-mark": "no\nyes", "hdr.date": ""}
+    assert len(fetched) < 20, fetched
+
+
+def test_a_lone_cut_answer_no_file_can_stand_in_for_still_raises(monkeypatch, tmp_path):
+    one_cut_alone(monkeypatch, tmp_path)
+    with pytest.raises(doveadm.Cut):  # `text` is no header of the file's
+        doveadm.fetch("archive@example", "INBOX", ["uid", "hdr.subject", "text"], "uid", str(EDGE),
+                      root=tmp_path)
+    (store.maildir(store.home("example", "archive", tmp_path)) / "cur" / f"b{EDGE}:2,S").unlink()
+    with pytest.raises(DoveadmError, match="has no file"):
+        doveadm.fetch("archive@example", "INBOX", ["uid", "hdr.subject"], "uid", str(EDGE),
+                      root=tmp_path)
 
 
 def test_a_cut_answer_to_a_search_that_is_not_by_uid_raises_without_fetching_again(monkeypatch):

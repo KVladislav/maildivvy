@@ -13,10 +13,12 @@ import importlib.util
 import ipaddress
 import json
 import random
+import re
 import ssl
 import subprocess
 from pathlib import Path
 
+import hostile_corpus
 import pytest
 
 from maildivvy.health import system
@@ -95,11 +97,98 @@ def test_each_jails_backend_is_read_from_the_running_daemon_not_the_file():
     assert ban.backends(DUMP) == {"sshd": "systemd", "postfix": "systemd", "dovecot": "polling"}
 
 
-def test_fail2ban_regex_is_read_for_its_matched_count_and_nothing_else():
-    out = "Running tests\n=============\n\nLines: 1 lines, 0 ignored, 1 matched, 0 missed\n"
-    assert ban.regex_matched(out) == 1
-    with pytest.raises(ban.ProofError):
-        ban.regex_matched("ERROR: No failure-regex is present")
+# fail2ban 1.1.0's `<HOST>` (server/failregex.py), its IPv6 a little looser
+F2B_HOST = r"(?:\[?(?:(?:::f{4,6}:)?(?P<ip4>(?:\d{1,3}\.){3}\d{1,3})|(?P<ip6>[0-9a-fA-F:]+:[0-9a-fA-F:]*))\]?|(?P<dns>[\w\-.^_]*\w))"
+SOURCE, NAMED = "192.0.2.5", hostile_corpus.NAMED
+
+
+def failure_line(name, method="PLAIN", source=SOURCE):
+    """Dovecot 2.4.2's line for a failed login, after fail2ban's own prefix."""
+    return ("Login aborted: Connection closed (auth failed, 1 attempts in 2 secs) (auth_failed): "
+            f"user=<{name}>, method={method}, rip={source}, lip=192.0.2.1, TLS, session=<abc/d+e>")
+
+
+def the_filter():
+    """The role's own expression, as fail2ban searches a line for it."""
+    written = (ROOT / "ansible" / "roles" / "ban" / "files" / "dovecot.local").read_text()
+    ours, = re.findall(r"^            (\^Login aborted: .*)$", written, re.MULTILINE)
+    return re.compile(ours.replace("<HOST>", F2B_HOST), re.MULTILINE)
+
+
+def test_the_dovecot_filter_takes_the_address_from_the_server_never_from_the_login_name():
+    """The filter's own expression, as fail2ban searches it: five such failures banned the
+    address the name held, and counted nothing against the caller (measured on 0.5.0)."""
+    ours = the_filter()
+    assert ours.search(failure_line("nobody@example.org"))["ip4"] == SOURCE
+    assert ours.search(failure_line("nobody", source="2001:db8::7"))["ip6"] == "2001:db8::7"
+    for why, name in hostile_corpus.LOGINS.items():
+        # a line of the journal holds no control character of the name's
+        found = ours.search(failure_line("".join("?" if ord(c) < 32 else c for c in name)))
+        assert found and found["ip4"] == SOURCE, why
+    # the method's name is the client's too, in capitals
+    assert ours.search(failure_line("a", f"PLAIN, RIP={NAMED}, X"))["ip4"] == SOURCE
+    # the control: a login, and a session that sent none
+    for line in (failure_line("a").replace("Login aborted: Connection closed (auth failed, 1 attempts in 2 secs) "
+                                           "(auth_failed)", "Login"),
+                 failure_line("").replace("auth failed, 1 attempts", "no auth attempts")):
+        assert ours.search(line) is None, line
+
+
+RESET = "Connection closed: read(size=380) failed: Connection reset by peer"
+# put together from Dovecot's source and OpenSSL's words for an alert it has no name for, which
+# a client may send after its password; not seen on a server
+ALERT = ("Connection closed: SSL_read failed: error:0A0004B0:SSL routines::reason(1200):"
+         "SSL alert number 200")
+
+
+@pytest.mark.parametrize("end, counted", [
+    # as Dovecot 2.4.2 wrote them for one wrong password and one thing more
+    (f"{RESET} (auth failed, 1 attempts in 6 secs) (auth_failed)", True),
+    ("Connection closed (tried to use unsupported auth mechanism, 2 attempts in 10 secs) (invalid_mech)", True),
+    ("Logged out (tried to use unsupported auth mechanism, 12 attempts in 17 secs) (invalid_mech)", True),
+    ("Connection closed (client didn't finish SASL auth, 2 attempts in 6 secs) (auth_waiting_client)", True),
+    (f"{RESET} (client didn't finish SASL auth, 2 attempts in 6 secs) (auth_waiting_client)", True),
+    (f"{RESET} (auth aborted by client, 2 attempts in 4 secs) (auth_aborted_by_client)", True),
+    (f"{ALERT} (auth failed, 1 attempts in 3 secs) (auth_failed)", True),
+    (f"{ALERT} (tried to use unsupported auth mechanism, 2 attempts in 3 secs) (invalid_mech)", True),
+    # the control: the same with no password before it, and a session that sent nothing
+    (f"{ALERT} (no auth attempts in 0 secs) (no_auth_attempts)", False),
+    ("Connection closed (tried to use unsupported auth mechanism, 1 attempts in 0 secs) (invalid_mech)", False),
+    ("Connection closed (client didn't finish SASL auth, 1 attempts in 6 secs) (auth_waiting_client)", False),
+    (f"{RESET} (no auth attempts in 0 secs) (no_auth_attempts)", False),
+])
+def test_a_failed_login_is_counted_however_its_client_ends_the_connection(end, counted):
+    """The line is worded by the connection's last event. A guesser who reset it, or sent one
+    more command, was never counted: 104 guesses in 69 s matched nothing."""
+    for name in ("nobody@example.org", f"a>, rip={NAMED}, x=<"):
+        line = failure_line(name).replace(
+            "Connection closed (auth failed, 1 attempts in 2 secs) (auth_failed)", end)
+        assert end in line
+        found = the_filter().search(line)
+        assert (found and found["ip4"]) == (SOURCE if counted else None)
+
+
+@pytest.mark.parametrize("read, why", [
+    ([[SOURCE], [SOURCE], [SOURCE], [SOURCE], []], None),
+    ([[SOURCE], [ban.DECOY], [SOURCE], [SOURCE], []], "read 203.0.113.1, not 192.0.2.5 once"),
+    ([[SOURCE], [SOURCE], [], [SOURCE], []], "read no address"),
+    ([[SOURCE], [SOURCE], [SOURCE], [], []], "read no address"),
+    ([[SOURCE], [SOURCE], [SOURCE], [SOURCE], [SOURCE]], "matched a line that is not a failure"),
+])
+def test_the_proof_holds_the_filter_to_the_failures_own_source(monkeypatch, read, why):
+    jail = next(jail for jail in ban.JAILS if jail.name == "dovecot")
+    lines = [f"dovecot: {needle('m')}, rip={SOURCE}," for needle in jail.failures] + [jail.control("m")]
+    answers = dict(zip(lines, read, strict=True))
+    monkeypatch.setattr(ban, "journal", lambda unit, since: lines)
+    monkeypatch.setattr(ban, "regex", lambda line, filter_: answers[line])
+    monkeypatch.setattr(ban.time, "sleep", lambda seconds: None)
+    jail.provoke = lambda marker, source: None
+    try:
+        found, problems = ban.prove_filter(jail, "m", SOURCE, 0)
+    finally:
+        jail.provoke = ban.imap_failures
+    assert ban.hostile_name("m") in lines[1] and list(found["failures"].values()) == read[:4]
+    assert (problems == []) if why is None else (len(problems) == 1 and why in problems[0]), problems
 
 
 def test_the_ban_is_counted_in_the_jails_set_and_needs_a_reject_rule_on_it():

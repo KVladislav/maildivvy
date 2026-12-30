@@ -11,16 +11,24 @@ The same filter runs against the real scanners and the real agent on the test VM
 
 import email
 import email.policy
+import hashlib
 import io
 import json
 import os
+import signal
 import stat
+import subprocess
+import sys
 import textwrap
+import time
+import tracemalloc
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
 from maildivvy.deliver import filter as deliver, marks, report
+from maildivvy.fetch import runner
 from maildivvy.lib import retrieval, scan, store
 
 DOMAIN = "example"
@@ -30,6 +38,7 @@ ARCHIVE = f"{store.ARCHIVE}@{DOMAIN}"
 AGENT_ARGS = ["-e", "-o", "mail_plugins/acl=no", "-d", ARCHIVE]
 WITHHELD_FIELD = f"hdr.{report.WITHHELD_HEADER.lower()}"
 
+SRC = Path(deliver.__file__).parents[2]
 PLAIN = (b"From: Someone <someone@example.org>\r\n"
          b"To: archive@example\r\n"
          b"Subject: an ordinary message\r\n"
@@ -100,7 +109,7 @@ def filter_run(tmp_path, monkeypatch):
 
         monkeypatch.setattr(deliver.doveadm, "create_folder", create_folder)
 
-        def fetch(login, mailbox, fields, *search):
+        def fetch(login, mailbox, fields, *search, root=None):
             assert (login, mailbox) == (ARCHIVE, store.QUARANTINE), (login, mailbox)
             return [{"uid": str(uid), WITHHELD_FIELD: held}
                     for uid, held in enumerate(quarantine, 1)]
@@ -353,6 +362,32 @@ def test_a_retried_withheld_message_is_not_stored_in_the_quarantine_twice(filter
     assert len(other.calls) == 2 and other.argv(0)[-1] == store.QUARANTINE
 
 
+def test_one_held_message_dovecot_cuts_on_its_own_does_not_refuse_the_ones_after_it(
+        monkeypatch, tmp_path):
+    """A sender's own copies of the withheld header are read with ours, so one message in the
+    quarantine can hold 8 KB of it with a quote on Dovecot's buffer edge: its answer is cut
+    however it is asked for, and every message withheld after it was refused."""
+    ours, held = "a" * 32, "b" * 32
+
+    def run(verb, login, *args, **kwargs):
+        if verb == ("mailbox", "status"):
+            return [{"messages": "2", "uidnext": "3"}]
+        fields, uid_set = args[0].split(), args[4]
+        wanted = {"1:*": (1, 2), "1:2": (1, 2), "1": (1,), "2": (2,)}[uid_set]
+        if 1 in wanted and WITHHELD_FIELD in fields:
+            raise deliver.doveadm.Cut("doveadm fetch printed no JSON (8191 bytes)")
+        return [{"uid": str(uid), "storageid": f"b{uid}", WITHHELD_FIELD: held} for uid in wanted]
+
+    monkeypatch.setattr(deliver.doveadm, "run", run)
+    new = store.maildir(store.archive_home(DOMAIN, tmp_path), store.QUARANTINE) / "new"
+    new.mkdir(parents=True)
+    (new / "b1").write_bytes(f"X-Maildivvy-Withheld-Id: {ours}\n".encode()
+                             + b'X-Maildivvy-Withheld-Id: ' + b"x" * 8070 + b'"\n\nbody\n')
+    assert deliver.already_withheld(ARCHIVE, ours, root=tmp_path) is True
+    assert deliver.already_withheld(ARCHIVE, held, root=tmp_path) is True
+    assert deliver.already_withheld(ARCHIVE, "c" * 32, root=tmp_path) is False
+
+
 def test_the_withheld_id_is_the_same_on_every_retrieval_of_one_message():
     """mpop adds a Received line of its own, with the time, to every retrieval; it and
     the provider's are not what identifies the message."""
@@ -366,9 +401,78 @@ def test_the_withheld_id_is_the_same_on_every_retrieval_of_one_message():
         != deliver.withheld_id_of(PLAIN)
 
 
+def test_the_withheld_id_takes_no_more_for_a_header_of_very_short_lines():
+    raw = b"a\n" * 500_000 + b"Received: by us\n\tat noon\nX-Last: x\n\nbody\n"
+    tracemalloc.start()
+    try:
+        found = deliver.withheld_id_of(raw)
+        assert tracemalloc.get_traced_memory()[1] < 4 * len(raw)
+    finally:
+        tracemalloc.stop()
+    # the id a copy already held was given: nothing but the Received field is left out
+    kept = raw.replace(b"Received: by us\n\tat noon\n", b"")
+    assert found == hashlib.sha256(kept).hexdigest()[:32]
+
+
 def test_a_refused_report_comes_back_as_the_agents_exit_code(filter_run):
     run = filter_run(virus=scan.Verdict(scan.INFECTED, "found"), agent_exit=77)
     assert run.code == 77 and len(run.calls) == 1  # it stopped at the message
+
+
+# --- the agent has the whole message, whatever becomes of the filter -----------------
+
+HANDING_ON = ("import sys; from maildivvy.deliver import filter as deliver; "
+              "deliver.run_lda(sys.argv[1], sys.argv[2], sys.stdin.buffer.read())")
+# Ends the filter that started it, waits until it is gone, then files what it was given
+OUTLIVES = textwrap.dedent("""\
+    #!{python}
+    import os, pathlib, sys, time
+    filter = os.getppid()
+    os.kill(filter, {signal:d})
+    while os.getppid() == filter:
+        time.sleep(0.01)
+    stored = pathlib.Path({stored!r})
+    stored.with_suffix(".tmp").write_bytes(sys.stdin.buffer.read())
+    stored.with_suffix(".tmp").rename(stored)
+    """)
+
+
+@pytest.mark.parametrize("ended", [signal.SIGKILL, signal.SIGTERM])
+def test_an_agent_that_outlives_the_filter_has_the_whole_message(tmp_path, ended):
+    """Down a pipe the filter's end was the message's end: the agent stored the 64 KiB the
+    pipe held as a whole message."""
+    agent, stored = tmp_path / "delivery-agent", tmp_path / "stored"
+    agent.write_text(OUTLIVES.format(python=sys.executable, signal=ended, stored=str(stored)))
+    agent.chmod(0o755)
+    body = PLAIN + b"QUJD\r\n" * 500_000
+    done = subprocess.run([sys.executable, "-c", HANDING_ON, str(agent), ARCHIVE], input=body,
+                          env={**os.environ, "PYTHONPATH": str(SRC)}, timeout=30)
+    assert done.returncode == -ended
+    until = time.monotonic() + 20
+    while not stored.exists() and time.monotonic() < until:
+        time.sleep(0.02)
+    assert len(stored.read_bytes()) == len(body) and stored.read_bytes() == body
+
+
+def no_room(name):
+    """A file that takes no byte."""
+    return os.open("/dev/full", os.O_RDWR)
+
+
+def no_file(name):
+    raise OSError(24, "Too many open files")
+
+
+@pytest.mark.parametrize("fails", [no_room, no_file])
+@pytest.mark.parametrize("store_down, code", [(None, 74), ("Dovecot did not answer", 73)])
+def test_a_message_that_cannot_be_written_for_the_agent_is_the_agents_own_temporary_failure(
+        filter_run, monkeypatch, capsys, fails, store_down, code):
+    """A refusal of this message, never the antivirus hold, and the store's hold only when the
+    probe says so."""
+    monkeypatch.setattr(deliver.os, "memfd_create", fails)
+    run = filter_run(store_down=store_down)
+    assert run.code == code and run.calls == [] and run.probed == [None]
+    assert "could not be written for it: OSError" in capsys.readouterr().err
 
 
 # --- the store, or this message -----------------------------------------------------
@@ -644,6 +748,15 @@ def test_run_by_hand_with_no_retrieval_behind_it_the_filter_files_as_before(filt
     assert run.code == 0 and len(run.calls) == 1
 
 
+@pytest.mark.parametrize("count, code", [(len(PLAIN), 0), (len(PLAIN) + 1, deliver.EX_IOERR),
+                                         (len(PLAIN) - 1, deliver.EX_IOERR)])
+def test_a_message_of_another_length_than_it_was_announced_with_is_neither_scanned_nor_stored(
+        filter_run, count, code):
+    run = filter_run("--bytes", str(count))
+    assert run.code == code
+    assert len(run.calls) == (code == 0) and bool(run.scanned) == (code == 0)
+
+
 # --- a fault of the filter's own -------------------------------------------------------
 
 
@@ -681,6 +794,99 @@ def test_a_fault_only_this_message_meets_is_its_own_and_the_store_is_not_blamed(
     assert run.code == deliver.EX_SOFTWARE and run.calls == []
     said = capsys.readouterr().err
     assert "KeyError" in said and deliver.STORE_SAID not in said
+
+
+@pytest.mark.parametrize("hangs_on, code", [
+    ((PLAIN,), deliver.EX_SOFTWARE),                     # this message alone: its own refusal
+    ((PLAIN, deliver.CANNED), deliver.EX_CANTCREAT),     # any message: the machine's hold
+])
+def test_a_filter_that_would_never_end_answers_within_its_bound(filter_run, monkeypatch, capsys,
+                                                                hangs_on, code):
+    """Killed at the end of the fetch's grace instead, it was a timeout counted against no
+    message, and the mailbox was asked for that same message at every run for good."""
+    monkeypatch.setattr(deliver, "FILTER_BOUND", 0.2)
+    monkeypatch.setattr(deliver, "CHECK_BOUND", 0.2)
+
+    def never(body):
+        while body in hangs_on:
+            time.sleep(0.01)
+
+    run = filter_run(scanning=never)
+    assert run.code == code and run.calls == []
+    assert "Overran: not done in 0.2 s" in capsys.readouterr().err
+
+
+def test_the_fetchs_grace_outlasts_the_filters_own_bounds():
+    assert runner.STOP_GRACE > deliver.FILTER_BOUND + deliver.CHECK_BOUND
+    assert deliver.FILTER_BOUND >= scan.CLAMD_BOUND + scan.RSPAMD_TIMEOUT + deliver.LDA_TIMEOUT
+    # two parses at their bound still leave the delivery agent most of its own
+    assert 2 * marks.PARSE_BOUND < deliver.LDA_TIMEOUT / 2
+
+
+def test_a_withheld_message_too_slow_to_read_is_still_reported_with_nothing_quoted(filter_run,
+                                                                                   monkeypatch):
+    monkeypatch.setattr(marks, "PARSE_BOUND", 0.2)
+    slow = PLAIN.replace(b"Content-Type: text/plain", b"Content-Type: text/plain" + b";" * 240_000)
+    run = filter_run(raw=slow, virus=scan.Verdict(scan.INFECTED, "Eicar FOUND"))
+    assert run.code == 0 and len(run.calls) == 2
+    held, report_body = run.bodies
+    assert header(report_body, report.WITHHELD_HEADER) == header(held, report.WITHHELD_HEADER)
+    assert "(an unreadable From header)" in report_body
+    assert "(an unreadable attachment name)" in report_body and "found malware" in report_body
+
+
+REPORTING = """
+import sys
+from maildivvy.deliver import filter as deliver, marks
+from maildivvy.lib import scan
+marks.PARSE_MEMORY = 16 * 1024 * 1024
+raw = sys.stdin.buffer.read()
+virus = scan.Verdict(scan.UNSCANNED, "over the limit")
+sys.stdout.buffer.write(deliver.reported(virus, raw, "the-id", "example.com"))
+"""
+
+
+def test_a_withheld_message_too_large_to_read_whole_is_reported_with_its_own_headers():
+    """A message over the scan limit is the largest there is, and its report the one word of
+    it anybody gets: who sent it is in the header block, whatever the body takes. In a
+    process of its own, as the filter is: what this one has freed would be used first."""
+    done = subprocess.run([sys.executable, "-c", REPORTING], input=PLAIN + b"\r\n" * 1_000_000,
+                          capture_output=True, env={**os.environ, "PYTHONPATH": str(SRC)})
+    assert done.returncode == 0, done.stderr.decode()
+    said = done.stdout.decode()
+    whole = report.compose(scan.UNSCANNED, email.message_from_bytes(PLAIN), "the-id", "example.com")
+    named = [line for line in whole.decode().splitlines() if line.startswith(("  From:", "  Subject:", "  Message-ID:"))]
+    assert len(named) == 3 and all(line in said for line in named), said
+    assert f"  Attachments: {report.NOT_LISTED}" in said
+
+
+def test_its_own_check_says_whether_any_message_can_be_filed_and_files_none(filter_run, capsys):
+    """What the fetch asks after the filter ended without an answer (killed, or not even
+    loaded): the canned message alone goes through, and stdin is never read."""
+    run = filter_run("--check")
+    assert run.code == 0 and run.calls == [] and capsys.readouterr().err == ""
+    assert [body for _, body in run.scanned] == [deliver.CANNED, deliver.CANNED]
+
+    run = filter_run("--check", scanning=unreadable_conf)
+    assert run.code == deliver.EX_CANTCREAT and run.calls == []
+    assert "no message can be filed: ValueError: StreamMaxLength" in capsys.readouterr().err
+
+
+def test_a_filter_that_cannot_be_started_or_loaded_or_ends_again_fails_its_own_check(tmp_path,
+                                                                                     monkeypatch):
+    program = tmp_path / "maildivvy-deliver"
+
+    def checked(text):
+        program.write_text(text)
+        program.chmod(0o755)
+        return deliver.own_check([str(program), "--domain", DOMAIN])
+
+    assert "FileNotFoundError" in deliver.own_check([str(program), "--domain", DOMAIN])
+    assert checked("#!/bin/sh\ntest \"$*\" = '--domain example --check'\n") is None
+    assert "ModuleNotFoundError" in checked(f"#!{sys.executable}\nimport no_such_module\n")
+    assert checked("#!/bin/sh\nkill -KILL $$\n") == "its own check ended with -9"
+    monkeypatch.setattr(deliver, "OWN_CHECK_TIMEOUT", 0.2)
+    assert checked("#!/bin/sh\nexec sleep 20\n") == "its own check gave no answer in 0.2 s"
 
 
 def test_the_canned_message_is_never_stored_and_never_handed_to_the_agent(filter_run,

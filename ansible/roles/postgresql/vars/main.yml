@@ -26,9 +26,30 @@ maildivvy_db_consumers:
   - {consumer: milter, role: maildivvy_milter, reader: maildivvy-milter, group: maildivvy-milter,
      permitted: "SELECT sender FROM milter_sender", denied: "SELECT address FROM external_mailbox"}
   - {consumer: admin, role: maildivvy_admin, reader: maildivvy-admin, group: maildivvy-admin,
-     permitted: "SELECT address FROM external_mailbox", denied: "SELECT credential FROM external_mailbox"}
+     permitted: "SELECT address, last_fetch_status, status FROM external_mailbox e
+                 JOIN external_mailbox_run r ON r.external_mailbox_id = e.id
+                 LEFT JOIN external_mailbox_snapshot s ON s.external_mailbox_id = e.id",
+     denied: "SELECT credential FROM external_mailbox"}
   - {consumer: health, role: maildivvy_health, reader: maildivvy-health, group: maildivvy-health,
-     permitted: "SELECT address FROM external_mailbox", denied: "SELECT credential FROM external_mailbox"}
+     permitted: "SELECT address, last_fetch_status, status FROM external_mailbox e
+                 JOIN external_mailbox_run r ON r.external_mailbox_id = e.id
+                 LEFT JOIN external_mailbox_snapshot s ON s.external_mailbox_id = e.id",
+     denied: "SELECT credential FROM external_mailbox"}
+
+# What a role's own sessions run with, which only a superuser may set. PostgreSQL logs the
+# whole statement of any error, one out of time or cut off by a stop included, and beside it
+# a DETAIL with the row it refused, or with the statements of both sides of a deadlock. The
+# interface's statements carry what its forms carried: a provider's password, a password's
+# hash, the sender or subject an archive search looked for. Those of the pass, the import and
+# the Sent hook carry a message's sender and subject. The error itself is still logged, and
+# the program's own line says which message it was, by its UID or its file.
+maildivvy_db_role_settings:
+  - {role: maildivvy_admin, name: log_min_error_statement, value: panic}
+  - {role: maildivvy_admin, name: log_error_verbosity, value: terse}
+  - {role: maildivvy_pipeline, name: log_min_error_statement, value: panic}
+  - {role: maildivvy_pipeline, name: log_error_verbosity, value: terse}
+  - {role: maildivvy_senthook, name: log_min_error_statement, value: panic}
+  - {role: maildivvy_senthook, name: log_error_verbosity, value: terse}
 
 # The daemons' roles read their views only. Their users do not exist until
 # steps 7 and 8, so they are made NOLOGIN here, and the Dovecot and Postfix steps give

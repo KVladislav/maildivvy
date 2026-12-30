@@ -15,6 +15,13 @@ backup and applies no version rule: step 1 refuses it on a machine whose
 machine `maildivvy-install` manages is upgraded by `maildivvy-install`. A full run records
 the release's version there at its end.
 
+One run at a time has the machine: a control-machine run, with `--tags` too, takes
+`maildivvy-install`'s lock before step 1 and is refused while an installer or another run
+has it (`library/maildivvy_hold.py`). Ubuntu's own upgrades wait meanwhile, and one
+already going is waited for. ⚠️ A run you interrupt, or that loses the machine, keeps
+both until you end it, or for six hours: the next run's refusal names the command,
+`sudo systemctl stop maildivvy-install-hold.service`.
+
 On the machine itself, `maildivvy-install` at the release's root runs the same play with
 `local.yml`, the machine over a local connection, as its inventory: the
 settings from `/etc/maildivvy/install.yml`, which may hold only the settings below and
@@ -45,9 +52,12 @@ the restart: each of the four is restarted (rspamd's container recreated) whenev
 its configuration is newer than its last read of it - its unit's start, its container's,
 or the Postfix master's last `reload` line - read by `library/maildivvy_stale.py`, never
 whether this run wrote the file. A run stopped between the write and the restart is
-finished by the next one. nginx is restarted on a changed site rather than reloaded, since
-a reload leaves no time to compare with. Dovecot's files are written into a copy of
-`/etc/dovecot` and parsed there by `doveconf -c` before they replace the live ones.
+finished by the next one. PostgreSQL's listen addresses, clamd (its socket too) and
+fail2ban go by the same rule; `pg_hba.conf` is reloaded on every run, since
+`pg_hba_file_rules` is the file as well and the server does not say when it loaded its
+rules. nginx is restarted on a changed site rather than reloaded, since a reload leaves no
+time to compare with. Dovecot's files are written into a copy of `/etc/dovecot` and parsed
+there by `doveconf -c` before they replace the live ones.
 
 ## Settings
 
@@ -66,7 +76,7 @@ malformed or ambiguous one at once (step 1). None belongs in this repository.
 | `maildivvy_admin_networks` | list of administrator networks in CIDR form: the only sources SSH (22) and the interface (443) accept, and exempt from every ban and rate limit. The machine running the install must be inside one, or step 3 locks it out and its timer reverts. One wider than /16 (IPv4) or /48 (IPv6) must be a private range, and none may be wider than /8 (IPv4) or /7 (IPv6): step 1 refuses it |
 | `maildivvy_firewall_confirmation` | optional, default `new-session`: how steps 3 and 4 learn the administrator can still log in before they cancel their revert timers. `new-session` opens a new SSH session through the new rules (a control machine's run); `ssh-login` waits, while the timer is armed, for sshd to accept a new login from `maildivvy_admin_ssh_source`; `console` confirms nothing and says so, for an administrator who works from the console only. A run over a local connection is refused `new-session`, since its own session crosses no firewall |
 | `maildivvy_admin_ssh_source` | with `ssh-login` only: the address the administrator logs in from, inside an administrator network (step 1 refuses one outside) |
-| `maildivvy_container_pool` | optional, default `172.16.0.0/12` (Docker's pool): the range the container block treats as containers; must not overlap an administrator network |
+| `maildivvy_container_pool` | optional, default `172.16.0.0/12` (Docker's pool): the range the container block treats as containers; must hold the scanner's network, whose subnet Docker chooses (steps 4 and 11 read it back), and overlap no administrator network |
 | `maildivvy_breakglass_password` | at least 15 characters |
 | `maildivvy_cert_mode` | optional, default `acme`: the production CA. `acme-staging` issues from the staging CA into its own store (tests only). `provided` publishes the operator's own certificate. `self-signed` is for a test machine only and needs `maildivvy_insecure_test_certificate: true`; see step 5 |
 | `maildivvy_acme_dns_provider` | optional, default `desec`: lego's code for the DNS provider. deSEC is the tested one; any other is reported as untested |
@@ -124,8 +134,9 @@ proved. Every change runs under a transient `maildivvy-firewall-revert` timer
 opened through the new rules, cancels it first. ⛔ **The timer puts back the rules that
 were in force before the change, and nothing is open at any moment while it does**:
 the step saves `user.rules`, `user6.rules`, `ufw.conf` and `/etc/default/ufw`
-into `/etc/ufw/maildivvy-saved/` (`0700`) before arming it, and
-`/usr/local/sbin/maildivvy-firewall-revert` restores them and loads the rule files with
+and the kernel's own input rules into `/etc/ufw/maildivvy-saved/` (`0700`) before arming it,
+and `/usr/local/sbin/maildivvy-firewall-revert` restores them and loads the rule files, then
+the kernel's rules, with
 `iptables-restore --noflush`, as ufw itself loads a changed rule set. A disable on an
 installed machine would open 993, 465 and every other port, and ⚠️ so does `ufw reload`,
 for the moment between the stop and the start it is made of (measured: 465 answered from
@@ -133,8 +144,16 @@ outside during one). So does `ufw default` on an enabled firewall, which is why 
 sets `deny incoming` only when incoming is not denied already. Only a first installation, whose
 firewall was off before the change and which has nothing listening yet at step 3, goes
 back to off. A copy saved by an earlier run whose timer is still armed is kept, since
-that run never proved its rules. A run that loses the machine stops as *unreachable*;
-wait for the timer, fix the settings, run again.
+that run never proved its rules, and that timer is given its whole time again, never
+stopped and armed anew, before the rules are read and whether or not any is to change. The
+timer is cancelled only once the kernel is read back, so a run that fails there leaves it to
+put the old rules back. `ufw` writes its file and then loads the rule: when a run killed in
+between leaves the kernel with other rules than the files, the next one loads both files
+whole, under the timer. A file `ufw` was killed over, cut short, is refused before
+anything is changed, and the message says how to put the saved one back. A run that loses the
+machine stops as *unreachable*;
+wait for the timer, end that run's hold (`sudo systemctl stop maildivvy-install-hold.service`),
+fix the settings, run again.
 
 A run on the machine itself (`-c local`, as the installer runs) has no session that
 crosses the firewall, so its own connection can never cancel a timer. With
@@ -148,7 +167,10 @@ and each says in its output that nothing confirmed it.
 
 Step 4 adds the `DOCKER-USER` block to `/etc/ufw/after.rules` before Docker exists,
 keeping the file as it was in `/etc/ufw/after.rules.maildivvy-predocker` and arming a
-`maildivvy-docker-block-revert` timer that restores that copy. Both the edit and the
+`maildivvy-docker-block-revert` timer that restores that copy. A timer an earlier run left
+armed is given its whole time again and its copy is kept, as step 3's, and the block is
+then loaded again even when the file already holds it: that run may have been killed before
+its load. Both the edit and the
 revert load the block into the running firewall as ufw loads the file, its chains replaced
 in one `iptables-restore --noflush`, never with `ufw reload`, which opens everything for a
 moment; ufw's own forward chain, which the block declares for boot, is left as it is, with
@@ -175,42 +197,41 @@ block drops it.
   unattended renewal, and listed as `<NAME>_FILE=<path>` with the provider's propagation
   and polling variables in `/etc/maildivvy/certificate.env` (`0600`). lego reads each file
   itself, so no credential is ever in an argv, a unit's environment or a log. It says whether the provider is tested (deSEC) or not. A mode that issues
-  nothing has the credentials and the list removed. The step also removes a machine's
-  `/etc/lego/desec-token` from before 0.1.0, which the credentials directory replaces.
+  nothing has the credentials and the list removed.
 - `install-provided [--cert --chain --key]`: `provided` mode. Checks the operator's
   certificate (matches its key, covers the name, not expired), publishes the leaf and the
   chain and the key at the same paths and modes as `deploy`, and reloads the consumers.
   The paths default to the settings', so replacing the files there and running it again
   is how the operator renews. Step 1 makes the same checks before anything changes.
 - `run`: `lego run` over DNS-01 (issue, or renew when due; lego 5 has no `renew`), store
-  `/etc/lego` for production and `/etc/lego/staging` for staging.
-- `deploy`: lego's deploy hook. It republishes the certificate to
+  `/etc/lego` for production and `/etc/lego/staging` for staging. Then `deploy`,
+  whatever lego did, so a publication that failed is finished by the next run. lego
+  is given no deploy hook. The daily unit runs the two halves apart: `renew`, lego alone, in
+  the sandbox, then `deploy --after-renewal` outside it.
+- `deploy`: the publication. It changes nothing when the published pair is lego's and
+  every consumer has read it, and refuses a certificate and a key that do not belong
+  together. Otherwise it republishes the certificate to
   `/etc/maildivvy/tls/<name>.crt` (`0644 root:root`, in a `0755 root:root` directory no
   trust store reads) and the key to
   `/etc/ssl/private/<name>.key` (`0640 root:ssl-cert`), naming a missing source
   file, then reloads every consumer in its one list (`CONSUMERS`: Dovecot,
-  Postfix, the proxy) that is enabled, and skips the rest. A step that
-  adds a consumer adds it there.
+  Postfix, the proxy) that is enabled and running, and skips the rest. A
+  `<name>.crt.unread` beside the certificate says a reload is still owed. A step that adds
+  a consumer adds it there.
 - `self-sign`: `self-signed` mode only.
 
 Before anything changes, ACME modes check that the CA's directory and the DNS API
 answer over HTTPS, that the public resolvers answer on 53, and that the
-certificate name resolves from the machine. ssl-cert and the hook are in
+certificate name resolves from the machine. ssl-cert and the program are in
 place before the first issuance. lego is the pinned upstream release,
-checked against its checksums file by an anchored match and against the pin.
+downloaded only when it has the pinned sha256.
 The `maildivvy-cert-renew.timer` runs daily (4 h jitter, persistent); every install
 run starts its service once through systemd and reads that run from the journal.
 Not done: preflighting the CA's duplicate-certificate rate limit.
 
-An earlier version published the certificate to `/etc/ssl/certs/<name>.crt`, where every
-`update-ca-certificates` run (any `ca-certificates` upgrade) gave a self-signed one a hash
-link: a trusted root of the machine's default store. The step copies such a
-file, unchanged, to the new path before anything publishes, so nothing is reissued,
-remade or reloaded for the move. After the last step, once Dovecot, Postfix and the proxy
-have been restarted onto the new path, the playbook's closing tasks check that nothing
-under `/etc/postfix`, `/etc/dovecot` or `/etc/nginx` names the old path, remove the old
-file and every link to it in `/etc/ssl/certs`, and read the directory back. The key's
-path does not change: `/etc/ssl/private` is no CA path.
+The certificate is kept out of `/etc/ssl/certs`, where every `update-ca-certificates` run
+(any `ca-certificates` upgrade) gives a self-signed one a hash link: a trusted root of the
+machine's default store. `/etc/ssl/private`, the key's directory, is no CA path.
 
 ### Self-signed mode
 
@@ -285,7 +306,9 @@ service is `static`. The runner bounds each mpop at 900 s of its own,
 and a timed run takes the least recently collected mailbox first and
 starts none that could end more than 3,300 s after it began, so the unit's
 `TimeoutStartSec` (`maildivvy_fetch_run_timeout`, 3600 s) is a margin above the run's own
-bound; the mailboxes left are the next run's first. A run that overruns the period is not
+bound; the mailboxes left are the next run's first. The run notes which mailbox it begins
+with, in the time of `/var/lib/maildivvy/fetch/.began/<id>`: one under which it is killed goes
+to the back. A run that overruns the period is not
 killed, because the next run takes the per-mailbox try-lock, finds it held and skips that
 mailbox.
 
@@ -320,10 +343,12 @@ at ten minutes and the message in hand. A run gives each snapshot under way one 
 turn, the one advanced longest ago first, and starts no slice that could end later than
 3,300 s after the run began, so it ends inside `TimeoutStartSec`
 (`maildivvy_snapshot_run_timeout`, 3600 s); snapshots it had no time for go first in the
-next run. A backup's or an upgrade's pause stops the timer and waits for the service,
-never killing it, so it waits at most for one such run: up to about an hour. Its one
+next run. The unit refuses to start under a backup's or an upgrade's pause, which waits for
+a run already going and never kills it: at most one such run, up to about an hour. Its one
 writable path, `/srv/maildivvy/store/_snapshots` (`maildivvy_snapshots`), is made `vmail`
-`0700` by this role before the unit first starts.
+`0700` by this role before the unit first starts. A symlink in its place, or in the
+import's staging directory's, stops the step ("already exists as a link"): the store is
+`vmail`'s, and root would otherwise give that user whatever the link points at.
 
 **The import** is `maildivvy-import` in `/opt/maildivvy/bin` with the other
 programs, run by the operator as `vmail`; no unit or timer starts it. Its staging directory,
@@ -352,20 +377,25 @@ iptables), `RestrictSUIDSGID`, `LockPersonality`, `MemoryDenyWriteExecute`,
 `SystemCallArchitectures=native`, an empty `CapabilityBoundingSet` and an empty
 `AmbientCapabilities` — nothing of ours binds a privileged port, since the interface's TLS
 moved to the proxy — and `UMask=0077`, except the milter, whose
-socket needs its group. What differs is `ReadWritePaths=`:
+socket needs its group. The three that run as root, the backup,
+health's system helper and the certificate's renewal, also carry `PrivateDevices` and
+`ProtectKernelTunables`: `ProtectSystem=` leaves `/dev`, `/proc` and `/sys` out. The renewal
+opens no unix socket, since root that can reach systemd's starts a unit outside any sandbox,
+and reads its home directories as empty (`ProtectHome=tmpfs`), since some DNS providers'
+clients look for a file there and fail on one they are refused. What differs is
+`ReadWritePaths=`:
 
 | unit | may write | because |
 |---|---|---|
 | `maildivvy-fetch.service` | `/var/lib/maildivvy/fetch`, `/srv/maildivvy/store`, `/srv/maildivvy/index` | ⛔ **not the state alone**: mpop's delivery command is our filter and the filter runs `dovecot-lda`, and a child inherits this namespace. With the store left out the LDA fails `Read-only file system` on every message while mpop and the unit both report success — 21 scheduled runs delivered nothing |
 | `maildivvy-pass.service` | the same three | names in the store, index trees moved by a transfer, and the fetcher's state, which a refetch's child writes and a deletion removes |
 | `maildivvy-snapshot.service` | `/srv/maildivvy/store/_snapshots` | a slice copies a provider's folders there and delivers nothing: the store's domains, the index and the fetch state are not its |
+| `maildivvy-index-guard.service` (step 8) | `/srv/maildivvy/index` | it removes a search index that would take the room mail needs, and a deleted folder's, and touches no mail: it only reads which folders the store holds; it runs as `vmail` and holds `CAP_KILL` alone, to end Dovecot's indexer |
+| `maildivvy-cert-renew.service` (step 5) | `/etc/lego` | lego's store. What it holds is published by the unit's `ExecStopPost=+`, outside the sandbox |
 | `maildivvy-milter.service` | `-/var/spool/postfix/maildivvy` | its socket and nothing else; the `-` is for a path its own root `ExecStartPre` makes |
 
 Every path must exist before the unit starts, or the namespace is never built and the
-unit dies `226/NAMESPACE` naming no path. The certificate's renewal service
-(step 5) has its whole `ExecStart` read back with the others, but no sandbox: that unit
-is root's, runs lego and the deploy hook, and its ACME path cannot be driven on a
-self-signed test machine.
+unit dies `226/NAMESPACE` naming no path.
 
 ## The database step (6)
 
@@ -391,7 +421,8 @@ there is one cluster, `main`, on 5432, then:
   machine and sent on psql's stdin, only when the role cannot log in with its passfile.
   The password never leaves the machine;
 - `/opt/maildivvy/bin/maildivvy-schema` applies `schema/` as the owner through the
-  product's one connection helper; it takes no password or connection argument, and
+  product's one connection helper, every pending migration in one transaction; it takes no
+  password or connection argument, and
   `schema_version` must then hold every migration shipped. Unlike
   the temporary passfile, the applier uses the owner's own passfile, which the
   backup shares (`docs/architecture.md` § Filesystems and paths);
@@ -408,10 +439,10 @@ there is one cluster, `main`, on 5432, then:
   `maildivvy-health`), written by `maildivvy-pg password` as the owner's is. `maildivvy_dovecot` and `maildivvy_postfix` are made `NOLOGIN`, since their
   daemons' users do not exist yet: **the Dovecot and Postfix steps must give them
   `LOGIN` and a passfile** their daemon reads;
-- the grants and views are in `schema/0001_initial.sql`, which ends by reading every
-  grant it relies on back from the catalog (`check_grants()`). A migration
-  runs it once, when applied, so the step asks it again on every run: a grant changed by
-  hand since the install stops a re-run here. Each
+- the grants and views are in `schema/`. The applier ends every run, one with nothing to
+  apply included, by reading each grant they rely on back from the catalog
+  (`check_grants()`, made from `src/maildivvy/lib/check_grants.sql`): a grant
+  changed by hand since the install stops a re-run here. Each
   consumer is then queried as itself through its own passfile, a permitted column
   beside a denied one, and each daemon's role likewise through `SET ROLE`.
 
@@ -443,6 +474,7 @@ stock files it replaces by name (`10-auth`, `10-mail`, `10-master`, `10-ssl`,
   `fts_search_read_fallback = no` and the stock `90-` files emptied; `acl_driver = vfile` with `acl_defaults_from_inbox = yes`, nothing shared;
   the Sieve plugins, `vnd.dovecot.pipe` global only and
   `sieve_pipe_bin_dir = /opt/maildivvy/bin`;
+  `sieve_pipe_exec_timeout = 0`, so that Dovecot never ends the hook;
 - **the Sent hook**: `roles/dovecot/files/sent.sieve` into `/etc/dovecot/sieve/`,
   compiled there with plain `sievec` (a warning fails the step), and the
   binding `namespace inbox { mailbox Sent { sieve_script maildivvy_sent } }`,
@@ -454,6 +486,9 @@ stock files it replaces by name (`10-auth`, `10-mail`, `10-master`, `10-ssl`,
   which runs before this step; the step refuses to bind a script whose program is not
   an executable file. Compiling here is what keeps the imap process from compiling it
   per message into a directory it cannot write;
+- **the index guard**: `optimize_limit = 0` and parts of 25,000 messages, so no
+  index is copied whole, and `maildivvy-index-guard.service`, which keeps room for mail beside
+  the indexes and removes those of deleted folders, restarted when its code or its unit is newer than it;
 - **the pipeline's configuration hidden**: every IMAP process runs as `vmail`, which
   reads the pipeline's passfile too. A drop-in,
   `/etc/systemd/system/dovecot.service.d/maildivvy.conf`, sets
@@ -521,7 +556,8 @@ What the step leaves:
   and `smtputf8_enable = no`.
 - ⛔ **the provider's certificate verified before its password is sent**:
   `smtp_tls_security_level = secure`, matched against the host name the mailbox is
-  configured with (`smtp_tls_secure_cert_match = nexthop`) and trusting the
+  configured with (`smtp_tls_secure_cert_match = nexthop`), asked for by that name
+  (`smtp_tls_servername = hostname`) and trusting the
   distribution's bundle (`smtp_tls_CAfile`, a file, read before the client enters its
   chroot). `encrypt` took any certificate, so anyone on the path could collect every
   mailbox's password from AUTH PLAIN. A provider whose certificate does not
@@ -566,10 +602,9 @@ What the step leaves:
 - **the certificate**: `smtpd_tls_cert_file` and `_key_file` are set explicitly, or
   465 serves the distribution's snakeoil pair and every client refuses it by name.
   Both ends are TLS 1.2 at least. `smtpd` opens the key as root, before it
-  drops to `postfix`, so `postfix` is in no group for it: a machine an earlier
-  version installed has it in `ssl-cert`, and it leaves there, with Postfix restarted so
-  no running `smtpd` keeps the group. The step's proof is the certificate 465 serves,
-  compared with the published one over loopback, never what `postfix` can open.
+  drops to `postfix`, so `postfix` is in no group for it. The step's proof is the
+  certificate 465 serves, compared with the published one over loopback, never what
+  `postfix` can open.
 
 ⛔ **The step runs `postfix check` before every restart**: it reports a
 syntax error while the running service is still the old one, and a restart on a broken
@@ -604,9 +639,11 @@ and the milter open its socket.
 
 - **`/etc/clamav/clamd.conf` is the product's file, not the package's.** The package
   regenerates it from debconf answers at every upgrade, which would undo these settings
-  on a machine that is patched unattended, so the step sets `clamav-daemon/debconf` to
-  `false` and writes the whole file from `roles/clamav/templates/clamd.conf.j2` before
-  the package is installed. `dpkg-reconfigure clamav-daemon` then leaves it alone.
+  on a machine that is patched unattended. So once the package is installed the step sets
+  `clamav-daemon/debconf` to `false` and writes the whole file from
+  `roles/clamav/templates/clamd.conf.j2`. Not before it: the package's own configure step
+  decides that answer and writes the file from it, so an answer given beforehand is
+  overwritten once. `dpkg-reconfigure clamav-daemon` leaves the file alone from then on.
 - `ConcurrentDatabaseReload no`, `StreamMaxLength` and `MaxFileSize` both
   `50M` (`maildivvy_clamav_stream_max`, `maildivvy_clamav_file_max`). The clients gate on
   the lower of the two, read from this file by `maildivvy.lib.scan`; over the daemon's own stream limit there is no verdict at all, only an
@@ -661,6 +698,8 @@ bypass never exists. The whole scanner is `/etc/maildivvy/rspamd/`
 (`0750 root:root`): the compose project, `.env` with the pin, the `local.d` override tree
 and the sender-pinning rule.
 
+- **The images** of older pins are removed once a changed pin is proved, but the one it
+  replaced, which the way back to the release before starts.
 - **The pin** is `maildivvy_rspamd_repository`, `maildivvy_rspamd_tag` and
   `maildivvy_rspamd_digest`. Compose is given the digest through `.env` as
   `${RSPAMD_IMAGE:?…}`, so an unset variable is a refusal and never a silent `latest`.
@@ -704,12 +743,20 @@ and the sender-pinning rule.
   `Received` headers top down, takes the first one written by a host in
   `maildivvy_rspamd_provider_hosts` that names an address, reads the address out of the
   header's text, and pins the sender there; a provider header with no address is a
-  re-injection, so it keeps looking below it. Each host is
-  `trust_login` or `judge_provider`, which is what an authenticated submission at that
-  provider means. ⛔ The list is **empty by default**: an unlisted
-  provider is judged against its POP3 server and the rule logs `sender not pinned`. Add a
-  provider only after reading a real chain of its mail, and prove the pin on a message it
-  delivered, never on a probe.
+  re-injection, so it keeps looking below it. The address is the one the
+  server took from the connection, never the HELO's, which the sender chooses, `[<any
+  address>]` included. The forms read, all before `by`: Exim's `from <name> ([<address>]
+  helo=<helo>)` and `from [<address>] (helo=<helo>)`; Postfix's and RFC 5321's
+  `from <helo> (<name> [<address>])`; qmail's `from <name> (HELO <helo>) (<address>)`, and
+  any server's bare address in a comment. The name in them becomes the task's hostname and
+  the HELO its HELO, each only when the header says which it is; with no hostname set,
+  rspamd looks the address up by itself. A header whose only address is the HELO's pins
+  nothing, and the log says so. A provider that writes another form is not to be listed.
+  Each host is `trust_login` or `judge_provider`, which is what an authenticated
+  submission at that provider means. ⛔ The list is **empty by default**:
+  an unlisted provider is judged against its POP3 server and the rule logs `sender not
+  pinned`. Add a provider only after reading a real chain of its mail, and prove the pin on
+  a message it delivered, never on a probe.
 - **What is off is off by name**, so an override tree copied over an older one cannot
   leave the old rule running: `external_relay` (the Lua rule replaces it),
   Bayes (no Redis backend, and per-user training is impossible with no recipient at
@@ -739,6 +786,10 @@ and runs before step 13 renders anything for it:
 - the author's `mpop-<version>.tar.xz` is downloaded and checked against the pinned
   sha256 literal (`maildivvy_mpop_version`, `maildivvy_mpop_sha256` in
   `roles/mpop/defaults/main.yml`); a mismatch is removed before anything unpacks it;
+- one change of ours, `roles/mpop/files/maildivvy.patch`, is applied to it: a
+  server that gives no message identifiers is asked for no message, where mpop took the
+  whole mailbox again at every run. `mpop --version` names the change on its second line,
+  and a binary that does not is built again;
 - `./configure --with-tls=gnutls --with-libgsasl --with-libidn --without-libsecret
   --without-mpopd`, `make`, installed `0755 root:root` at `/usr/local/bin/mpop`;
 - the build's packages (`build-essential`, `pkg-config` and three `-dev` packages)
@@ -883,9 +934,7 @@ What the step leaves:
   and nothing answers on 80. The firewall has kept 443 scoped to the administrator
   networks since step 3, and the interface is never published;
 - **the certificate**: nginx's master reads the pair as root, so `www-data` is in no
-  group for it; a machine an earlier version installed has it in `ssl-cert`, and
-  it leaves there, with the proxy restarted so no running worker keeps the group. The
-  hook's consumer list keeps `nginx` with the verb `reload` — nginx re-reads its
+  group for it. The hook's consumer list keeps `nginx` with the verb `reload` — nginx re-reads its
   certificate on a reload, and the master process stays where it was. A unit test holds that
   entry to this role's own name for the proxy, so the two cannot drift.
 
@@ -910,13 +959,13 @@ What the step leaves:
 - `/opt/maildivvy/bin/maildivvy-backup` (`src/maildivvy/backup/`), run daily by
   `maildivvy-backup.timer` (`OnCalendar=daily`, up to an hour of jitter, `Persistent=true`)
   and by hand the same way. A run:
-  1. **pauses collection and fan-out**: the fetch, pass and snapshot timers are stopped,
-     then it **waits** until none of their services, nor the provider requests'
-     unit, is running or has a job queued. It never kills a
+  1. **pauses collection and fan-out**: it records its pause
+     (`/var/lib/maildivvy/backup/paused.json`), under which the fetch, pass, provider
+     requests' and snapshot units refuse to start, then it **waits** until none of
+     them is running or has a job queued. It never kills a
      run: a fetch holds its mailbox's lock and may take fifteen minutes, a run of the
-     snapshot's slices up to about an hour, and each unit's own timeout bounds it. Only a
-     timer that was active is started again, so collection an operator had stopped stays
-     stopped;
+     snapshot's slices up to about an hour, and each unit's own timeout bounds it. The timers
+     stay on, and one an operator had stopped stays stopped;
   2. dumps the database as `maildivvy_owner`, through the owner's own `db.conf` and
      passfile over the unix socket, which puts the backup's identity on the socket rather
      than on loopback, and archives `/var/lib/maildivvy/fetch`;
@@ -931,12 +980,13 @@ What the step leaves:
      ⛔ **It runs outside the backup's sandbox**, as root, in a transient unit of its own
      (`maildivvy-store-copy.service`), since it may need to write anywhere, keep owners
      or reach another host; `MAILDIVVY_BACKUP_STAMP` names the run it pairs with. A copy
-     that fails fails the run and keeps the dump;
-  6. **resumes, whatever happened**: the timers are started again in a `finally`, after
+     that fails fails the run and keeps the dump, which the status names from before the
+     copy begins (`store_copy` is `not finished` until it ends);
+  6. **resumes, whatever happened**: the record is removed in a `finally`, after
      a failed dump, a failed copy, or a run systemd stopped at its timeout (6 h). A run
-     killed outright never reaches it, so the pause first records which timers it stops
-     (`/var/lib/maildivvy/backup/paused.json`); the unit's `ExecStopPost`,
-     `maildivvy-backup --resume`, starts them from that record, and so does the next run.
+     killed outright never reaches it: the unit's `ExecStopPost`,
+     `maildivvy-backup --resume`, stops a store copy it left going and removes the record,
+     and so does the next run.
 - `/var/backups/maildivvy`, `0700 root`: one directory per run named by its UTC moment,
   `20260923T003005Z`, `0700`, holding `database.dump` (pg_dump's custom format),
   `fetch.tar` and `manifest.json`, each `0600`.
@@ -956,12 +1006,13 @@ unpacks the state beside the live one and checks it, swaps it in, and only then 
 the dump in one transaction, so a restore stopped between the two leaves the state older
 than the database (mail fetched again), never newer (mail skipped). A database known to
 have restored nothing gets the live state back; one that may have committed keeps the
-run's state and leaves collection stopped until the restore runs again. Put the store
+run's state and leaves collection paused until the restore runs again. Put the store
 back first from the copy that same run made inside its pause, and no other (amended 2026-09-24), and keep its hardlinks.
 
 The step's proof is a first run taken through the unit itself, so its sandbox, its
 capability and its pause are what is exercised, then read back from the disk. A re-run
-over a machine that has one takes no second run.
+over a machine that has one takes no second run, unless the newest run's store copy failed
+or never ended: then the step takes one more, and fails while the command does.
 
 ## The health step (17)
 
@@ -999,7 +1050,7 @@ What the step leaves:
   through the unit before its own run.
 - with `maildivvy_health_textfile_dir` set, the unit runs with `--textfile-dir` and may
   write that directory too; the step makes it `0755 maildivvy-health`, and each run
-  replaces `maildivvy.prom` whole (`0644`, through `.maildivvy.prom.partial`, which
+  replaces `maildivvy.prom` whole (`0644`, through a `.maildivvy.prom.*.partial`, which
   node_exporter skips). The states are the exit codes, so FAIL is 2 and UNKNOWN 3.
   Removing the setting leaves the last file behind: its
   `maildivvy_health_last_run_timestamp_seconds` then ages, which is what an alert reads.
@@ -1007,7 +1058,9 @@ What the step leaves:
   is socket-activated, one instance per connection, on a socket `0660
   root:maildivvy-health` under `/run/maildivvy/`; each takes nothing but the names of the
   readings asked for, from a closed list, and answers one JSON document ending
-  `"complete": true`, so a helper cut short reads UNKNOWN:
+  `"complete": true`, so a helper cut short reads UNKNOWN. One that failed is unloaded
+  like one that finished (`CollectMode=inactive-or-failed`): its failure is in the
+  journal, and `systemctl --failed` does not list it:
   - `maildivvy-health-store@` runs **as `vmail`**: the ledger's consistency check
     (`fanout/ledger.py`), over the names changed since the last run and, for the daily
     pass, over every name with the link counts, through the pipeline's role in a
@@ -1018,8 +1071,8 @@ What the step leaves:
     `CAP_NET_ADMIN` lists the kernel's ruleset, `CAP_DAC_READ_SEARCH` crosses Postfix's
     `public/` (postdrop's) to ask showq for the queue - and `postfix` as a supplementary
     group, which crosses to the milter's socket and may connect to it. It reads ufw's
-    rules (`0640 root`), the ruleset, the container runtime, fail2ban, the queue and the
-    milter's socket, and writes nothing. ⚠️ `postqueue` is set-group-id `postdrop`, which
+    rules (`0640 root`), the ruleset, the container runtime, fail2ban, the queue, the
+    backup's and the installer's locks and the milter's socket, and writes nothing. ⚠️ `postqueue` is set-group-id `postdrop`, which
     `NoNewPrivileges` takes away, so no unit of ours could list the queue as a user
     (measured).
 - **upstream releases asked at most every six hours**, the answers kept in
@@ -1027,10 +1080,16 @@ What the step leaves:
   (a newer release WARNs, and FAILs once it has been newer for more than 7 days),
   and the registry's tags for the pinned rspamd repository (a newer patch on the pinned
   line FAILs: repin through step 11; the install's step 17 prints that FAIL and goes on).
-  An answer that cannot be read is UNKNOWN.
+  An answer that cannot be read is UNKNOWN, which step 17 prints and goes on from too, and
+  is asked for again an hour later.
+- **the spam scanner's configuration errors read from its start**: the main process's own
+  lines of the first five minutes, kept in `scanner-start.json` beside it until the
+  container starts again. A worker's lines are not read: they carry each message's
+  Message-ID.
 - the bounds (report staleness, free space, memory, certificate days, signature age,
   queue age, the journal and request windows, the fan-out's age, how long collection may
-  go without a finished fetch run or a fetched row, the backup's 48 h, the outside
+  go without a finished fetch run or a fetched row, how old a pause left behind may grow,
+  the last unattended update's age, the backup's 48 h, the outside
   probe's age) are defaults in `src/maildivvy/health/settings.py`; an operator
   moves one in `/etc/maildivvy/health.conf` (`key=value`). The install writes no such
   file, and a key the program does not know is refused rather than ignored.
@@ -1057,7 +1116,11 @@ a signal the install cannot act on (a test machine's `self-signed` certificate i
 a step that did not work. So is `spam/repin`'s FAIL, a newer rspamd release on the
 pinned line: it is printed and does not stop the install, since what it asks for is a
 repin (step 11), not a repair; health on the running machine still reads it FAIL.
-Every other FAIL and every other UNKNOWN stops the install. `ban` and
+So is its UNKNOWN when the registry could not be asked, down or refusing for its
+rate limit; one that says the pin cannot be read stops the install. So is `collection/pause`'s, a pause of collection left behind for more than six
+hours: the run it is read in may be the one that ends it. While an upgrade's pause is recorded, health reads as WARN what stood failing
+before it and only the paused fetch or pass could clear, such as a mailbox whose provider
+refuses its password. Every other FAIL and every other UNKNOWN stops the install. `ban` and
 `network` are read by steps 18 and 19, which make what they check. With a textfile
 directory set, the run must also have written `maildivvy.prom` there, `0644
 maildivvy-health`.
@@ -1101,9 +1164,13 @@ filter and the log:
   administrator network, and nothing wider (an extra exemption, or an administrator network
   too wide to exempt, is a failure); `maxretry` is the one written;
 - **filter**: a real failed login is made on the machine, the server's line read out of
-  its journal, and `fail2ban-regex` must match it once and match nothing in a real line of
-  the same server that is not a failure - a session that logged out without a login for
-  Dovecot, the refusal at `RCPT TO` (the outside probe's) for Postfix;
+  its journal, and `fail2ban-regex` must read this machine's own address from it, once, and
+  nothing from a real line of the same server that is not a failure - a session that logged
+  out without a login for Dovecot, the refusal at `RCPT TO` (the outside probe's) for
+  Postfix. One of Dovecot's failures is for a login name that looks like the
+  end of its line and holds another address: Dovecot logs the name as it was sent, so the
+  filter takes the address from the line's last `rip=`, or a stranger could have any
+  address banned;
 - **source**: the running jail read that failure, which it says by logging that it
   ignored the address (its own, `ignoreself`);
 - **guesser** (the `postfix` jail): the same source, now under Dovecot's delay, keeps
@@ -1184,11 +1251,14 @@ from staging.
   In one-disk mode, the filesystem that holds `/srv/maildivvy` is ext4, or
   xfs with reflink off.
 - Memory for ClamAV's running peak, not the installer's, and the same at build and at
-  run. The source ran at 8 GiB; the packaged daemon with the official databases
+  run. The predecessor ran at 8 GiB; the packaged daemon with the official databases
   and Sanesecurity peaks at 1.38 GB with concurrent reload off (measured 2026-09-20), so
   4 GiB carries this machine today, with PostgreSQL and Dovecot beside it and about
   1.8 GB still available for rspamd (step 11). Give it more
-  if the community feeds are widened.
+  if the community feeds are widened. Out of what is available come the
+  IMAP sessions, 4.1 MiB each and 400 at most, and Dovecot's indexers, one
+  for each folder being searched for the first time, ten at most: 0.2 GB each on a folder
+  of 500,000 messages, whatever its bound of 1 GB says.
 - Outbound HTTPS to the ACME CA and the DNS provider's API, and outbound DNS (53) to
   the public resolvers lego checks against; a DNS token scoped to the one
   `_acme-challenge.<name>` TXT record.
@@ -1199,7 +1269,7 @@ from staging.
   archive for the build's packages (step 12).
 - For health's upstream signals (step 17): outbound DNS for the TXT record
   `current.cvd.clamav.net`, and HTTPS to `hub.docker.com`'s tag listing. Without them the
-  two signals read UNKNOWN and step 17 stops.
+  two signals read UNKNOWN; step 17 prints that and goes on.
 - A resolver that answers the certificate name for the machine and its clients, never
   a router that advertises DNS without serving it.
 - For the mail to be reachable from the internet, the router and NAT rules that forward

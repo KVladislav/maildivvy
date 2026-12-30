@@ -110,6 +110,8 @@ def write(path, record):
         with os.fdopen(fd, "w") as handle:
             json.dump(record, handle, indent=2)
             handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())   # a power cut else leaves an empty one under the right name
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
     except BaseException:

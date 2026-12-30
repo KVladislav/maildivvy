@@ -73,22 +73,23 @@ SRV = "/srv/maildivvy"
 MOUNTS = {"store": f"{SRV}/store", "index": f"{SRV}/index"}
 DISK_MODES = ("separate", "single")
 SINGLE_FSTYPES = ("ext4", "xfs")
-DEVICE = re.compile(r"^/dev/[A-Za-z0-9._/:-]+$")
+# `\Z` in every pattern of a setting: `$` also matches before a newline at the end
+DEVICE = re.compile(r"^/dev/[A-Za-z0-9._/:-]+\Z")
 
-HOSTNAME = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+HOSTNAME = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\Z")
 PASSWORD_MIN = 15
 # `openssl passwd -stdin` hashes only the first 256 bytes; Dovecot and the interface's
 # PASSWORD_MAX count the same bytes of UTF-8
 PASSWORD_MAX = 256
-EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+\Z")
 # acme is the default; self-signed exists for a test machine with no DNS credential and
 # is reached only by setting it with the test flag
 CERT_MODES = ("acme", "acme-staging", "provided", "self-signed")
 ACME_MODES = ("acme", "acme-staging")
 PROVIDED = ("provided_cert", "provided_chain", "provided_key")
 SECRETS = ("breakglass_password", "acme_dns_credentials")
-PROVIDER = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-VARIABLE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+PROVIDER = re.compile(r"^[a-z0-9][a-z0-9._-]*\Z")
+VARIABLE = re.compile(r"^[A-Z][A-Z0-9_]*\Z")
 # a new session through the firewall (a control machine's), a new SSH login from
 # the administrator's stated address (a local run), or an explicit console-only run
 CONFIRMATIONS = ("new-session", "ssh-login", "console")
@@ -279,6 +280,11 @@ def setting_errors(params, connection=None):
         errors.append(f"too wide admin_networks: {', '.join(wide)} would exempt sources far beyond "
                       "your own from every ban and rate limit; a network wider than /16 (IPv4) or "
                       "/48 (IPv6) must be a private range, and none may be wider than /8")
+    repeated = sorted({n for n in networks or [] if networks.count(n) > 1})
+    if repeated:
+        # the firewall holds one rule for both, and step 3's read-back expects two
+        errors.append(f"ambiguous admin_networks: {', '.join(repeated)} is listed more than once "
+                      "(an address without a prefix is the network of itself alone); keep one")
     if pool and networks:
         overlapping = [n for n in networks if ipaddress.ip_network(n).overlaps(ipaddress.ip_network(pool))]
         if overlapping:

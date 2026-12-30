@@ -70,6 +70,67 @@ def test_the_units_log_names_whoever_made_the_request_and_invents_nobody():
     assert run.Handler.address_string(handler) == "unix"
 
 
+def answers(name, *requests):
+    """What the server on a real socket answers to each of `requests`, sent as it is."""
+    import os
+    import socket
+    import threading
+
+    def application(_environ, start_response):
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return [b"ok"]
+
+    address = f"\0maildivvy-test-{name}-{os.getpid()}"
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.bind(address)
+    sock.listen(4)
+    server = run.UnixServer(sock, application)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    said = []
+    try:
+        for request in requests:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.connect(address)
+                client.sendall(request)
+                client.shutdown(socket.SHUT_WR)
+                said.append(b"".join(iter(lambda: client.recv(4096), b"")))
+    finally:
+        server.shutdown()
+        server.server_close()
+    return said
+
+
+def test_the_units_log_keeps_the_path_of_a_request_and_never_its_query(capsys):
+    # the archive's search is a GET, and what was searched for is a sender or a subject
+    for answer in answers(
+            "log", b"GET /domains/3/archive/listing?q=needle&until=2026-12-01 HTTP/1.0\r\n\r\n",
+            b"GET /plain HTTP/1.0\r\n\r\n"):
+        assert answer.startswith(b"HTTP/1.0 200")
+    log = capsys.readouterr().err
+    assert '"GET /domains/3/archive/listing HTTP/1.0" 200 2' in log
+    assert '"GET /plain HTTP/1.0" 200 2' in log
+    assert "needle" not in log
+
+
+def test_a_request_line_that_does_not_parse_is_answered_and_logged_without_what_it_looked_for(capsys):
+    """`http.server` answers such a line before it has read a header, and the log asked the
+    headers who was calling: a traceback in the journal, and no answer. nginx refuses these
+    lines first, so only somebody on the socket itself sends one."""
+    refused = answers("malformed", b"GET /a?q=the needle HTTP/1.1\r\n\r\n",
+                      b"GET /b?q=a HTTP/1.1 needle HTTP/1.1\r\n\r\n",
+                      b"GET /c?q=the needle\r\n\r\n", b"POST /d\r\n\r\n",
+                      b"GET /" + b"e" * 70_000 + b" HTTP/1.1\r\n\r\n")
+    assert [b"Error code: 400" in answer for answer in refused] == [True] * 4 + [False], refused
+    assert b"Error code: 414" in refused[4]
+    assert refused[0].startswith(b"HTTP/1.0 400 Bad Request")
+    # with no version it is HTTP/0.9: no header is read, and there is a path to answer
+    old, = answers("old", b"GET /f\r\n")
+    assert old == b"ok"
+    log = capsys.readouterr().err
+    assert "Traceback" not in log and "needle" not in log
+    assert 'unix - - ' in log and '"GET /a HTTP/1.1" 400 -' in log and '"GET /f" 200 2' in log
+
+
 def test_the_program_binds_a_unix_socket_and_names_no_port_anywhere():
     text = (run.__file__ and open(run.__file__).read())
     assert "AF_INET" not in text and "SO_REUSEADDR" not in text

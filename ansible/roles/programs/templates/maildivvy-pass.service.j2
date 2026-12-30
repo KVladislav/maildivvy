@@ -10,6 +10,8 @@ After=network-online.target postgresql.service dovecot.service
 # The requests that wait on a provider are drained by their own unit, started with
 # every run of this one and never waited for.
 Wants=network-online.target maildivvy-requests.service
+# Not without the mail disks: a boot goes on without one, and orders nothing after it.
+RequiresMountsFor={{ maildivvy_store }} {{ maildivvy_index }}
 # A pause holds this unit, whatever starts it: while a record of one is there a
 # start is skipped, not failed, so a timer that fires inside a pause, after a reboot too,
 # starts nothing; the program never runs on a schema or a fetch state it may not pair with.
@@ -24,6 +26,13 @@ ExecStart={{ maildivvy_opt }}/bin/maildivvy-pass
 # A run that overruns the timer's period is not killed here, and no second run starts
 # beside it: the pass is a oneshot, so a tick that comes while it runs joins that run.
 TimeoutStartSec={{ maildivvy_pass_run_timeout }}
+# What a run may hold at most (measured in), Dovecot's doveadm included:
+#   the names of a renumbered folder of a million    919 MiB
+#   16 MiB of headers, all it reads at once          820 at the worst a sender can write them
+#   together                                        1739
+# Past it the kernel ends this run and not ClamAV or the database, and the next tick begins
+# where the last commit stood.
+MemoryMax=2G
 
 # Install step 13's hardening, one set on every program of ours.
 ProtectSystem=strict

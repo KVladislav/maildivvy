@@ -9,8 +9,8 @@ maildivvy_docker_packages: [docker.io, docker-compose-v2]
 # together. Repinning is an act of the upgrade path, which this step performs and
 # verifies - it never happens on a timer.
 maildivvy_rspamd_repository: docker.io/rspamd/rspamd
-maildivvy_rspamd_tag: "4.3.2"                # read from the registry 2026-12-09
-maildivvy_rspamd_digest: "sha256:aa5fb5c7d82a4691799b317f2e1af45aa6aeac3158a3cfc62111c078f61a1c98"
+maildivvy_rspamd_tag: "4.3.5"                # read from the registry 2026-12-28
+maildivvy_rspamd_digest: "sha256:e860e7176acffd29966931fa01d8c11d312dd3cb48d55258f1795b1bda279e1b"
 
 # The image's own gid, and the name its passwd entry gives that id. The host group
 # `maildivvy-rspamd` (the programs role, made with this number) exists only to name this
@@ -35,8 +35,8 @@ maildivvy_rspamd_greylist_score: 4
 #   judge_provider  a login there is any customer: the provider's own address stays in
 #                   place for a submission and SPF and DMARC run against it
 # ⛔ Empty by default. A provider is pinned only after a real chain of its mail has been
-# read; one that is not listed is judged against its POP3 server, and the rule logs that
-# it was not pinned.
+# read, and its header has a form the rule reads (rspamd.local.lua.j2 lists them); one that
+# is not listed is judged against its POP3 server, and the rule logs that it was not pinned.
 maildivvy_rspamd_provider_hosts: {}
 
 # DNSBLs stay off until a resolver that answers them is chosen: through a forwarding

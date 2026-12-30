@@ -12,20 +12,21 @@ something to read, and say so.
 
 import datetime
 import json
-import os
+import re
 import shlex
-from pathlib import Path
+from dataclasses import replace
 
-from maildivvy.backup import archive
+from maildivvy.backup import archive, pause
 from maildivvy.backup import run as backup_run
 from maildivvy.backup import status as backup_status
 from maildivvy.fanout import pass_
 from maildivvy.fetch import imap, outcome, render, runner, snapshot
-from maildivvy.health import helper, probe, settings
-from maildivvy.health.context import check, passed
+from maildivvy.health import context, helper, probe, settings, upstream
+from maildivvy.health.context import check, no_upgrade_stops_on, not_the_upgrades, passed, upgrading
 from maildivvy.health.probe import Unreadable
 from maildivvy.health.report import FAIL, PASS, UNKNOWN, WARN, Check
 from maildivvy.lib import retrieval, schema, store, timer
+from maildivvy.lib.files import replace_whole
 
 FETCH_UNIT, FETCH_TIMER = "maildivvy-fetch.service", "maildivvy-fetch.timer"
 PASS_UNIT, PASS_TIMER = "maildivvy-pass.service", "maildivvy-pass.timer"
@@ -43,24 +44,9 @@ def paused_for_backup():
     return probe.state(BACKUP_UNIT) in probe.RUNNING
 
 
-# maildivvy-install's record of an upgrade's pause (installer.upgrade.PAUSE_RECORD): there
-# while an upgrade runs its steps, and after one that failed past its migrations
-UPGRADE_PAUSE = Path("/etc/maildivvy/upgrade-paused.json")
 # a backup's or a restore's record of its pause (backup.run.PAUSED), 0644 in a 0755 directory
 BACKUP_PAUSE_RECORD = backup_status.STATUS.parent / backup_run.PAUSED
-
-
 BACKUP_PAUSE = "paused while the backup runs"
-
-
-def upgrading():
-    """Whether an upgrade's pause is recorded. ⛔ A FAILED RUN UNDER IT IS THE REPLACED
-    RELEASE'S. The fetch, the pass and the requests refuse to start under the record,
-    so the last run of each ended before the upgrade began, on the code it
-    replaces: when the release fixes that very failure, a FAIL of it stopped step 17 of the
-    upgrade that installs the fix (measured 0.4.1 to 0.4.2, 2026-11-25). It reads WARN,
-    printed, and the first run after the upgrade, the new release's, is judged as ever."""
-    return UPGRADE_PAUSE.exists()
 
 
 def failed_before_upgrade(what, unit):
@@ -74,21 +60,76 @@ def pause_reason():
     ⛔ A RECORD IS A PAUSE WHETHER OR NOT ITS TIMERS RUN. The fetch, the pass, the
     requests and the snapshots refuse to start while either record is there, so a timer
     started by a reboot or by hand still runs nothing: the record, not the timer, is read."""
-    if paused_for_backup():
-        return BACKUP_PAUSE
-    if UPGRADE_PAUSE.exists():
-        return f"paused by an upgrade ({UPGRADE_PAUSE}): maildivvy-install starts it again once one finishes"
+    return BACKUP_PAUSE if paused_for_backup() else recorded_pause()
+
+
+def recorded_pause():
+    """What the pause's record says of it, an upgrade's before a backup's, since it holds
+    collection past that backup's end; "" with none."""
+    if upgrading():
+        return f"paused by an upgrade ({context.UPGRADE_PAUSE}): maildivvy-install starts it again once one finishes"
     if BACKUP_PAUSE_RECORD.exists():
         return backup_run.unfinished_restore(BACKUP_PAUSE_RECORD) or (
-            f"a backup's pause is still recorded ({BACKUP_PAUSE_RECORD}) and no backup runs: "
-            "nothing is collected until a backup ends it; run `sudo systemctl start "
-            f"{BACKUP_UNIT}`")
+            BACKUP_PAUSE if paused_for_backup() else
+            f"a backup's pause is recorded ({BACKUP_PAUSE_RECORD}) and its unit does not run: a "
+            "run by hand is still going, or one was killed and nothing is collected until a "
+            f"backup ends it; run `sudo systemctl start {BACKUP_UNIT}`, which a run still going "
+            "refuses")
     return ""
+
+
+def pauses():
+    """From when to when the last pause of each record held collection, of those that ended."""
+    return [held for held in map(pause.ended, (context.UPGRADE_PAUSE, BACKUP_PAUSE_RECORD)) if held]
+
+
+def age(moment, now, held):
+    """How long ago `moment` was, the time of the pauses `held` since then not counted.
+
+    ⛔ THE LAST RUN IS AS OLD AFTER A PAUSE AS IN IT: every night whose backup outlasted a
+    bound ended in a FAIL, until the next run did. Only the pause's own time is left out, so
+    collection that had stopped before it still reads as stopped after it."""
+    waited, at = now - moment, moment
+    for begun, ended in sorted(held):
+        begun, ended = max(begun, at), min(ended, now)
+        if ended > begun:
+            waited, at = waited - (ended - begun), ended
+    return waited
+
+
+def judge_pause(why, path, since, left, hours):
+    """A recorded pause: `left` when nobody is behind it any more.
+
+    ⛔ A FORGOTTEN PAUSE IS THE MAIL OF EVERY DOMAIN STOPPED. Under one the timers, the old
+    fetch and the waiting requests are each a WARN, rightly while somebody is behind it; a
+    run killed at the wrong moment, or an upgrade nobody came back to, left them so for
+    days."""
+    reading = f"{path} since {since.isoformat(timespec='seconds')}"
+    if left:
+        return Check("pause", FAIL, reading, f"left behind for more than {hours} h, and no mail is "
+                                             f"collected or fanned out: {why}")
+    return Check("pause", WARN, reading, why)
+
+
+@check("pause")
+def recorded(ctx):
+    path = context.UPGRADE_PAUSE if upgrading() else BACKUP_PAUSE_RECORD
+    why = recorded_pause()
+    try:
+        since = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)
+    except FileNotFoundError:
+        return passed("pause", "none recorded")
+    hours = ctx.settings.pause_hours
+    # whoever pauses holds its lock to the end, however long it takes: the backup's, or the
+    # installer's. Root's helper is asked only once the age makes it matter
+    left = (ctx.now - since > datetime.timedelta(hours=hours)
+            and not ctx.helper("system", "pause_locks")["backup" if path == BACKUP_PAUSE_RECORD else "upgrade"])
+    return judge_pause(why, path, since, left, hours)
 
 
 def judge_timer(name, timer, active, paused):
     """`paused` is why the timer's runs are held on purpose (pause_reason), "" when they are
-    not; an active timer under a recorded pause starts nothing."""
+    not: the timer stays on through a pause, and starts nothing."""
     reading = f"{timer} {'active' if active else 'inactive'}"
     if active and not paused:
         return passed(name, reading)
@@ -100,12 +141,14 @@ def judge_timer(name, timer, active, paused):
 # --- collection ------------------------------------
 
 MAILBOXES = """
-    SELECT e.id, e.address, e.state, e.delete_window_days, e.last_fetch_at, e.last_fetch_status,
-           e.last_fetch_cause, e.last_fetch_detail, e.frozen_since, e.last_skip_at,
-           e.last_skip_uidl, d.label, e.keep_at_provider, e.protocol,
-           (e.oversize_skipped ->> 'at')::timestamptz, (e.oversize_skipped ->> 'uid')::bigint,
-           (e.oversize_skipped ->> 'size')::bigint
-      FROM external_mailbox e LEFT JOIN domain d ON d.external_mailbox_id = e.id
+    SELECT e.id, e.address, e.state, e.delete_window_days, run.last_fetch_at,
+           run.last_fetch_status, run.last_fetch_cause, run.last_fetch_detail, run.frozen_since,
+           run.last_skip_at, run.last_skip_uidl, d.label, e.keep_at_provider, e.protocol,
+           (run.oversize_skipped ->> 'at')::timestamptz, run.oversize_skipped ->> 'uid',
+           (run.oversize_skipped ->> 'size')::bigint
+      FROM external_mailbox e
+      JOIN external_mailbox_run run ON run.external_mailbox_id = e.id
+      LEFT JOIN domain d ON d.external_mailbox_id = e.id
      ORDER BY e.id
 """
 COLUMNS = ("id", "address", "state", "window", "fetched_at", "status", "cause", "detail",
@@ -135,11 +178,30 @@ def minutes_of(bound):
     return int(bound.total_seconds() // 60)
 
 
-def judge_mailbox(row, now, bound, quiet):
+def failing(rows, kept):
+    """The mailboxes whose last fetch failed, by id: which fetch, and whether an earlier one
+    failed too (`again`). `kept` is what the last kept run returned here.
+
+    ⛔ ONE FAILED FETCH IS NOBODY'S TO MEND: the next run, minutes later, ends it. The row
+    keeps its last fetch alone, so health remembers the failed one it saw: another failed
+    fetch, with no success seen between them, is what repeats."""
+    found = {}
+    for row in rows:
+        if collected(row) and row["fetched_at"] is not None and row["status"] == outcome.ERROR:
+            at = row["fetched_at"].astimezone(datetime.timezone.utc).isoformat()
+            before = kept.get(str(row["id"]))
+            again = isinstance(before, dict) and (before.get("again") is True
+                                                  or before.get("fetched_at") != at)
+            found[str(row["id"])] = {"fetched_at": at, "again": again}
+    return found
+
+
+def judge_mailbox(row, now, bound, quiet, again=False, held=()):
     """One external mailbox as its last fetch left it, with the detail that tells a stuck
     message from an unreachable server, and not fetched within `bound`;
-    `quiet` while a backup pauses collection or a run is still going, when an old
-    row is a WARN and not a stop."""
+    `quiet` while a backup or an upgrade pauses collection or a run is still going, when a
+    row fetched long ago, or not yet, is a WARN and not a stop. `again`: its last fetch
+    failed, and so did one before it (`failing`). `held`: the pauses that ended (`age`)."""
     name = row["address"]
     if not collected(row):
         why = "deactivated" if row["state"] == "deactivated" else "no domain in front of it"
@@ -149,62 +211,87 @@ def judge_mailbox(row, now, bound, quiet):
         return Check(name, FAIL, f"frozen since {row['frozen_since'].isoformat(timespec='seconds')}",
                      "only a person's resume on the fetch screen ends a freeze")
     if row["fetched_at"] is None:
-        return Check(name, UNKNOWN, "not fetched yet", "the first fetch has not run")
+        return Check(name, WARN if quiet else UNKNOWN, "not fetched yet", "the first fetch has not run")
+    said = (row["cause"], row["detail"])
     reading = (f"{row['status']} at {row['fetched_at'].isoformat(timespec='seconds')}"
-               + (f" ({row['cause']}: {row['detail']})" if row["cause"] or row["detail"] else ""))
+               + (f" ({': '.join(s for s in said if s)})" if any(said) else ""))
     if row["status"] == outcome.AUTH_FAILED:
         return Check(name, FAIL, reading, "the provider refused the stored credential: nothing is "
                                           "collected until it is entered again")
-    if row["status"] == outcome.ERROR:
-        return Check(name, FAIL, reading, "the last fetch failed")
-    if now - row["fetched_at"] > bound:
+    stale = age(row["fetched_at"], now, held) > bound
+    if row["status"] == outcome.ERROR and (again or quiet or not stale):
+        why = ": ".join(s for s in said if s) or "no cause was recorded"
+        if again:
+            return Check(name, FAIL, reading, f"one fetch after another failed, the last: {why}")
+        return Check(name, WARN, reading, f"the last fetch failed: {why}; a FAIL once the next one fails too")
+    if stale:
         if quiet:
             return Check(name, WARN, reading, f"not fetched in {minutes_of(bound)} min, while the "
                                               "backup pauses collection or a fetch run is still going")
         return Check(name, FAIL, reading, f"not fetched in {minutes_of(bound)} min: collection has "
                                           "stopped for it, whatever its last status says")
+    whys = []
     if row.get("oversize_at") is not None and now - row["oversize_at"] < imap.OVERSIZE_SHOWN:
         # not downloaded, and kept at the provider; a person reads it there
-        return Check(name, WARN, reading + f"; message {row['oversize_uid']} of "
-                                           f"{row['oversize_size']} bytes skipped "
-                                           f"{row['oversize_at'].date().isoformat()}",
-                     f"message {row['oversize_uid']} of {name} is {row['oversize_size']} bytes, "
-                     f"over the {imap.MESSAGE_CAP}-byte cap: it was not collected and stays at "
-                     "the provider; read it there")
+        cap = imap.MESSAGE_CAP if row["protocol"] == render.IMAP else render.POP3_CAP
+        reading += (f"; message {row['oversize_uid']} of {row['oversize_size']} bytes skipped "
+                    f"{row['oversize_at'].date().isoformat()}")
+        whys.append(f"message {row['oversize_uid']} of {name} is {row['oversize_size']} bytes, "
+                    f"over the {cap}-byte cap: it was not collected and stays at the provider; "
+                    "read it there")
+    if row["skipped_at"] is not None and not row["kept"]:
+        deletes_on = row["skipped_at"] + datetime.timedelta(days=int(row["window"]))
+        if now < deletes_on:
+            # a WARN from the skip until the provider deletes it, naming the date.
+            # ⛔ Beside the message over the cap, which is another one over POP3: that one waits
+            # for as long as it likes, and this has a day it is gone
+            reading += (f"; message {row['skipped_uidl']} skipped "
+                        f"{row['skipped_at'].date().isoformat()}")
+            whys.append(f"a message was skipped after an hour of failures; the provider deletes it "
+                        f"on {deletes_on.date().isoformat()}: fetch it by hand before then")
+    if whys:
+        return Check(name, WARN, reading, "; ".join(whys))
     if row["skipped_at"] is not None and row["kept"]:
         # nothing deletes it at the provider, so there is no date to fetch it by
         return passed(name, reading + f"; message {row['skipped_uidl']} skipped "
                                       f"{row['skipped_at'].date().isoformat()}, kept at the provider")
-    if row["skipped_at"] is not None:
-        deletes_on = row["skipped_at"] + datetime.timedelta(days=int(row["window"]))
-        if now < deletes_on:
-            # a WARN from the skip until the provider deletes it, naming the date
-            return Check(name, WARN, reading + f"; message {row['skipped_uidl']} skipped "
-                                               f"{row['skipped_at'].date().isoformat()}",
-                         f"a message was skipped after an hour of failures; the provider deletes it "
-                         f"on {deletes_on.date().isoformat()}: fetch it by hand before then")
     return passed(name, reading)
 
 
-def judge_mailboxes(rows, now, bound, quiet):
+def judge_mailboxes(rows, now, bound, quiet, failures=None, held=()):
     if not rows:
         return [Check("external mailboxes", UNKNOWN, "0 rows",
                       "no external mailbox yet: there is no collection to read")]
-    return [judge_mailbox(row, now, bound, quiet) for row in rows]
+    # in the metrics, which leave the machine, by its id and not by its address
+    return [replace(judge_mailbox(row, now, bound, quiet,
+                                  (failures or {}).get(str(row["id"]), {}).get("again", False), held),
+                    label=f"external mailbox {row['id']}")
+            for row in rows]
 
 
 @check("external mailboxes")
+@no_upgrade_stops_on
 def mailboxes(ctx):
     quiet = bool(pause_reason()) or probe.state(FETCH_UNIT) in probe.RUNNING
-    return judge_mailboxes(rows_of(ctx.query(MAILBOXES)), ctx.now,
-                           collection_bound(ctx.settings, timer.timer_period()), quiet)
+    rows = rows_of(ctx.query(MAILBOXES))
+    failures = failing(rows, upstream.load(settings.FETCH_FAILURES))
+    if ctx.keep:
+        try:
+            upstream.save(settings.FETCH_FAILURES, failures)
+        except OSError:
+            pass   # a repeated failure is then seen a run later
+    return judge_mailboxes(rows, ctx.now, collection_bound(ctx.settings, timer.timer_period()),
+                           quiet, failures, pauses())
 
 
-def judge_fetch_runs(shown, now, bound, paused, replaced=False):
+def judge_fetch_runs(shown, now, bound, paused, replaced=False, held=()):
     """The fetch unit's own last run, as the fan-out's is read: a run that fails as a
     whole - a unit that will not start, a configuration the runner refuses, an exception
-    before any row - touches no row, so the rows alone would keep their last `ok`.
-    `replaced`: the last run is of the release an upgrade replaces (`upgrading`)."""
+    before any row - touches no row, so the rows alone would keep their last `ok`. A run that
+    came to its end and failed for a mailbox alone (`runner.EX_UNAVAILABLE`) is no such run:
+    that mailbox's own check judges it.
+    `replaced`: the last run is of the release an upgrade replaces (`upgrading`). `held`: the
+    pauses that ended (`age`)."""
     ended = probe.timestamp(shown["ExecMainExitTimestamp"])
     reading = (f"last run {ended.isoformat(timespec='seconds') if ended else 'never since the boot'}: "
                f"{shown['Result']}, status {shown['ExecMainStatus']}")
@@ -218,18 +305,23 @@ def judge_fetch_runs(shown, now, bound, paused, replaced=False):
         return passed("fetch runs", reading)
     if ended is None:
         return Check("fetch runs", UNKNOWN, reading, "the fetch has not run since the boot")
-    if shown["Result"] != "success" or shown["ExecMainStatus"] != "0":
+    if (shown["Result"], shown["ExecMainStatus"]) == ("exit-code", str(runner.EX_UNAVAILABLE)):
+        reading += ": it came to its end, and a mailbox that failed is judged by its own check"
+    elif shown["Result"] != "success" or shown["ExecMainStatus"] != "0":
         if replaced:
             return Check("fetch runs", WARN, reading, failed_before_upgrade("the fetch", FETCH_UNIT))
-        return Check("fetch runs", FAIL, reading, f"the fetch's last run failed (a mailbox's own "
-                                                  f"failure is named on its row): read "
+        return Check("fetch runs", FAIL, reading, f"the fetch's last run failed as a whole: read "
                                                   f"`journalctl -u {FETCH_UNIT}`")
-    if now - ended > bound:
+    if age(ended, now, held) > bound:
         if paused:
             return Check("fetch runs", WARN, reading, paused)
         return Check("fetch runs", FAIL, reading, f"no fetch run finished in {minutes_of(bound)} min: "
                                                   "nothing is collected")
     return passed("fetch runs", reading)
+
+
+# the runner's own line for one (`say_unchecked`): the words anywhere else are a provider's
+UNCHECKED = re.compile(rf"^maildivvy-fetch: \S+: maildivvy: {re.escape(retrieval.UNCHECKED)}: ")
 
 
 def judge_retrieval(lines, hours):
@@ -239,7 +331,7 @@ def judge_retrieval(lines, hours):
     if not lines:
         return Check("retrieval check", UNKNOWN, f"no fetch line in the last {hours} h",
                      "the fetch has not run in the window: there is nothing to read")
-    unchecked = sum(1 for line in lines if retrieval.UNCHECKED in line)
+    unchecked = sum(1 for line in lines if UNCHECKED.match(line))
     reading = f"{unchecked} delivery(ies) unchecked in the last {hours} h ({len(lines)} fetch lines read)"
     if unchecked:
         return Check("retrieval check", WARN, reading,
@@ -260,7 +352,7 @@ def fetch_runs(ctx):
     shown = probe.show(FETCH_UNIT, "ActiveState", "Result", "ExecMainStatus", "ExecMainExitTimestamp",
                        "ExecMainStartTimestamp")
     return judge_fetch_runs(shown, ctx.now, collection_bound(ctx.settings, timer.timer_period()),
-                            pause_reason(), upgrading())
+                            pause_reason(), upgrading(), pauses())
 
 
 def judge_windows(rows, state):
@@ -303,6 +395,7 @@ def judge_windows(rows, state):
 
 
 @check("deletion windows")
+@no_upgrade_stops_on
 def windows(ctx):
     rows = rows_of(ctx.query(MAILBOXES))
     return judge_windows(rows, ctx.helper("store", "fetch_state") if rows else {})
@@ -354,14 +447,13 @@ def fetch_timer(ctx):
                        pause_reason())
 
 
-# every IMAP mailbox's snapshot asked for, begun or ended. `snapshot_paused_since` is
-# when the slices began to leave it paused (`fetch/snapshot.py`), the last column when it
-# began or, not begun yet, was asked for.
-SNAPSHOTS = f"""SELECT e.address, e.snapshot_status, e.snapshot_finished_at, e.snapshot_paused_since,
-                       e.snapshot_detail, e.snapshot_refused, e.snapshot_left_out,
-                       coalesce(e.snapshot_started_at, e.snapshot_requested_at)
-                  FROM external_mailbox e
-                 WHERE e.snapshot_status IS NOT NULL OR {snapshot.WANTED} ORDER BY e.address"""
+# every IMAP mailbox's snapshot, asked for, begun or ended. `paused_since` is when
+# the slices began to leave it paused (`fetch/snapshot.py`), the last column when it began
+# or, not begun yet, was asked for.
+SNAPSHOTS = """SELECT e.address, s.status, s.finished_at, s.paused_since, s.detail, s.refused,
+                      s.left_out, s.gone, coalesce(s.started_at, s.asked_at)
+                 FROM external_mailbox_snapshot s
+                 JOIN external_mailbox e ON e.id = s.external_mailbox_id ORDER BY e.address"""
 SNAPSHOT_PAUSED = datetime.timedelta(days=1)
 # Far past what a slice every ten minutes takes to copy a mailbox, so a snapshot asked for or
 # under way for longer is one no slice is taking: its mailbox disabled, unmapped or switched
@@ -371,7 +463,8 @@ SNAPSHOT_SLOW = datetime.timedelta(days=7)
 
 def judge_snapshots(rows, total, now):
     """WARN for a snapshot that failed, that ended done without messages the provider refused
-    to send or folders it left out, that its slices have left paused for longer than a day,
+    to send, folders it left out or folders gone at the provider, which a fault that hides
+    one for an hour looks like too, that its slices have left paused for longer than a day,
     or that was asked for or began longer than SNAPSHOT_SLOW ago and is still not done.
     None ends by itself: a failed or incomplete one is never taken up again until
     a person discards it, a paused one is retried by every slice and still stopped, and a
@@ -379,7 +472,7 @@ def judge_snapshots(rows, total, now):
     The count of rows read is the control that none was read at all."""
     reading = f"{len(rows)} snapshot(s) of {total} external mailbox(es)"
     late = []
-    for address, status, finished, paused, detail, refused, left_out, since in rows:
+    for address, status, finished, paused, detail, refused, left_out, gone, since in rows:
         said = f": {detail}" if detail else ""
         if status == snapshot.FAILED:
             late.append(f"{address} failed at {finished.isoformat(timespec='seconds')}{said}")
@@ -387,6 +480,8 @@ def judge_snapshots(rows, total, now):
             missing = [f"{refused} message(s) the provider refused to send"] if refused else []
             if left_out:
                 missing.append(f"{left_out} folder(s) it left out")
+            if gone:
+                missing.append(f"{gone} folder(s) gone at the provider")
             if missing:
                 late.append(f"{address} done without {' and '.join(missing)}{said}")
         elif status == snapshot.PAUSED and (paused is None or now - paused > SNAPSHOT_PAUSED):
@@ -395,14 +490,14 @@ def judge_snapshots(rows, total, now):
                     else paused.isoformat(timespec="seconds"))
             late.append(f"{address} paused since {when}{said}")
         elif now - since > SNAPSHOT_SLOW:
-            late.append(f"{address} {'asked for' if status is None else 'under way'} since "
+            late.append(f"{address} {'asked for' if status == snapshot.ASKED else 'under way'} since "
                         f"{since.isoformat(timespec='seconds')} and not done{said}")
     if late:
         return Check("snapshots", WARN, reading,
                      "a snapshot of an IMAP mailbox's folders failed or ended without messages "
-                     "the provider refused or folders it left out, which nothing takes up again "
-                     "until it is discarded "
-                     "on the mailbox's page, or has been paused for longer than a day, or "
+                     "the provider refused, folders it left out or folders gone at the provider "
+                     "(check that each was deleted there before the old account is closed), which "
+                     "nothing takes up again until it is discarded on the mailbox's page, or has been paused for longer than a day, or "
                      "under way for longer than a week, which its mailbox being disabled or "
                      "no longer IMAP, or its detail, explains: " + "; ".join(late))
     return passed("snapshots", reading + ", none failed, without messages or folders, paused "
@@ -415,7 +510,7 @@ def snapshots(ctx):
     return judge_snapshots(ctx.query(SNAPSHOTS), ctx.query(MAILBOX_COUNT)[0][0], ctx.now)
 
 
-COLLECTION = [mailboxes, fetch_runs, retrieval_check, windows, fetcher, fetch_timer, snapshots]
+COLLECTION = [mailboxes, fetch_runs, retrieval_check, windows, fetcher, fetch_timer, recorded, snapshots]
 
 
 # --- store ------------------------------------------
@@ -469,7 +564,7 @@ def judge_ledger(reading, name="daily ledger"):
     renumbered = [f"{label} {folder}" for label, d in domains.items()
                   for folder in d.get("renumbered", ())]
     if renumbered:
-        # the pass's next tick repairs it, and the fan-out check reads that (`0100`)
+        # the pass's next tick sets it right, and the skips' check reads that
         reading_ += (f" ({'; '.join(renumbered)} not counted: its cursor is not what it was, "
                      "which the pass's next tick sets right)")
     if deliveries == 0 and not unrecorded:
@@ -492,13 +587,32 @@ def judge_ledger(reading, name="daily ledger"):
 
 
 def judge_links(reading):
-    """Both link-count classes present, or the check does not measure hardlinks."""
-    several = sum(d["several_names"] for d in reading["domains"].values())
-    one = sum(d["one_name"] for d in reading["domains"].values())
-    text = f"{several} archive message(s) at several names, {one} at one"
-    if not several or not one:
-        return Check("link classes", UNKNOWN, text, "the store does not hold both a message fanned "
-                                                    "out and one kept by the archive alone yet")
+    """People's names are the archive's files, or the ledger's check measures nothing:
+    it knows a person's name for an archive message by its inode.
+
+    ⛔ JUDGED BY THE COPIES THEMSELVES, NEVER BY "NO MESSAGE AT SEVERAL NAMES". That is
+    ordinary where people deleted what they were given or the archive's own copies are gone,
+    and on a store put back without its links it lasts only until the next mail is linked.
+    A few copies are a message put back by hand; more of them than of links is a store."""
+    domains = reading["domains"]
+    several = sum(d["several_names"] for d in domains.values())
+    one = sum(d["one_name"] for d in domains.values())
+    # a pass kept by a release that did not count them has no `copied`
+    copied = {label: d.get("copied", 0) for label, d in domains.items()}
+    text = (f"{several} archive message(s) at several names, {one} at one, "
+            f"{sum(copied.values())} held by people as copies")
+    if not any(d["deliveries"] for d in domains.values()):
+        return Check("link classes", UNKNOWN, text, "no delivery row yet: no message has reached "
+                                                    "anybody to be linked")
+    unlinked = [f"{label}: {count} message(s)" for label, count in copied.items()
+                if count > domains[label]["several_names"]]
+    if unlinked:
+        return Check("link classes", WARN, text,
+                     f"people's mailboxes hold files of their own where the archive's should be "
+                     f"linked ({'; '.join(unlinked)}): the store was put back without its hard "
+                     "links, each copy takes its size again, and the ledger's checks cannot see "
+                     "these names. If it was only now restored, restore it again with a tool "
+                     "that keeps them (tar, rsync -H)")
     return passed("link classes", text)
 
 
@@ -518,14 +632,7 @@ def load_window(path=None):
 
 def save_window(record, path=None):
     """Replace the record whole, health's alone (0600): a carried finding names an inode."""
-    path = Path(path or settings.LEDGER_WINDOW)
-    temporary = path.with_name(f".{path.name}.partial")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as handle:
-        os.fchmod(handle.fileno(), 0o600)   # a partial left by a stopped run keeps its mode
-        json.dump(record, handle)
-        handle.write("\n")
-    os.replace(temporary, path)
+    replace_whole(path or settings.LEDGER_WINDOW, json.dumps(record) + "\n", mode=0o600)
 
 
 def given(names):
@@ -623,18 +730,23 @@ def judge_pass(record, now, conf):
 
 @check("daily ledger")
 def daily_ledger(ctx):
-    return judge_pass(probe.load_json(settings.LEDGER_PASS), ctx.now, ctx.settings)
+    """⛔ A MESSAGE THE PASS MOVED PAST STOPS NO UPGRADE: what records it is the pass's own
+    command, which refuses to run under the upgrade's record, so step 17 could never pass. A
+    name with no delivery row still does, since a migration may have lost the row."""
+    record = probe.load_json(settings.LEDGER_PASS)
+    found = judge_pass(record, ctx.now, ctx.settings)
+    if found[0].state != FAIL or any(d["findings"] for d in record["reading"]["domains"].values()):
+        return found
+    return not_the_upgrades(found)
 
 
-def renumbered_folders(lines, marker=None):
-    """The archive folders the pass named with `marker` (by default the stop of a folder
-    renumbered before its rows were named, `0100`), from its own lines, each once, in the
-    order first named."""
-    marker = marker or pass_.UNNAMED
+def renumbered_folders(lines):
+    """The archive folders the pass found numbered again and set right, from its own
+    lines, each once, in the order first named."""
     folders = []
     for line in lines:
-        if line.startswith(marker):
-            folder = " ".join(line[len(marker):].split(":", 1)[0].split())
+        if line.startswith(pass_.RENUMBERED):
+            folder = " ".join(line[len(pass_.RENUMBERED):].split(":", 1)[0].split())
             if folder and folder not in folders:
                 folders.append(folder)
     return folders
@@ -665,11 +777,9 @@ def going_too_long(started, now, conf):
     return started is not None and now - started > datetime.timedelta(minutes=conf.fanout_minutes)
 
 
-def judge_fanout(active, paused, shown, now, conf, lines=(), previous=None, replaced=False):
-    """`lines` are the pass's own lines of the window, read when its last run failed;
-    `previous` is the run before one going (`running_since`); `replaced`, that the last run
-    is of the release an upgrade replaces (`upgrading`). A renumbering still stops it: its
-    way out is the previous release's."""
+def judge_fanout(active, paused, shown, now, conf, previous=None, replaced=False, held=()):
+    """`previous` is the run before one going (`running_since`); `replaced`, that the last run
+    is of the release an upgrade replaces (`upgrading`); `held`, the pauses that ended (`age`)."""
     found = [judge_timer("fan-out timer", PASS_TIMER, active, paused)]
     going = running_since(shown, previous)
     if going is not None:
@@ -677,7 +787,6 @@ def judge_fanout(active, paused, shown, now, conf, lines=(), previous=None, repl
         ended = probe.timestamp(shown["ExecMainExitTimestamp"]) if previous is None else previous[0]
     else:
         ended, reading = last_run(shown)
-    renumbered = renumbered_folders(lines)
     if going is not None and succeeded(shown):
         if going_too_long(started, now, conf) and not paused:
             found.append(Check("fan-out", WARN, reading,
@@ -688,19 +797,12 @@ def judge_fanout(active, paused, shown, now, conf, lines=(), previous=None, repl
             found.append(passed("fan-out", reading))
     elif ended is None:
         found.append(Check("fan-out", UNKNOWN, reading, "the pass has not run yet"))
-    elif not succeeded(shown) and renumbered:
-        found.append(Check("fan-out", FAIL, reading,
-                           "the archive's numbering changed before the ledger's rows had their "
-                           f"archive names, and nothing is linked from {'; '.join(renumbered)}: "
-                           "go back to the previous release and run its `maildivvy-pass "
-                           f"--renumber`, as `journalctl -u {PASS_UNIT} -g '{pass_.UNNAMED}'` "
-                           "says, then upgrade again"))
     elif not succeeded(shown) and replaced:
         found.append(Check("fan-out", WARN, reading, failed_before_upgrade("the pass", PASS_UNIT)))
     elif not succeeded(shown):
         found.append(Check("fan-out", FAIL, reading, f"the pass's last run failed: read "
                                                      f"`journalctl -u {PASS_UNIT}`"))
-    elif now - ended > datetime.timedelta(minutes=conf.fanout_minutes) and not paused:
+    elif age(ended, now, held) > datetime.timedelta(minutes=conf.fanout_minutes) and not paused:
         found.append(Check("fan-out", FAIL, reading, f"no pass in {conf.fanout_minutes} min"))
     else:
         found.append(passed("fan-out", reading))
@@ -732,13 +834,8 @@ def show_run(unit):
 @check("fan-out")
 def fanout(ctx):
     shown, previous = show_run(PASS_UNIT)
-    going = running_since(shown, previous)
-    last = going[2] if going else shown
-    lines = ()
-    if not succeeded(last) and (going or probe.timestamp(shown["ExecMainExitTimestamp"])):
-        lines = probe.journal(ctx.ago(minutes=ctx.settings.fanout_minutes), f"--unit={PASS_UNIT}")
     return judge_fanout(probe.is_active(PASS_TIMER), pause_reason(), shown, ctx.now, ctx.settings,
-                        lines, previous, upgrading())
+                        previous, upgrading(), pauses())
 
 
 def judge_provider_requests(shown, previous=None, now=None, conf=None, replaced=False):
@@ -778,15 +875,15 @@ def provider_requests(ctx):
 def judge_skipped(lines, hours):
     """Messages the pass could not record and moved past: one line each,
     counted. Nobody has such a message until it is recorded by hand. And the archive
-    folders whose numbering the pass found changed and set right (`0100`): nothing is
+    folders whose numbering the pass found changed and set right: nothing is
     lost by it, but an index tree went missing or was put back, which is the operator's
     to know of.
     ⛔ The control: the window holds the pass unit's own lines at all."""
     if not lines:
         return Check("fan-out skips", UNKNOWN, f"no pass line in the last {hours} h",
                      "the pass has not run in the window: there is nothing to read")
-    skipped = sum(1 for line in lines if pass_.SKIPPED in line)
-    renumbered = renumbered_folders(lines, pass_.RENUMBERED)
+    skipped = sum(1 for line in lines if line.startswith(pass_.SKIPPED))
+    renumbered = renumbered_folders(lines)
     reading = f"{skipped} message(s) skipped in the last {hours} h ({len(lines)} pass lines read)"
     if renumbered:
         reading += f", {len(renumbered)} archive folder(s) renumbered"
@@ -797,8 +894,8 @@ def judge_skipped(lines, hours):
                         f"`journalctl -u {PASS_UNIT} -g '{pass_.SKIPPED}'`")
     if renumbered:
         problems.append(f"Dovecot numbered {'; '.join(renumbered)} again (an index tree lost or "
-                        "put back) and the pass gave the rows their files' new numbers by base "
-                        "name, recording any file no row named: read "
+                        "put back) and the pass moved its cursor to the new numbers, recording "
+                        "any file no row named: read "
                         f"`journalctl -u {PASS_UNIT} -g '{pass_.RENUMBERED}'`")
     if problems:
         return Check("fan-out skips", WARN, reading, "; ".join(problems))
@@ -845,7 +942,7 @@ DRAINERS = (PASS_UNIT, REQUESTS_UNIT)
 def judge_left_running(first, second, drainer_alive):
     """A row `running` at both reads, with no drainer alive between them, is one a killed
     pass left: the claim commits before its handler runs, so nothing finishes it
-    and only the next run of its drainer fails it. A drainer alive between the reads may hold
+    but the next run of its drainer. A drainer alive between the reads may hold
     it; one that was not cannot have taken it after the first read and still hold it."""
     left = [] if drainer_alive else [row for row in second if row in first]
     reading = f"{len(second)} running" + (", the pass is performing" if drainer_alive else "")
@@ -853,35 +950,45 @@ def judge_left_running(first, second, drainer_alive):
         return Check("requests left running", FAIL, reading,
                      "the pass was stopped while performing "
                      + "; ".join(f"{kind} {target} (request {rid})" for rid, kind, target in left[:5])
-                     + ": its next run marks each failed, then ask again "
+                     + ": its next run marks each done, or failed: then ask again "
                      "(administration guide, A request left running)")
     return passed("requests left running", reading)
 
 
 @check("requests left running")
+@no_upgrade_stops_on
 def left_running(ctx):
     first = ctx.query(RUNNING_REQUESTS)
     alive = any(probe.state(unit) in probe.RUNNING for unit in DRAINERS)
     return judge_left_running(first, ctx.query(RUNNING_REQUESTS), alive)
 
 
+# The oldest request the pass has not taken up yet, or, with none, the oldest of all; and
+# the top-up or connect it is working through, put back between two runs with the count of
+# what it linked so far.
 OLDEST_QUEUED = """
-    SELECT kind, target, created_at, count(*) OVER () FROM request
-     WHERE state = 'queued' ORDER BY created_at, id LIMIT 1
+    SELECT kind, target, created_at, count(*) OVER (), payload ? 'linked',
+           first_value(CASE WHEN payload ? 'linked' THEN concat(kind, ' ', target,
+                                 ' is linking, ', payload ->> 'linked', ' message(s) so far') END)
+               OVER (ORDER BY payload ? 'linked' DESC, created_at, id)
+      FROM request WHERE state = 'queued' ORDER BY payload ? 'linked', created_at, id LIMIT 1
 """
 
 
-def judge_queued(oldest, active, paused, now, conf):
-    """The oldest queued request, against the bound, while the pass's timer runs: a timer
-    stopped on purpose or not is the fan-out timer's own reading."""
+def judge_queued(oldest, active, paused, now, conf, held=()):
+    """The oldest queued request, against the bound, while the pass runs: one held by a pause,
+    or by a stopped timer, is the fan-out timer's own reading, and the time of one that ended
+    (`held`) is no wait for the pass (`age`). One the pass is working through is not waiting,
+    however old it is."""
     if oldest is None:
         return passed("request queue", "nothing queued")
-    kind, target, created_at, count = oldest
+    kind, target, created_at, count, begun, linking = oldest
     minutes = (now - created_at).total_seconds() / 60
-    reading = f"{count} queued, the oldest {minutes:.0f} min ago"
+    waiting = None if begun else f"the oldest not begun {minutes:.0f} min ago"
+    reading = f"{count} queued, " + ", ".join(part for part in (waiting, linking) if part)
     if not active or paused:
-        return passed("request queue", f"{reading}, the pass's timer stopped")
-    if minutes > conf.request_queued_minutes:
+        return passed("request queue", f"{reading}, " + ("the pass paused" if paused else "the pass's timer stopped"))
+    if not begun and age(created_at, now, held) > datetime.timedelta(minutes=conf.request_queued_minutes):
         return Check("request queue", WARN, reading,
                      f"{kind} {target} has waited over {conf.request_queued_minutes} min: the pass has "
                      f"not reached it; read `journalctl -u {PASS_UNIT}` and "
@@ -893,13 +1000,14 @@ def judge_queued(oldest, active, paused, now, conf):
 def request_queue(ctx):
     rows = ctx.query(OLDEST_QUEUED)
     return judge_queued(rows[0] if rows else None, probe.is_active(PASS_TIMER), pause_reason(),
-                        ctx.now, ctx.settings)
+                        ctx.now, ctx.settings, pauses())
 
 
 # a mailbox whose last fetch was held because the archive's store could not take
 # mail. Deactivated rows are not fetched, so their last cause is history.
-STORE_HELD = f"""SELECT e.address, e.last_fetch_at FROM external_mailbox e
-                  WHERE e.last_fetch_cause = '{outcome.STORE}' AND e.state = 'active'
+STORE_HELD = f"""SELECT e.address, run.last_fetch_at FROM external_mailbox e
+                  JOIN external_mailbox_run run ON run.external_mailbox_id = e.id
+                  WHERE run.last_fetch_cause = '{outcome.STORE}' AND e.state = 'active'
                   ORDER BY e.address"""
 MAILBOX_COUNT = "SELECT count(*) FROM external_mailbox"
 
@@ -919,6 +1027,7 @@ def judge_store_hold(held, total):
 
 
 @check("store hold")
+@no_upgrade_stops_on
 def store_hold(ctx):
     return judge_store_hold(ctx.query(STORE_HELD), ctx.query(MAILBOX_COUNT)[0][0])
 
@@ -994,6 +1103,10 @@ DATABASE = [database_answers, schema_version]
 # --- backup -------------------------------------------------------
 
 
+# hours; a run may also end while the checks are going
+AHEAD = archive.AHEAD.total_seconds() / 3600
+
+
 def judge_backup(record, now, conf):
     """The newest dump of the database and the fetch state, and whether the product's own run
     of the operator's store copy failed; never the store's copy itself."""
@@ -1005,8 +1118,13 @@ def judge_backup(record, now, conf):
     except (KeyError, TypeError, ValueError):
         raise Unreadable(f"{backup_status.STATUS} does not say when its run was taken") from None
     hours = (now - taken).total_seconds() / 3600
-    reading = (f"{record['stamp']}, {hours:.0f} h old, {record.get('tables')} tables, "
-               f"{record.get('rows')} rows, {record.get('state_entries')} state entries")
+    held = (f"{record.get('tables')} tables, {record.get('rows')} rows, "
+            f"{record.get('state_entries')} state entries")
+    if hours < -AHEAD:
+        return Check("newest run", WARN, f"{record['stamp']}, dated {-hours:.0f} h from now, {held}",
+                     "taken when the clock was wrong, or it is wrong now: whether the daily backup "
+                     "still runs cannot be told from it. Set the clock right and run maildivvy-backup")
+    reading = f"{record['stamp']}, {hours:.0f} h old, {held}"
     if hours > conf.backup_hours:
         return Check("newest run", FAIL, reading, f"older than {conf.backup_hours} h: the daily "
                                                   "backup has not run")
@@ -1014,6 +1132,12 @@ def judge_backup(record, now, conf):
     if isinstance(copy, str) and copy.startswith("failed"):
         return Check("newest run", WARN, reading, f"its store copy {copy}: {restore_point(record, now)}; "
                                                   f"read `journalctl -u {BACKUP_UNIT}`")
+    if copy == backup_status.UNFINISHED:
+        if hours > conf.pause_hours:   # as long as the backup's unit may run
+            return Check("newest run", WARN, reading, "its store copy was stopped before it ended: "
+                                                      f"{restore_point(record, now)}; read "
+                                                      f"`journalctl -u {BACKUP_UNIT}`")
+        reading += ", its store copy not finished yet"
     return passed("newest run", reading)
 
 
@@ -1029,8 +1153,9 @@ def restore_point(record, now):
         taken = datetime.datetime.strptime(paired, "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
     except (TypeError, ValueError):
         raise Unreadable(f"{backup_status.STATUS} names no run as the newest with a store copy") from None
+    hours = (now - taken).total_seconds() / 3600
     return (f"the newest run with a store copy to restore with is {paired}, "
-            f"{(now - taken).total_seconds() / 3600:.0f} h old")
+            + (f"dated {-hours:.0f} h from now" if hours < -AHEAD else f"{hours:.0f} h old"))
 
 
 @check("newest run")

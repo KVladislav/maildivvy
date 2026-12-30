@@ -8,6 +8,22 @@
 #     Login aborted: Connection closed (auth failed, 1 attempts in 6 secs) (auth_failed): user=<...>, ...
 # depending on how the client left, so the words before the parenthesis are not
 # pinned; the address is taken from `rip=` and nowhere else in the line.
+#
+# ⛔ THE LAST THING A CLIENT DID WORDS THE LINE, NOT THE REFUSAL. A connection reset
+# puts a parenthesis of its own before the reason, `read(size=380) failed: Connection reset by
+# peer (auth failed, ...)`, and one more command after the refusal has the reason name that
+# command: `(tried to use unsupported auth mechanism, 2 attempts ...)`. A guesser ending so was
+# never counted. Of those reasons a first attempt is no failed login: it takes two. Both were
+# measured. Read in Dovecot's source and not seen on a server: OpenSSL's own words stand there
+# too, and for an alert it has no name for, which a client may send, they are `reason(1200)`. So
+# nothing is asked of what comes before the reason; the caller can put words there, or in the
+# login name, and only have itself counted, since the address is still the one below.
+#
+# ⛔ FROM THE LAST `rip=`, NEVER THE FIRST. Dovecot writes the login name as the client sent
+# it, `>` and `,` included, and the method's name too: `user=<[^>]*>, rip=<HOST>` read the
+# name `a>, rip=198.51.100.1, x=<` as that address, and five failed logins had the machine
+# ban whoever the caller named (measured on 0.5.0). What follows the server's own `rip=` is
+# all the server's, so the greedy `.*` ends there, whatever the name holds.
 [Definition]
 failregex = %(known/failregex)s
-            ^Login aborted: [^(]*\(auth failed, \d+ attempts(?: in \d+ secs)?\) \(\w+\): user=<[^>]*>(?:, method=\S+)?, rip=<HOST>(?:,|$)
+            ^Login aborted: .*?\((?:auth failed, \d+|(?:client didn't finish SASL auth|auth aborted by client|tried to use unsupported auth mechanism|sent invalid base64 in response), (?:[2-9]|\d\d+)) attempts(?: in \d+ secs)?\) \(\w+\): user=<.*, rip=<HOST>(?:,|$)

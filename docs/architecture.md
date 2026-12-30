@@ -29,9 +29,12 @@ Maildivvy is sized for a small organisation:
   ten sessions a minute.
 - An import of years of old mail brings far more at once. Measured with half a million
   imported messages in one archive on a small test machine: Dovecot's index takes about
-  400 bytes a message, and its full-text index about 3.3 KB a message once searched, in
-  the archive and in every mailbox given the history; a top-up links about 900 messages
-  a second.
+  400 bytes a message, and its full-text index about 4.7 KB a message once searched, in
+  the archive and in every mailbox given the history (it follows the text, not the
+  attachments; one that would take the room mail needs is stopped and removed); a top-up links 900 to 5,000 messages a second. A million in one archive is
+  the most that has been measured; larger imports, and several large archives at once, have
+  not
+  ([Importing mail](administration.md#7-importing-mail-from-a-directory-of-message-files)).
 - None of this needs a queueing system, a second database or a search cluster.
 
 ## Components
@@ -75,7 +78,10 @@ Each is a separate process with its own operating-system user and database role:
   of message files into a domain archive's INBOX for the pass to record, or into a
   person's Sent with the archive's name for it.
 - **backup**: pauses collection, fan-out and the snapshots' slices, dumps the database
-  and the fetch state together, runs the operator's store copy, and resumes.
+  and the fetch state together, runs the operator's store copy, and resumes. A pause is a
+  file: while it is there, the units that collect, fan out and take slices refuse to start,
+  and their timers stay on. It waits for a run already going, one started by hand and the
+  file an import has in hand included.
 - **health**: checks fifteen subsystems every five minutes and keeps a JSON report for
   the operator's monitoring, and when asked, a Prometheus textfile for node_exporter.
   The administration interface reads the same report, with its age, and runs nothing.
@@ -102,7 +108,9 @@ mail a person sends.
    timeout. mpop retrieves
    one message at a time and pipes it into the delivery filter, and records it as
    retrieved only when the filter succeeded, so a failure leaves that message and every
-   later one at the provider for the next run.
+   later one at the provider for the next run. A message over 256 MiB is passed over: it is
+   not downloaded, not recorded and never deleted there, and a listing session, once an hour
+   at most, finds its identifier and size for the journal, health and the interface.
 
    A mailbox collected over IMAP is read by the runner's own client, under the same
    lock, timeout and outcomes. It speaks implicit TLS alone, verified as mpop's is, and
@@ -120,16 +128,23 @@ mail a person sends.
    mark, and the protocol changes only while the mailbox is disabled. A message refused
    for an hour is skipped by moving the mark past it, and stays at the provider. That
    hour is one of runs that stopped on the message, at least ten of them: a run that
-   never reached it, and the time in which nothing ran, count nothing.
+   never reached it, and the time in which nothing ran, count nothing. A run whose time
+   or connection ended inside the first message it asked for stopped on that message, over
+   POP3 too, where such runs also skip nothing under ten.
 2. **Scan and mark.** The delivery filter applies its own size gate, asks ClamAV and
    then rspamd, and decides spam once, against the domain's threshold. It never rejects:
    it files. An infected or unscanned message is withheld. If the antivirus is down the
    filter exits with a temporary failure, so the message waits at the provider; past a
-   one-hour bound it is delivered marked *unavailable*. A scan that fails while ClamAV
+   one-hour bound it, and what comes after it until the antivirus answers again, is
+   delivered marked *unavailable*. A scan that fails while ClamAV
    still answers a `PING` on a new connection is about that message, not an outage: the
    message is withheld as unscanned, with a report saying the scanner failed on it, and
-   nothing waits.
-3. **Store.** The filter hands the message to Dovecot's delivery agent. A clean message
+   nothing waits. Spam is marked in the Subject and by a notice in the text. A message too
+   large or too intricate to be read within a bound on time and memory is marked in its
+   Subject alone; if it is withheld, its report says what could not be read.
+3. **Store.** The filter hands the message to Dovecot's delivery agent, in a file that holds
+   the whole of it: whatever stops the filter, the archive has all of a message or none of
+   it. A clean message
    goes into the domain archive's INBOX; a withheld one into the archive's quarantine,
    with a report in INBOX in its place. Nothing is delivered anywhere but the archive, and
    a stored file is never rewritten.
@@ -138,15 +153,17 @@ mail a person sends.
    hardlink in the mailbox of every person who receives in that domain, with a delivery
    row each - none for a withheld message, or for spam where the domain keeps spam back.
    It fsyncs the directories it linked into, commits, and moves the cursor last. A failed
-   domain rolls back and repeats next minute. No one message can hold a domain's cursor:
+   domain repeats next minute from the message it failed on, whose rows and names it takes
+   back; what it recorded before that message stays. No one message can hold a domain's cursor:
    a header that will not parse is stored as nothing, a Message-ID too long for the
    ledger's index is stored as its SHA-256 digest, and a message the database still
    refuses is rolled back alone and passed, with one log line that names the command
    recording it by hand. Then it drains the interface's request queue, one request per
    transaction. A connect and a top-up link in batches of 10,000 messages, a transaction
-   each, and go back in the queue, in their place, once the run has drained for two
-   minutes: the next run fans out before it goes on with them, so a top-up of any size
-   holds new mail back by those two minutes and one batch. A request that fails takes
+   each, and go back in the queue once the run has drained for two minutes: the next run
+   fans out before it goes on with them, so a top-up of any size holds new mail back by
+   those two minutes and one batch. Every other request goes before the top-ups, and each
+   run links at least one batch of the oldest top-up. A request that fails takes
    back the names it made that no commit accounts for, also when the database went away
    under it, and a top-up asked again goes on from what is linked. A refetch, a password check, an enable, the deletion of an external
    mailbox and the discard of a snapshot wait on a provider or a snapshot's slice for up
@@ -184,8 +201,8 @@ pass, and nothing in it reaches anyone.
   snapshot. A snapshot of a mailbox switched to POP3 is taken no further: it stays as it
   was, shown on the mailbox's page, until it is discarded. Health warns for a snapshot
   failed, paused for longer than a day, done without messages the provider refused to
-  send or folders it left out, or asked for or under way for longer than 7 days, which
-  no slice is taking.
+  send, folders it left out or folders gone at the provider, or asked for or under way for
+  longer than 7 days, which no slice is taking.
 - A snapshot is in no dump; the operator's store copy carries it. The backup and the
   upgrade pause its slices. Deleting the mailbox removes it, and a discard, which waits
   for a slice that is running, removes it alone.
@@ -211,8 +228,8 @@ domain; it creates no domain, person or mailbox.
 - After 2,000 files the run waits for the pass to record them, so one minute's fan-out
   holds no more than that; it stops, to be run again, for another import of the domain,
   a backup's or an upgrade's pause, the reserve, the pass not recording in 30 minutes, a
-  store refusing a write, the database going away under it, or a deletion in the domain
-  waiting for it.
+  store refusing a write, the database going away under it, or a deletion or a transfer
+  in the domain waiting for it.
 - Each file gets a result line, `imported`, `duplicate` or `refused` and why.
 - People get the history by a top-up, which names an imported message as read mail in a
   subscribed folder of its year, `Archives/<YYYY>` (the UTC year of its received moment),
@@ -227,7 +244,9 @@ domain; it creates no domain, person or mailbox.
    milter refuses a From address that is not the external mailbox's own, then scans the
    message with ClamAV before Postfix queues it. A message ClamAV fails on while it still
    answers a `PING` is refused for good, whatever the domain's too-large-to-scan setting
-   says; while ClamAV does not answer, the refusal is temporary. It never rewrites.
+   says; while ClamAV does not answer, the refusal is temporary. It never rewrites. A
+   connection older than the person's password is refused and closed, so a new password
+   also stops a client that signed in with the old one.
 3. **Relay.** Postfix picks the relay host and credential by sender, and logs in with the
    mailbox's SMTP login, else its POP3 login, else the address. It verifies the
    provider's certificate against the configured host name before it sends the password,
@@ -261,7 +280,7 @@ paths. The product fixes its own layout: paths are not settings.
 
 | user | runs |
 |---|---|
-| `vmail` | the fetch runner and mpop, the snapshots' slices, the delivery filter, the pass, the import, the Sent hook; owns the store, the snapshots in it, the indexes and the fetch state. Its uid and gid are fixed install settings, the same on every rebuild |
+| `vmail` | the fetch runner and mpop, the snapshots' slices, the delivery filter, the pass, the import, the index guard, the Sent hook; owns the store, the snapshots in it, the indexes and the fetch state. Its uid and gid are fixed install settings, the same on every rebuild |
 | `maildivvy-milter` | the sender milter |
 | `maildivvy-admin` | the administration application; database rows only, nothing on the mail disks |
 | `maildivvy-health` | health, with a read-only database role; two socket-activated helpers read for it what it cannot, one as `vmail` and one as root |
@@ -296,7 +315,8 @@ on back from the catalog.
 | `/etc/maildivvy/install.yml` | the installer's settings, no secret; `0600` root |
 | `/etc/maildivvy/version` | the installed release's version, written once every step passed |
 | `/etc/maildivvy/installing` | the release a first installation is installing, until its steps passed |
-| `/etc/maildivvy/upgrade-paused.json` | the collection, fan-out and snapshot timers an upgrade paused, until a run starts them again |
+| `/etc/maildivvy/upgrade-paused.json` | an upgrade's pause of collection, fan-out and the snapshots' slices, and the programs it stopped, until a run finishes |
+| `/etc/maildivvy/last-upgrade-paused.json` | from when to when the last such pause lasted, for health |
 | `/etc/maildivvy/upgrade-held` | the stamp of the backup taken before an upgrade's migrations, while that upgrade has not finished |
 | `/etc/maildivvy/disks.json` | the disk mode and, in separate mode, the store and index filesystems' UUIDs |
 | `/etc/maildivvy/certificate.json` | the certificate mode, name and paths; no secret |
@@ -311,19 +331,21 @@ Logs go to the journal.
 
 ## Database schema
 
-One initial schema, `schema/0001_initial.sql`, and migrations after it. An upgrade applies
-the migrations before its steps replace the programs, so a migration only adds: what the
-previous release still reads or writes is removed or narrowed a release later, and the
-applier refuses a migration that narrows without saying why the previous release is not
-affected. The main tables:
+One initial schema, `schema/0001_initial.sql`, and migrations after it. An upgrade stops
+every program that reads the database, then applies the migrations the machine lacks in one
+transaction: all of them, or none. The applier ends every run by reading the grants the
+schema relies on back from the database. The main tables:
 
 - **`external_mailbox`**: the provider mailbox in front of a domain: address, the
   protocol it is collected over (POP3 or IMAP), the collection and SMTP logins, hosts and
   ports (the `pop3_` columns hold the IMAP server's too), pinned certificate fingerprints,
   the deletion window or whether mail is kept at the provider (always, for IMAP), the
-  stored credential (cleared whenever a host changes), the fetch's state, an IMAP
-  mailbox's mark (cleared whenever its protocol, host or login changes), and its
-  snapshot's state.
+  stored credential (cleared whenever a host changes).
+- **`external_mailbox_run`**: one row for each of those, with what its fetches and password
+  checks left: the last outcome, the bounded retry, a hold, and an IMAP mailbox's mark
+  (cleared whenever its protocol, host or login changes).
+- **`external_mailbox_snapshot`**: a snapshot of an IMAP mailbox's folders, a row exactly
+  while one is asked for or kept.
 - **`domain`**: one DNS label, the external mailbox in front of it, the archive's password
   hash, the spam threshold and whether spam reaches people.
 - **`account`**: a person: login, password hash, administrator flag, state.
@@ -350,8 +372,8 @@ result already in place proves it and changes nothing, so a re-run is safe.
 | # | step | proof read back |
 |---|---|---|
 | 1 | Preflight: every setting present and well formed, the disks identified, packages installable | a refusal lists every problem at once |
-| 2 | Data disks and the `vmail` user | separate disks: each filesystem xfs with reflink off, mounted by UUID from the fstab; one disk: the directories on the filesystem step 1 checked, not mounts of their own; in both, `vmail`'s ids and the disk record |
-| 3 | Firewall, with a self-reverting timer armed first; mail ports closed | a new SSH session through the new rules, or the operator's new SSH login, or an explicit console-only choice; then the timer cancelled |
+| 2 | Data disks and the `vmail` user | separate disks: each filesystem xfs with reflink off, mounted by UUID from the fstab, and the machine starts without one that is absent; one disk: the directories on the filesystem step 1 checked, not mounts of their own; in both, `vmail`'s ids and the disk record |
+| 3 | Firewall, with a self-reverting timer armed first; mail ports closed | a new SSH session through the new rules, or the operator's new SSH login, or an explicit console-only choice; then the rules read back from the kernel, and only then the timer cancelled |
 | 4 | The container firewall block, before Docker exists | the chain matches the file rule by rule |
 | 5 | Certificate: lego verified by checksum, DNS-01 issuance and daily renewal, or the operator's own certificate published | the certificate names the client-facing name and matches its key |
 | 6 | PostgreSQL: loopback only, one role per consumer, the initial schema | each role queried as itself, a denied column beside a permitted one |

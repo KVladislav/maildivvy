@@ -13,12 +13,16 @@ import json
 import os
 import signal
 import stat
+import subprocess
 import tarfile
+from types import SimpleNamespace
 
 import pytest
 
 from maildivvy.backup import archive, pause, run, status
-from maildivvy.lib import schema
+from maildivvy.fanout import pass_, provider
+from maildivvy.fetch import runner
+from maildivvy.lib import config, flocks, schema, store
 
 UTC = datetime.timezone.utc
 
@@ -82,38 +86,73 @@ def test_only_complete_runs_count_as_runs():
 
 # --- retention by count, never by age ---------------------------------------------
 
+LATER = datetime.datetime(2026, 9, 30, tzinfo=UTC)   # after every run named here
+
 
 def test_the_newest_runs_are_kept_by_count_and_the_rest_named_for_removal():
     names = [f"202609{day:02d}T000000Z" for day in range(1, 12)] + [".x.partial", ".lock"]
-    assert archive.beyond_keep(names, 8) == ["20260901T000000Z", "20260902T000000Z",
+    assert archive.beyond_keep(names, 8, LATER) == ["20260901T000000Z", "20260902T000000Z",
                                              "20260903T000000Z"]
 
 
 def test_a_machine_that_stopped_for_a_fortnight_keeps_every_one_of_its_last_runs():
     """Age-based deletion would remove all of these on the same day; count keeps them."""
     old = [f"202608{day:02d}T000000Z" for day in range(1, 9)]
-    assert archive.beyond_keep(old, 8) == []
+    assert archive.beyond_keep(old, 8, LATER) == []
 
 
 def test_the_run_an_upgrade_holds_is_neither_counted_nor_named_for_removal():
     names = [f"202609{day:02d}T000000Z" for day in range(1, 5)]
-    assert archive.beyond_keep(names, 1, held="20260901T000000Z") == ["20260902T000000Z", "20260903T000000Z"]
-    assert archive.beyond_keep(names, 1, held=None) == names[:-1]
+    assert archive.beyond_keep(names, 1, LATER, held="20260901T000000Z") == ["20260902T000000Z", "20260903T000000Z"]
+    assert archive.beyond_keep(names, 1, LATER, held=None) == names[:-1]
 
 
 def test_the_newest_run_marked_store_copied_is_the_pair(tmp_path):
     for name in ["20260901T000000Z", "20260902T000000Z", "20260903T000000Z", ".x.partial"]:
         (tmp_path / name).mkdir()
-    assert archive.newest_paired(tmp_path) is None
+    assert archive.newest_paired(tmp_path, LATER) is None
     for name in ["20260901T000000Z", "20260902T000000Z", ".x.partial"]:
         (tmp_path / name / archive.PAIRED).touch()
-    assert archive.newest_paired(tmp_path) == "20260902T000000Z"
+    assert archive.newest_paired(tmp_path, LATER) == "20260902T000000Z"
+
+
+def test_a_run_made_while_the_clock_ran_ahead_is_the_oldest_once_it_is_set_right(tmp_path):
+    """Its name put it above every real run for a year: retention kept it in place of one, and
+    it was the run named to restore from, over a store of another day."""
+    backup, said = machine(tmp_path, [], store_copy="copy-the-store", keep=2), []
+    backup.say = said.append
+    right, backup.now = backup.now, lambda: datetime.datetime(2027, 9, 23, tzinfo=UTC)
+    assert backup.take() == 0   # nothing says that the clock is wrong yet
+    ahead = "20270923T000000Z"
+    assert json.loads(backup.paths.status.read_text())["newest_store_copied"] == ahead
+    said.clear()
+    backup.now, backup.store_copy = right, lambda command, stamp: 3
+    assert backup.take() == 1
+    # the only one with a store copy is still named, and kept, however wrong its date
+    assert json.loads(backup.paths.status.read_text())["newest_store_copied"] == ahead
+    assert any(ahead in line and "ahead of the clock" in line for line in said), said
+    backup.store_copy = lambda command, stamp: 0
+    assert backup.take() == 0
+    paired = json.loads(backup.paths.status.read_text())
+    assert paired["newest_store_copied"] == paired["stamp"] < ahead
+    assert backup.restore(ahead) == 0   # named, it is restored as any other
+    assert backup.take() == 0
+    assert archive.complete_runs(os.listdir(backup.paths.backups)) == [paired["stamp"], "20260923T000002Z"]
+
+
+def test_a_run_is_kept_though_the_clock_was_set_back_while_it_was_taken(tmp_path):
+    backup = machine(tmp_path, [], keep=1)
+    assert backup.take() == 0
+    moments = iter([datetime.datetime(2027, 9, 23, tzinfo=UTC)])
+    backup.now = lambda: next(moments, datetime.datetime(2026, 9, 24, tzinfo=UTC))
+    assert backup.take() == 0
+    assert archive.complete_runs(os.listdir(backup.paths.backups)) == ["20270923T000000Z"]
 
 
 @pytest.mark.parametrize("keep", [0, -1])
 def test_keeping_nothing_is_refused(keep):
     with pytest.raises(ValueError):
-        archive.beyond_keep(["20260901T000000Z"], keep)
+        archive.beyond_keep(["20260901T000000Z"], keep, LATER)
 
 
 # --- the dump judged by content, never by size ------------------------------------
@@ -181,7 +220,7 @@ def test_the_state_archive_lists_every_file_of_the_state_with_its_owner_mode_and
 
 
 def test_a_state_archive_short_of_a_file_is_told_apart_from_a_whole_one(tmp_path):
-    """The source's failure: a 45-byte archive of nothing, after the dump was written."""
+    """The predecessor's failure: a 45-byte archive of nothing, after the dump was written."""
     root = state_tree(tmp_path)
     tar = tmp_path / "fetch.tar"
     with tarfile.open(tar, "w") as out:
@@ -231,14 +270,9 @@ def test_an_archive_reaching_outside_its_directory_is_refused(tmp_path):
 # --- the pause -----------------------------------------------------------------------------
 
 
-# Every timer started again, in the pause's order, after a run that stopped them all.
-STARTED = ["start maildivvy-fetch.timer", "start maildivvy-pass.timer",
-           "start maildivvy-snapshot.timer"]
-
-
 class Systemd:
     """systemctl as a recorder: which timers are active, which are not installed at all,
-    and what each service is doing."""
+    and what each service is doing. `calls` is every unit stopped or started."""
 
     def __init__(self, active=pause.TIMERS, busy=None, fail_start=(), missing=()):
         self.timers = set(active)
@@ -247,15 +281,8 @@ class Systemd:
         self.missing = set(missing)      # units systemd has never been given
         self.calls = []
 
-    def active(self, unit):
-        return unit in self.timers
-
     def installed(self, unit):
         return unit not in self.missing
-
-    def stop(self, unit):
-        self.calls.append(("stop", unit))
-        self.timers.discard(unit)
 
     def start(self, unit):
         self.calls.append(("start", unit))
@@ -263,11 +290,14 @@ class Systemd:
             raise pause.SystemdError(f"could not start {unit}")
         self.timers.add(unit)
 
+    def stop(self, unit):
+        self.calls.append(("stop", unit))
+        self.busy[unit] = 0
+
     def busy_with(self, unit):
         left = self.busy.get(unit, 0)
         if left:
             self.busy[unit] = left - 1
-            self.calls.append(("busy", unit))
         return bool(left)
 
 
@@ -275,95 +305,107 @@ def quiet(*_):
     pass
 
 
-def test_collection_and_fan_out_are_stopped_before_anything_is_taken_and_started_after():
-    systemd, seen = Systemd(), []
-    with pause.paused(systemd, sleep=quiet, say=quiet):
-        seen.append(set(systemd.timers))
-    assert seen == [set()]
-    assert systemd.calls == [("stop", "maildivvy-fetch.timer"), ("stop", "maildivvy-pass.timer"),
-                             ("stop", "maildivvy-snapshot.timer"),
-                             ("start", "maildivvy-fetch.timer"), ("start", "maildivvy-pass.timer"),
-                             ("start", "maildivvy-snapshot.timer")]
+BY_BACKUP = {"by": "backup"}
 
 
-def test_a_run_already_going_is_waited_for_and_never_cut_short():
-    """A fetch holds its mailbox's lock and may run fifteen minutes: stopping the timer
-    does not stop the run, so the dump waits until neither service is doing anything."""
+def test_collection_is_held_by_the_record_before_anything_is_waited_for_until_the_block_ends(tmp_path):
+    """No unit starts under the record (its `ConditionPathExists=!`). Written after the wait, it
+    would let a tick between the two start a fetch under the dump."""
+    record, seen = tmp_path / "paused.json", []
+
+    class Watched(Systemd):
+        def busy_with(self, unit):
+            seen.append((unit, record.exists()))
+            return False
+
+    systemd = Watched()
+    with pause.paused(systemd, quiet, quiet, record, BY_BACKUP):
+        assert pause.read(record) == BY_BACKUP and record.stat().st_mode & 0o777 == 0o644
+    assert seen == [(service, True) for service in pause.SERVICES]
+    assert not record.exists() and systemd.calls == []
+
+
+def test_a_run_already_going_is_waited_for_and_never_cut_short(tmp_path):
+    """A fetch holds its mailbox's lock and may run fifteen minutes: the record keeps a new
+    run out, not that one, so the dump waits until neither service is doing anything."""
     systemd = Systemd(busy={"maildivvy-fetch.service": 3, "maildivvy-pass.service": 1})
     slept, said = [], []
-    with pause.paused(systemd, sleep=slept.append, say=said.append):
+    with pause.paused(systemd, slept.append, said.append, tmp_path / "paused.json", BY_BACKUP):
         assert systemd.busy == {"maildivvy-fetch.service": 0, "maildivvy-pass.service": 0}
-    assert len(slept) == 3
-    assert all(call[0] != "stop" or call[1].endswith(".timer") for call in systemd.calls)
+    assert len(slept) == 3 and systemd.calls == []
     assert any("maildivvy-fetch.service" in line for line in said)
 
 
-def test_a_refetch_beside_the_pass_is_waited_for_and_no_timer_of_its_own_is_paused():
+@pytest.mark.parametrize("service", ["maildivvy-requests.service", "maildivvy-snapshot.service"])
+def test_a_refetch_beside_the_pass_and_a_snapshots_slice_are_waited_for_too(tmp_path, service):
     """The pass's timer starts the requests unit too, and a refetch there writes the fetch
-    state the backup takes: its run is waited out like the pass's. It has no timer, so an
-    upgrade from a release without it starts again exactly what it stopped."""
-    systemd = Systemd(busy={"maildivvy-requests.service": 2})
-    slept = []
-    with pause.paused(systemd, sleep=slept.append, say=quiet):
-        assert systemd.busy == {"maildivvy-requests.service": 0}
-    assert len(slept) == 2
-    assert pause.TIMERS == ("maildivvy-fetch.timer", "maildivvy-pass.timer",
-                            "maildivvy-snapshot.timer")
+    state the backup takes; a slice writes into the store and onto its row for up to ten
+    minutes."""
+    systemd, slept, said = Systemd(busy={service: 2}), [], []
+    with pause.paused(systemd, slept.append, said.append, tmp_path / "paused.json", BY_BACKUP):
+        assert systemd.busy == {service: 0}
+    assert len(slept) == 2 and said == [f"waiting for {service} to finish its run"]
 
 
-def test_a_snapshots_slice_is_paused_with_collection_and_waited_for():
-    """A slice writes into the store and onto its row for up to ten minutes: its timer is
-    stopped with collection's, and a slice already going is waited out, never cut short."""
-    assert "maildivvy-snapshot.timer" in pause.TIMERS
-    assert "maildivvy-snapshot.service" in pause.SERVICES
-    systemd, said = Systemd(busy={"maildivvy-snapshot.service": 2}), []
-    with pause.paused(systemd, sleep=quiet, say=said.append):
-        assert "maildivvy-snapshot.timer" not in systemd.timers
-        assert systemd.busy == {"maildivvy-snapshot.service": 0}
-    assert ("stop", "maildivvy-snapshot.timer") in systemd.calls
-    assert said == ["waiting for maildivvy-snapshot.service to finish its run"]
-    assert systemd.timers == set(pause.TIMERS)
+@pytest.fixture
+def by_hand(tmp_path, monkeypatch):
+    """Where a program started by hand looks for a pause, and what it holds while it writes."""
+    monkeypatch.setattr(pause, "BACKUP_RECORD", tmp_path / "paused.json")
+    monkeypatch.setattr(pause, "UPGRADE_RECORD", tmp_path / "upgrade-paused.json")
+    monkeypatch.setattr(pause, "WRITERS", tmp_path)
+    return tmp_path
 
 
-def test_a_timer_installed_inside_the_pause_is_started_with_the_rest_and_a_missing_one_passed():
-    """An upgrade to the release that adds the snapshot's timer installs it, enabled and left
-    stopped, inside its own pause: nobody stopped it, so the pause starts it with the
-    others. One still not installed when the pause ends is passed without an error."""
-    systemd = Systemd(active={"maildivvy-fetch.timer", "maildivvy-pass.timer"},
-                      missing={"maildivvy-snapshot.timer"})
-    with pause.paused(systemd, sleep=quiet, say=quiet):
-        systemd.missing.clear()   # what ran inside installed it
-    assert systemd.timers == set(pause.TIMERS)
-    assert ("stop", "maildivvy-snapshot.timer") not in systemd.calls
+@pytest.mark.parametrize("program, argv, refused", [
+    (runner, [], 0), (runner, ["--only", "2"], 75), (runner, ["--snapshot"], 0),
+    (pass_, [], 0), (pass_, ["--provider-requests"], 0), (pass_, ["--only", "alpha", "--uid", "7"], 75)])
+def test_a_run_by_hand_holds_a_pause_off_while_it_writes_and_begins_under_none(
+        by_hand, monkeypatch, capsys, program, argv, refused):
+    """A pause waited for its units alone: a fetch or a pass started from a shell went on
+    inside it, and could begin in the middle of a restore. A skipped start is no failure, as
+    for the units; an act on one named thing that was not done is one."""
+    at_work = []
 
-    # an upgrade that failed before its install step: nothing installed it, nothing raised
-    systemd = Systemd(active={"maildivvy-fetch.timer", "maildivvy-pass.timer"},
-                      missing={"maildivvy-snapshot.timer"})
-    with pause.paused(systemd, sleep=quiet, say=quiet):
-        pass
-    assert systemd.timers == {"maildivvy-fetch.timer", "maildivvy-pass.timer"}
-    assert ("start", "maildivvy-snapshot.timer") not in systemd.calls
-    # the control: one installed and stopped by the operator stays stopped
-    systemd = Systemd(active={"maildivvy-fetch.timer", "maildivvy-pass.timer"})
-    with pause.paused(systemd, sleep=quiet, say=quiet):
-        pass
-    assert "maildivvy-snapshot.timer" not in systemd.timers
+    def connect(*_args, **_kwargs):
+        at_work.append(flocks.holders(by_hand))
+        raise config.ConfigError("far enough")
+
+    monkeypatch.setattr(program.db, "connect", connect)
+    assert program.main(argv) == program.EX_CONFIG and at_work == [[os.getpid()]]
+    assert flocks.holders(by_hand) == []
+    capsys.readouterr()
+    for record, who in ((pause.BACKUP_RECORD, "a backup or a restore"), (pause.UPGRADE_RECORD, "an upgrade")):
+        pause.write_record(record, BY_BACKUP)
+        assert program.main(argv) == refused and len(at_work) == 1
+        said = capsys.readouterr().err
+        assert f"{who} paused the machine ({record})" in said and "nothing was done" in said
+        pause.remove(record)
 
 
-def test_a_timer_the_operator_had_stopped_stays_stopped():
+def test_the_fetch_a_request_runs_goes_on_under_a_pause_that_waits_for_the_request(by_hand, monkeypatch):
+    """The pause waits for the requests' run, which waits for this one. Refused here, a check
+    of a password asked for as the night's backup began would have failed."""
+    monkeypatch.setattr(runner.db, "connect", lambda *a, **k: (_ for _ in ()).throw(config.ConfigError("ran")))
+    ran = []
+    monkeypatch.setattr(provider.subprocess, "run", lambda argv, **kw: ran.append(argv))
+    provider.run_runner(SimpleNamespace(fetch_runner="maildivvy-fetch"), ["--only", "2"], 1, "the fetch")
+    pause.write_record(pause.BACKUP_RECORD, BY_BACKUP)
+    assert runner.main(ran[0][1:]) == runner.EX_CONFIG   # it went on
+
+
+def test_a_timer_the_operator_had_stopped_stays_stopped(tmp_path):
     systemd = Systemd(active={"maildivvy-pass.timer"})
-    with pause.paused(systemd, sleep=quiet, say=quiet):
+    with pause.paused(systemd, quiet, quiet, tmp_path / "paused.json", BY_BACKUP):
         pass
     assert systemd.timers == {"maildivvy-pass.timer"}
-    assert ("start", "maildivvy-fetch.timer") not in systemd.calls
 
 
-def test_collection_resumes_even_when_what_ran_inside_the_pause_failed():
-    systemd = Systemd()
+def test_collection_resumes_even_when_what_ran_inside_the_pause_failed(tmp_path):
+    record = tmp_path / "paused.json"
     with pytest.raises(RuntimeError, match="the dump broke"):
-        with pause.paused(systemd, sleep=quiet, say=quiet):
+        with pause.paused(Systemd(), quiet, quiet, record, BY_BACKUP):
             raise RuntimeError("the dump broke")
-    assert systemd.timers == set(pause.TIMERS)
+    assert not record.exists()
 
 
 def test_a_timer_refused_for_starting_too_often_is_cleared_and_started_again():
@@ -397,64 +439,108 @@ def test_a_unit_systemd_reads_as_not_found_is_one_never_installed():
     assert asked[0] == ["show", "-p", "LoadState", "--value", "maildivvy-fetch.timer"]
 
 
-def test_one_timer_that_will_not_start_does_not_keep_the_other_stopped():
-    systemd = Systemd(fail_start={"maildivvy-fetch.timer"})
-    with pytest.raises(pause.SystemdError, match="maildivvy-fetch.timer"):
-        with pause.paused(systemd, sleep=quiet, say=quiet):
-            pass
-    assert "maildivvy-pass.timer" in systemd.timers
+@pytest.mark.parametrize("answer, at_boot", [("enabled\n", True), ("disabled\n", False), ("static\n", False),
+                                             ("enabled-runtime\n", False), ("not-found\n", False)])
+def test_a_boot_starts_the_units_systemd_reads_as_enabled_and_no_other(answer, at_boot):
+    def run(argv, **kwargs):
+        assert argv == ["systemctl", "is-enabled", "postfix.service"]
+        return type("Done", (), {"returncode": 0, "stdout": answer, "stderr": ""})()
+    assert pause.Systemd(run=run).enabled("postfix.service") is at_boot
 
 
-def test_a_run_killed_inside_the_pause_leaves_a_record_its_units_stop_resumes_from(tmp_path):
-    """A SIGKILLed backup never reaches its `finally`, so both timers
-    stayed stopped, and later runs, finding them stopped, never started them. The pause
-    records what it stopped before it stops it; the unit's ExecStopPost resumes from it."""
-    systemd, record = Systemd(), tmp_path / "paused.json"
-    killed = pause.paused(systemd, sleep=quiet, say=quiet, record=record)
-    killed.__enter__()                       # ... and the process dies here: no __exit__
-    assert systemd.timers == set() and pause.read_record(record) == list(pause.TIMERS)
-    assert pause.resume_recorded(systemd, record, say=quiet) == 0
-    assert systemd.timers == set(pause.TIMERS) and not record.exists()
-    # after an ordinary run there is nothing to resume, and nothing is started
-    systemd.calls.clear()
-    assert pause.resume_recorded(systemd, record, say=quiet) == 0 and systemd.calls == []
+def killed(paths):
+    """What a run that dies inside its pause leaves: the record, and no lock."""
+    pause.write_record(paths.paused, BY_BACKUP)
 
 
-def test_the_next_run_resumes_what_a_killed_run_left_stopped_and_nothing_the_operator_stopped(tmp_path):
-    """Without the unit's ExecStopPost (a run by hand, killed), the next run reads the
-    record and resumes those timers too; a timer the operator had stopped is not in it."""
-    record = tmp_path / "paused.json"
-    record.write_text(json.dumps(["maildivvy-fetch.timer"]))
-    systemd = Systemd(active=())
-    with pause.paused(systemd, sleep=quiet, say=quiet, record=record):
-        assert pause.read_record(record) == ["maildivvy-fetch.timer"]
-    assert systemd.timers == {"maildivvy-fetch.timer"} and not record.exists()
+def test_a_run_killed_inside_the_pause_is_ended_by_its_units_stop_or_by_the_next_run(tmp_path):
+    """A SIGKILLed backup never reaches its `finally`. Its record holds collection until the
+    unit's ExecStopPost removes it, or, for a run by hand, the next run does."""
+    backup = machine(tmp_path, [])
+    killed(backup.paths)
+    assert resume(backup) == 0 and not backup.paths.paused.exists()
+    killed(backup.paths)
+    assert backup.take() == 0 and not backup.paths.paused.exists()
+    # after an ordinary run there is nothing to end, on a machine with no run directory either
+    assert resume(backup) == 0
+    assert run.resume(backup.systemd, tmp_path / "none", backup.paths.paused, quiet) == 0
 
 
-def test_a_resume_cut_short_keeps_its_record_for_the_units_stop(tmp_path):
-    """A SIGTERM inside `resume()` leaves the record, so ExecStopPost finishes the job."""
-    systemd, record = Systemd(fail_start={"maildivvy-pass.timer"}), tmp_path / "paused.json"
-    with pytest.raises(pause.SystemdError):
-        with pause.paused(systemd, sleep=quiet, say=quiet, record=record):
-            pass
-    assert pause.read_record(record) == list(pause.TIMERS)
-    systemd.fail_start.clear()
-    assert pause.resume_recorded(systemd, record, say=quiet) == 0
-    assert systemd.timers == set(pause.TIMERS) and not record.exists()
+@pytest.mark.parametrize("ended_by", ["the unit's stop", "the next run", "a restore"])
+def test_the_store_copy_a_killed_run_left_going_is_stopped_before_its_pause_ends(tmp_path, ended_by):
+    """The copy runs in a unit of its own, which a kill of the backup leaves going: collection
+    started beside it, and the copy held mail its dump does not know."""
+    backup = machine(tmp_path, [])
+    assert backup.take() == 0 and backup.systemd.calls == []   # the control: none to stop
+    killed(backup.paths)
+    backup.systemd.busy = {run.STORE_COPY_UNIT: 100}
+    held, stop = [], backup.systemd.stop
+    backup.systemd.stop = lambda unit: (stop(unit), held.append(backup.paths.paused.exists()))
+    assert {"the unit's stop": lambda: resume(backup), "the next run": backup.take,
+            "a restore": lambda: backup.restore("20260923T000000Z")}[ended_by]() == 0
+    assert backup.systemd.calls == [("stop", run.STORE_COPY_UNIT)] and held == [True]
+    assert not backup.paths.paused.exists()
+
+
+def test_a_run_by_hand_keeps_its_store_copy_when_the_unit_beside_it_stops(tmp_path):
+    backup = machine(tmp_path, [])
+    killed(backup.paths)
+    backup.systemd.busy = {run.STORE_COPY_UNIT: 100}
+    with run.Lock(backup.paths.backups / run.LOCK):
+        assert backup.take() == 1 and resume(backup) == 0
+    assert backup.systemd.calls == [] and backup.paths.paused.exists()
+
+
+# what 0.5 left: its pause stopped the timers, and only its record says which
+OF_0_5 = {"by": "backup", "timers": ["maildivvy-fetch.timer", "maildivvy-pass.timer"]}
+
+
+@pytest.mark.parametrize("ended_by", ["the unit's stop", "the next run"])
+def test_the_timers_0_5_stopped_for_a_pause_are_started_while_its_record_still_holds_them(tmp_path, ended_by):
+    """An upgrade from 0.5 runs 0.5's backup, which stops the timers and leaves them to the
+    upgrade. One that a person had stopped is not named, and stays stopped."""
+    backup = machine(tmp_path, [])
+    backup.systemd = Systemd(active=())
+    start = backup.systemd.start
+    backup.systemd.start = lambda unit: (start(unit), held.append(backup.paths.paused.exists()))
+    held = []
+    pause.write_record(backup.paths.paused, OF_0_5)
+    assert (resume(backup) if ended_by == "the unit's stop" else backup.take()) == 0
+    assert backup.systemd.timers == set(OF_0_5["timers"]) and held == [True, True]
+    assert not backup.paths.paused.exists()
+
+
+def test_a_timer_0_5_stopped_that_will_not_start_keeps_its_record_and_the_other_starts(tmp_path):
+    """Removed, the record would take the only word of the stopped timer with it."""
+    backup, said = machine(tmp_path, []), []
+    backup.systemd = Systemd(active=(), fail_start={"maildivvy-fetch.timer"})
+    pause.write_record(backup.paths.paused, OF_0_5)
+    assert resume(backup, said.append) == 1 and backup.take() == 1
+    assert pause.read(backup.paths.paused) == OF_0_5
+    assert backup.systemd.timers == {"maildivvy-pass.timer"}
+    assert any("could not resume maildivvy-fetch.timer" in line for line in said)
+    backup.systemd.fail_start.clear()
+    assert resume(backup) == 0 and backup.systemd.timers == set(OF_0_5["timers"])
+    # a timer that is not installed is none to start
+    backup.systemd = Systemd(active=(), missing={"maildivvy-fetch.timer"})
+    pause.write_record(backup.paths.paused, OF_0_5)
+    assert resume(backup) == 0 and backup.systemd.timers == {"maildivvy-pass.timer"}
 
 
 # --- one run, in order ----------------------------------------------------
 
 
-# what this tree's programs ship, which a restore compares a run's schema with (0098)
+# what this tree's programs ship, which a restore compares a run's schema with
 SHIPPED = [m.version for m in schema.migrations()]
 
 
 class Database:
-    """pg_dump and pg_restore as a recorder, writing files a judge can read."""
+    """pg_dump and pg_restore as a recorder, writing files a judge can read. `record` is the
+    pause's: an act taken without it is recorded as one with collection on."""
 
-    def __init__(self, calls, rows=None, listed=None, fail=None, migrations=None):
+    def __init__(self, calls, rows=None, listed=None, fail=None, migrations=None, record=None):
         self.calls = calls
+        self.record = record
         self.rows = rows or {"account": 2, "audit": 0, "domain": 1}
         self.listed = listed
         self.fail = fail
@@ -463,8 +549,11 @@ class Database:
     def migrations(self, path):
         return list(self.held_migrations)
 
+    def act(self, name):
+        self.calls.append(name if self.record is None or self.record.exists() else f"{name}, collection on")
+
     def dump(self, path):
-        self.calls.append("dump")
+        self.act("dump")
         path.write_bytes(b"PGDMP")
         if self.fail == "dump":
             raise archive.BackupError("pg_dump exited 1")
@@ -480,23 +569,14 @@ class Database:
             for name, rows in self.rows.items()))
 
     def restore(self, path):
-        self.calls.append("restore")
+        self.act("restore")
         if self.fail == "restore":
             raise run.NotRestored("pg_restore exited 1, nothing was restored")
 
 
-class Recorder(Systemd):
-    def __init__(self, calls, **kwargs):
-        super().__init__(**kwargs)
-        self.log = calls
-
-    def stop(self, unit):
-        self.log.append(f"stop {unit}")
-        super().stop(unit)
-
-    def start(self, unit):
-        self.log.append(f"start {unit}")
-        super().start(unit)
+def resume(backup, say=quiet):
+    """The backup unit's ExecStopPost."""
+    return run.resume(backup.systemd, backup.paths.backups, backup.paths.paused, say)
 
 
 def machine(tmp_path, calls, store_copy=None, copy_exit=0, keep=8, **database):
@@ -504,19 +584,19 @@ def machine(tmp_path, calls, store_copy=None, copy_exit=0, keep=8, **database):
     backups.mkdir(mode=0o700)
     paths = run.Paths(backups=backups, fetch=state_tree(tmp_path),
                       status=tmp_path / "status" / "status.json", held=tmp_path / "upgrade-held",
-                      upgrade_paused=tmp_path / "upgrade-paused.json", version=tmp_path / "version")
+                      version=tmp_path / "version")
     paths.status.parent.mkdir()
     paths.version.write_text("0.3.0\n")
 
     def copy(command, stamp):
-        calls.append(f"store copy {command} {stamp}")
+        calls.append(f"store copy {command} {stamp}" + ("" if paths.paused.exists() else ", collection on"))
         # the pair it makes: the dump it copies alongside is already in place
         calls.append(sorted(p.name for p in backups.iterdir() if not p.name.startswith(".")))
         return copy_exit
 
     moments = iter(datetime.datetime(2026, 9, 23, 0, 0, s, tzinfo=UTC) for s in range(60))
     return run.Backup(paths=paths, settings=run.Settings(keep=keep, store_copy=store_copy),
-                      systemd=Recorder(calls), database=Database(calls, **database),
+                      systemd=Systemd(), database=Database(calls, record=paths.paused, **database),
                       store_copy=copy, now=lambda: next(moments), sleep=quiet, say=quiet)
 
 
@@ -524,9 +604,8 @@ def test_a_run_pauses_takes_the_dump_and_the_state_then_the_store_copy_then_resu
     calls = []
     backup = machine(tmp_path, calls, store_copy="copy-the-store")
     assert backup.take() == 0
-    assert calls == ["stop maildivvy-fetch.timer", "stop maildivvy-pass.timer",
-                     "stop maildivvy-snapshot.timer", "dump",
-                     "store copy copy-the-store 20260923T000000Z", ["20260923T000000Z"], *STARTED]
+    assert calls == ["dump", "store copy copy-the-store 20260923T000000Z", ["20260923T000000Z"]]
+    assert not backup.paths.paused.exists()
     taken = backup.paths.backups / "20260923T000000Z"
     assert sorted(p.name for p in taken.iterdir()) == sorted(
         [archive.DUMP, archive.MANIFEST, archive.STATE, archive.PAIRED])
@@ -545,7 +624,7 @@ def test_a_failed_dump_leaves_nothing_that_looks_like_one_and_collection_resumes
     backup = machine(tmp_path, calls, fail="dump")
     assert backup.take() == 1
     assert list(backup.paths.backups.iterdir()) == [backup.paths.backups / ".lock"]
-    assert calls[-3:] == STARTED
+    assert not backup.paths.paused.exists()
     assert not backup.paths.status.exists()
 
 
@@ -564,7 +643,7 @@ def test_a_run_with_no_fetch_state_fails_after_the_dump_and_keeps_no_dump(tmp_pa
     assert backup.take() == 1
     assert "dump" in calls
     assert archive.complete_runs(os.listdir(backup.paths.backups)) == []
-    assert calls[-3:] == STARTED
+    assert not backup.paths.paused.exists()
 
 
 def test_a_store_copy_that_fails_fails_the_run_but_keeps_the_dump_and_resumes(tmp_path):
@@ -572,8 +651,54 @@ def test_a_store_copy_that_fails_fails_the_run_but_keeps_the_dump_and_resumes(tm
     backup = machine(tmp_path, calls, store_copy="false", copy_exit=3)
     assert backup.take() == 1
     assert archive.complete_runs(os.listdir(backup.paths.backups)) == ["20260923T000000Z"]
-    assert calls[-3:] == STARTED
+    assert not backup.paths.paused.exists()
     assert json.loads(backup.paths.status.read_text())["store_copy"] == "failed, exit 3"
+
+
+def test_a_run_ended_in_its_store_copy_is_the_one_the_status_names(tmp_path):
+    """The unit's timeout ends a copy that hangs, and a kill any run: the dump is in place by
+    then, and the status went on naming the run before, whose copy had succeeded."""
+    backup = machine(tmp_path, [], store_copy="copy-the-store")
+    assert backup.take() == 0
+    paired = json.loads(backup.paths.status.read_text())["stamp"]
+    seen = []
+
+    def hangs(_command, stamp):
+        seen.append((stamp, json.loads(backup.paths.status.read_text())))
+        raise run.Terminated("told to stop (signal 15)")
+
+    backup.store_copy = hangs
+    assert backup.take() == 1
+    [(stamp, during)] = seen
+    assert stamp != paired
+    assert (during["stamp"], during["store_copy"], during["newest_store_copied"]) == (
+        stamp, "not finished", paired)
+    assert json.loads(backup.paths.status.read_text()) == during   # a kill leaves the same
+
+
+def test_the_store_copys_command_reaches_its_shell_as_the_operator_wrote_it():
+    """systemd would empty `${day}` and halve `$$` before the shell sees them."""
+    command = "day=$(date +%F); rsync -aH /srv/maildivvy/store/ /copies/${day}.$$/"
+    seen = []
+
+    def ran(argv, **_):
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0)
+
+    assert run.store_copy(command, "20260923T000000Z", run=ran) == 0
+    options, program = seen[0][:seen[0].index("--")], seen[0][seen[0].index("--") + 1:]
+    assert program == ["/bin/sh", "-c", command]
+    assert "--expand-environment=no" in options
+    assert "--setenv=MAILDIVVY_BACKUP_STAMP=20260923T000000Z" in options
+
+
+def test_the_store_copy_never_runs_with_the_stores_disk_absent():
+    """The boot goes on without the disk; an `rsync --delete` of the empty mount point would
+    then empty the copy too."""
+    seen = []
+    run.store_copy("true", "20260923T000000Z",
+                   run=lambda argv, **_: seen.append(argv) or subprocess.CompletedProcess(argv, 0))
+    assert f"--property=RequiresMountsFor={store.STORE_ROOT}" in seen[0][:seen[0].index("--")]
 
 
 def test_with_no_store_copy_configured_nothing_is_run_and_the_status_says_so(tmp_path):
@@ -648,10 +773,24 @@ def test_the_run_a_failed_upgrade_holds_as_its_way_back_outlives_the_count_until
     assert sorted(os.listdir(backup.paths.backups)) == [".lock", "20260923T000003Z"]
 
 
-def test_the_backup_and_the_upgrade_read_one_hold_and_one_upgrade_pause():
+def test_the_backup_and_the_upgrade_read_one_hold_and_one_backups_pause():
     from maildivvy.installer import upgrade
     assert run.Paths().held == upgrade.HELD
-    assert run.Paths().upgrade_paused == upgrade.PAUSE_RECORD
+    assert run.Paths().paused == upgrade.BACKUP_PAUSE_RECORD and run.Paths().backups == upgrade.BACKUPS
+    # and what a program started by hand looks for, and holds, is what they write and wait for
+    assert (pause.BACKUP_RECORD, pause.UPGRADE_RECORD) == (run.Paths().paused, upgrade.PAUSE_RECORD)
+    assert pause.WRITERS == run.Paths().fetch
+
+
+def test_a_record_that_cannot_be_looked_for_is_read_as_a_pause(tmp_path):
+    closed = tmp_path / "closed"
+    closed.mkdir()
+    assert pause.recorded(closed / "paused.json", tmp_path / "none") is None   # the control
+    closed.chmod(0)
+    try:
+        assert "a backup or a restore paused" in pause.recorded(closed / "paused.json", tmp_path / "none")
+    finally:
+        closed.chmod(0o700)
 
 
 def test_the_status_names_the_newest_run_and_what_it_held(tmp_path):
@@ -673,8 +812,7 @@ def test_a_restore_puts_back_the_database_and_the_state_of_one_run_together(tmp_
     (backup.paths.fetch / "9").mkdir()
     calls.clear()
     assert backup.restore("20260923T000000Z") == 0
-    assert calls == ["stop maildivvy-fetch.timer", "stop maildivvy-pass.timer",
-                     "stop maildivvy-snapshot.timer", "restore", *STARTED]
+    assert calls == ["restore"] and not backup.paths.paused.exists()
     assert archive.state_entries(backup.paths.fetch) == taken
 
 
@@ -688,7 +826,7 @@ def test_a_database_restore_that_fails_leaves_the_state_as_it_was(tmp_path):
     backup.database.fail = "restore"
     assert backup.restore("20260923T000000Z") == 1
     assert archive.state_entries(backup.paths.fetch) == now
-    assert calls[-3:] == STARTED
+    assert not backup.paths.paused.exists()
     assert [p.name for p in backup.paths.fetch.parent.iterdir() if "restore" in p.name] == []
 
 
@@ -706,14 +844,68 @@ def test_a_run_by_hand_told_to_stop_resumes_collection_on_its_way_out(tmp_path, 
     backup.database = ClientDatabase(tmp_path, signal_from="pg_restore", signum=signum)
     handlers = {s: signal.getsignal(s) for s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
     try:
+        signal.signal(signum, signal.SIG_DFL)   # a shell starts what it puts in the background with SIGINT ignored
         run.stop_on_signals()
         assert backup.restore("20260923T000000Z") == 1
     finally:
         for s, handler in handlers.items():
             signal.signal(s, handler)
-    assert calls[-3:] == STARTED
-    assert not backup.paused_record.exists()
+    assert not backup.paths.paused.exists()
     assert archive.state_entries(backup.paths.fetch) == now
+
+
+@pytest.fixture
+def told_to_stop():
+    """The three signals as a shell leaves them to a program, then as the program takes them."""
+    stops = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+    before = {s: signal.signal(s, signal.SIG_DFL) for s in stops}
+    run.stop_on_signals()
+    yield
+    for s, handler in before.items():
+        signal.signal(s, handler)
+
+
+@pytest.mark.parametrize("second", [signal.SIGHUP, signal.SIGINT, signal.SIGTERM],
+                         ids=["SIGHUP", "SIGINT", "SIGTERM"])
+def test_a_second_signal_does_not_cut_off_the_stop_of_the_store_copy(told_to_stop, second):
+    """A terminal that closes sends SIGHUP twice, milliseconds apart: the second ended the
+    `systemctl stop` the first had begun, and the copy ran on beside collection."""
+    acts = []
+
+    def runs(argv, **_):
+        if argv[0] == "systemd-run":
+            os.kill(os.getpid(), signal.SIGHUP)
+        os.kill(os.getpid(), second)
+        acts.append(argv)
+
+    with pytest.raises(run.Terminated, match=r"signal 1\)"):
+        run.store_copy("copy-the-store", "20260923T000000Z", run=runs)
+    assert acts == [["systemctl", "stop", run.STORE_COPY_UNIT]]
+
+
+def test_a_second_signal_does_not_cut_off_a_restores_way_back(tmp_path, told_to_stop, monkeypatch):
+    """Nothing was committed and the live state was going back when the second one came: the
+    record stayed, with collection held for a restore that had restored nothing, and what of
+    the live state was not back yet was removed."""
+    backup = machine(tmp_path, [])
+    assert backup.take() == 0
+    (backup.paths.fetch / "5" / "uidls").write_text("moved on\n")
+    (backup.paths.fetch / "9").mkdir()
+    now = archive.state_entries(backup.paths.fetch)
+    backup.database = ClientDatabase(tmp_path, signal_from="pg_restore", signum=signal.SIGHUP)
+    swap, swaps = backup._swap_state, []
+
+    def swapped(*state):
+        swaps.append(state)
+        if len(swaps) == 2:   # the way back
+            os.kill(os.getpid(), signal.SIGHUP)
+        swap(*state)
+
+    monkeypatch.setattr(backup, "_swap_state", swapped)
+    assert backup.restore("20260923T000000Z") == 1
+    assert len(swaps) == 2
+    assert archive.state_entries(backup.paths.fetch) == now
+    assert not backup.paths.paused.exists()
 
 
 def test_the_state_is_the_runs_before_the_database_can_commit(tmp_path):
@@ -749,16 +941,14 @@ def test_a_restore_stopped_inside_its_commit_leaves_collection_stopped_until_run
         for s, handler in handlers.items():
             signal.signal(s, handler)
     assert archive.state_entries(backup.paths.fetch) == taken
-    assert not [c for c in calls if c.startswith("start ")]
-    assert backup.paused_record.exists()
+    assert backup.paths.paused.exists()
     assert any("--restore 20260923T000000Z" in line for line in said), said
     assert sorted(p.name for p in backup.paths.fetch.parent.iterdir() if p.name.startswith(".")) == []
 
     backup.database = Database(calls)
     assert backup.restore("20260923T000000Z") == 0
     assert archive.state_entries(backup.paths.fetch) == taken
-    assert calls[-3:] == STARTED
-    assert not backup.paused_record.exists()
+    assert not backup.paths.paused.exists()
 
 
 def test_a_restore_stopped_inside_its_state_swap_is_completed_by_a_second_run(tmp_path, monkeypatch):
@@ -780,12 +970,11 @@ def test_a_restore_stopped_inside_its_state_swap_is_completed_by_a_second_run(tm
     calls.clear()
     assert backup.restore("20260923T000000Z") == 1
     monkeypatch.undo()
-    assert "restore" not in calls
-    assert not [c for c in calls if c.startswith("start ")]
+    assert "restore" not in calls and backup.paths.paused.exists()
 
     assert backup.restore("20260923T000000Z") == 0
     assert archive.state_entries(backup.paths.fetch) == taken
-    assert calls[-3:] == STARTED
+    assert not backup.paths.paused.exists()
 
 
 def torn(tmp_path, calls):
@@ -809,135 +998,122 @@ def test_a_backup_after_a_torn_restore_is_refused_and_leaves_collection_stopped(
     backup.say = said.append
     newest = backup.paths.status.read_text()
     assert backup.take() == 1
-    assert calls == [] and backup.systemd.timers == set()
+    assert calls == [] and backup.paths.paused.exists()
     assert backup.paths.status.read_text() == newest
     assert any("maildivvy-backup --restore 20260923T000000Z" in line for line in said), said
     assert sorted(p.name for p in backup.paths.backups.iterdir()) == [".lock", "20260923T000000Z"]
 
     assert backup.restore("20260923T000000Z") == 0
-    assert not backup.paused_record.exists()
-    assert backup.take() == 0
-    assert backup.systemd.timers == set(pause.TIMERS)
+    assert not backup.paths.paused.exists()
+    assert backup.take() == 0 and not backup.paths.paused.exists()
 
 
-def test_the_units_resume_starts_nothing_a_restore_left_stopped_or_is_still_holding(tmp_path):
-    """The daily run fails on the lock while a restore by hand runs, and its ExecStopPost
-    reads the restore's record; or the restore was torn. Neither is the unit's to start."""
+@pytest.mark.parametrize("broken", ["the database is down", "the disk is full", "told to stop"])
+@pytest.mark.parametrize("again", ["20260923T000000Z", "20260923T000001Z"])
+def test_a_second_restore_that_fails_early_leaves_the_first_ones_hold(
+        tmp_path, monkeypatch, broken, again):
+    """It changed nothing, so what the first left is still there: the run's fetch state, and
+    a database that may not be that run's. Collection started on it would fetch the
+    provider's whole window again."""
     calls, said = [], []
-    backup = torn(tmp_path, calls)
-    assert run.resume(backup.systemd, backup.paths, said.append) == 1
-    assert calls == [] and backup.paused_record.exists()
-    assert any("maildivvy-backup --restore 20260923T000000Z" in line for line in said), said
-
-
-def test_a_backup_inside_an_upgrades_pause_starts_no_timer_the_upgrade_holds(tmp_path):
-    """The timers are the upgrade's while its record is there: a backup that would resume
-    what a killed run of its own recorded, or the unit's stop after it, would start
-    collection under the upgrade's migrations. Its record stays for a run after."""
-    calls = []
     backup = machine(tmp_path, calls)
-    backup.systemd.timers.clear()
-    backup.paths.upgrade_paused.write_text(json.dumps({"by": "upgrade", "timers": list(pause.TIMERS)}))
-    pause.write_record(backup.paused_record, ["maildivvy-fetch.timer"], {"by": "backup"})
-    assert backup.take() == 0
-    assert run.resume(backup.systemd, backup.paths, quiet) == 0
-    assert not [c for c in calls if c.startswith("start ")]
-    assert pause.read(backup.paused_record)["timers"] == ["maildivvy-fetch.timer"]
-
-    backup.paths.upgrade_paused.unlink()     # the upgrade finished, and started its own
-    backup.systemd.timers.update({"maildivvy-pass.timer", "maildivvy-snapshot.timer"})
-    assert backup.take() == 0
-    assert backup.systemd.timers == set(pause.TIMERS) and not backup.paused_record.exists()
-
-
-def test_a_restore_that_completes_inside_an_upgrades_pause_leaves_the_timers_to_it(tmp_path):
-    """The way back from a failed upgrade restores first: the restore must not start
-    collection before the old version's installer runs, nor leave a record that refuses
-    the next backup."""
-    calls = []
-    backup = machine(tmp_path, calls)
-    assert backup.take() == 0
-    backup.paths.upgrade_paused.write_text(json.dumps({"by": "upgrade", "timers": list(pause.TIMERS)}))
-    calls.clear()
-    assert backup.restore("20260923T000000Z") == 0
-    assert not [c for c in calls if c.startswith("start ")]
-    assert pause.read(backup.paused_record) == {"by": "backup", "timers": list(pause.TIMERS)}
-    assert run.unfinished_restore(backup.paused_record) is None
-
-
-def inside_an_upgrades_pause(tmp_path, calls):
-    """A machine with one run taken, then every timer stopped by an upgrade and recorded as its."""
-    backup = machine(tmp_path, calls)
-    assert backup.take() == 0
-    backup.systemd.timers.clear()
-    backup.paths.upgrade_paused.write_text(json.dumps({"by": "upgrade", "timers": list(pause.TIMERS)}))
-    calls.clear()
-    return backup
-
-
-@pytest.mark.parametrize("how", ["take", "restore"])
-def test_a_run_that_stopped_no_timer_inside_an_upgrades_pause_leaves_no_record(tmp_path, how):
-    """The upgrade's own backup, and the restore on the way back from a failed upgrade, find
-    every timer stopped already: there is nothing to hand over. A record naming no timer
-    would still read as a pause to whatever finds it (the import stops on it) until the
-    next backup removed it."""
-    calls = []
-    backup = inside_an_upgrades_pause(tmp_path, calls)
-    assert getattr(backup, how)(*(["20260923T000000Z"] if how == "restore" else [])) == 0
-    assert not [c for c in calls if str(c).startswith(("stop ", "start "))]
-    assert not backup.paused_record.exists()
-    assert run.resume(backup.systemd, backup.paths, quiet) == 0 and backup.systemd.timers == set()
-
-
-def test_a_torn_restore_inside_an_upgrades_pause_keeps_its_record_though_it_names_no_timer(
-        tmp_path, monkeypatch):
-    """The record is what refuses the next backup and names the restore to run again: it
-    stays the restore's whether or not the restore stopped a timer, and a second run that
-    could not even begin its pause does not take it away."""
-    calls = []
-    backup = inside_an_upgrades_pause(tmp_path, calls)
+    assert backup.take() == 0 and backup.take() == 0
     backup.database.restore = lambda path: (_ for _ in ()).throw(
         archive.BackupError("psql exited 2 after the COMMIT was sent"))
     assert backup.restore("20260923T000000Z") == 1
-    torn = {"by": "restore", "stamp": "20260923T000000Z", "timers": []}
-    assert pause.read(backup.paused_record) == torn
-    assert backup.take() == 1 and pause.read(backup.paused_record) == torn
+    held = pause.read(backup.paths.paused)
+    state = archive.state_entries(backup.paths.fetch)
+    calls.clear()
 
-    def full(record, timers, owner):
+    backup.say = said.append
+    backup.database = Database(calls, fail="restore" if broken == "the database is down" else None)
+    if broken != "the database is down":
+        error = OSError(28, "No space left on device") if "disk" in broken else run.Terminated(broken)
+        monkeypatch.setattr(archive, "extract_state", lambda *a: (_ for _ in ()).throw(error))
+    assert backup.restore(again) == 1
+    monkeypatch.undo()
+    # the record names the run whose state is live, whichever the second was asked for
+    assert pause.read(backup.paths.paused) == held and held["stamp"] == "20260923T000000Z"
+    assert archive.state_entries(backup.paths.fetch) == state
+    assert "the fetch state is 20260923T000000Z's" in said[-1]
+    assert "maildivvy-backup --restore 20260923T000000Z" in said[-1]
+    assert backup.take() == 1 and resume(backup) == 1 and pause.read(backup.paths.paused) == held
+
+    # any restore that completes ends it
+    backup.database = Database(calls)
+    assert backup.restore(again) == 0
+    assert not backup.paths.paused.exists()
+
+
+def test_the_units_stop_ends_no_pause_a_restore_left_or_is_still_holding(tmp_path):
+    """The daily run fails on the lock while a restore by hand runs, and its ExecStopPost
+    reads the restore's record; or the restore was torn. Neither is the unit's to end."""
+    calls, said = [], []
+    backup = torn(tmp_path, calls)
+    assert resume(backup, said.append) == 1
+    assert calls == [] and backup.paths.paused.exists()
+    assert any("maildivvy-backup --restore 20260923T000000Z" in line for line in said), said
+    with run.Lock(backup.paths.backups / run.LOCK):
+        assert resume(backup, said.append) == 0 and backup.paths.paused.exists()
+
+
+def test_the_unit_refused_by_a_run_by_hand_leaves_that_runs_pause_alone(tmp_path):
+    """Midnight during a long store copy: the unit's run meets the lock and exits 1, and its
+    ExecStopPost read the other run's record and started collection under it. The copy,
+    marked as paired with its dump, then held mail the dump does not know."""
+    said, unit = [], []
+    backup = machine(tmp_path, [], store_copy="copy")
+
+    def copy(command, stamp):
+        nightly = run.Backup(paths=backup.paths, settings=backup.settings, systemd=backup.systemd,
+                             database=backup.database, store_copy=None, now=backup.now,
+                             sleep=quiet, say=said.append)
+        unit.extend([nightly.take(), resume(backup, said.append)])
+        assert backup.paths.paused.exists()
+        return 0
+
+    backup.store_copy = copy
+    assert backup.take() == 0
+    assert unit == [1, 0] and any("another maildivvy-backup is running" in line for line in said)
+    assert not backup.paths.paused.exists()
+    # the control: a run that was killed holds no lock, and its pause is ended
+    killed(backup.paths)
+    assert resume(backup) == 0 and not backup.paths.paused.exists()
+
+
+def test_a_second_restore_that_cannot_write_the_record_leaves_the_first_ones(tmp_path, monkeypatch):
+    """The record is what refuses the next backup and names the restore to run again: a run
+    that could not even begin its pause does not take it away."""
+    calls = []
+    backup = torn(tmp_path, calls)
+    left = {"by": "restore", "stamp": "20260923T000000Z"}
+
+    def full(record, owner):
         raise OSError("No space left on device")
     monkeypatch.setattr(pause, "write_record", full)
-    backup.database = Database(calls)
     assert backup.restore("20260923T000000Z") == 1
-    assert pause.read(backup.paused_record) == torn and "restore" not in calls
+    assert pause.read(backup.paths.paused) == left and "restore" not in calls
 
 
 @pytest.mark.parametrize("by, how", [("backup", "take"), ("restore", "restore")])
-def test_the_pause_record_says_who_stopped_the_timers(tmp_path, by, how):
+def test_the_record_says_whose_the_pause_is(tmp_path, by, how):
     backup = machine(tmp_path, [])
     assert backup.take() == 0
     seen = []
     backup.database.dump = backup.database.restore = lambda *a: seen.append(
-        pause.read(backup.paused_record)) or {}
+        pause.read(backup.paths.paused)) or {}
     getattr(backup, how)(*(["20260923T000000Z"] if how == "restore" else []))
-    expected = {"by": by, "timers": list(pause.TIMERS)}
-    assert seen == [expected | ({"stamp": "20260923T000000Z"} if by == "restore" else {})]
-
-
-def test_a_record_written_before_it_named_its_owner_is_still_resumed(tmp_path):
-    """A record left by the release before, a bare list of timers, is still read."""
-    record = tmp_path / "paused.json"
-    record.write_text(json.dumps(["maildivvy-fetch.timer"]))
-    assert pause.read(record) == {"by": None, "timers": ["maildivvy-fetch.timer"]}
+    assert seen == [{"by": by} | ({"stamp": "20260923T000000Z"} if by == "restore" else {})]
 
 
 def test_a_restore_of_a_run_that_is_not_there_changes_nothing(tmp_path):
     calls = []
     backup = machine(tmp_path, calls)
     assert backup.restore("20260101T000000Z") == 1
-    assert calls == []
+    assert calls == [] and not backup.paths.paused.exists()
 
 
-# --- which release took a run, and whether this machine may restore it (0098) ----------------------
+# --- which release took a run, and whether this machine may restore it ----------------------
 
 
 def manifest_of(backup, stamp):
@@ -974,7 +1150,7 @@ OLDER = SHIPPED[:-1]
     ({"release": None, "migrations": OLDER}, None, "no finished install"),
 ])
 def test_a_run_is_restored_only_on_its_own_schema_or_its_own_release(manifest, installed, refused):
-    said = run.not_restorable("20260923T000000Z", manifest, installed, SHIPPED)
+    said = run.not_restorable("20260923T000000Z", manifest, installed, SHIPPED, None)
     assert said is None if refused is None else refused in said
 
 
@@ -991,6 +1167,22 @@ def test_a_restore_on_another_release_and_schema_is_refused_before_it_pauses_any
     assert backup.restore("20260923T000000Z") == 0 and "restore" in calls
 
 
+def test_the_run_a_failed_upgrade_holds_is_restored_on_a_machine_that_records_no_version(tmp_path):
+    """A first install that never finished, put to use and upgraded: neither its run nor the
+    machine names a release, and the failed upgrade's programs ship its migrations already.
+    The run is the way back the installer printed, and there is no other."""
+    calls, said = [], []
+    backup = machine(tmp_path, calls, migrations=OLDER)
+    backup.paths.version.unlink()
+    assert backup.take() == 0
+    backup.say = said.append
+    assert backup.restore("20260923T000000Z") == 1 and "no finished install" in said[-1]
+    backup.paths.held.write_text("20260101T000000Z\n")   # another run is the way back
+    assert backup.restore("20260923T000000Z") == 1
+    backup.paths.held.write_text("20260923T000000Z\n")
+    assert backup.restore("20260923T000000Z") == 0 and "restore" in calls
+
+
 def test_a_run_from_before_its_manifest_named_a_release_is_restored_with_a_warning(tmp_path):
     calls, said = [], []
     backup = machine(tmp_path, calls)
@@ -1002,6 +1194,38 @@ def test_a_run_from_before_its_manifest_named_a_release_is_restored_with_a_warni
     backup.say = said.append
     assert backup.restore("20260923T000000Z") == 0
     assert "records neither the release nor the schema" in said[0]
+
+
+@pytest.mark.parametrize("file, digests", [
+    (archive.STATE, True), (archive.DUMP, True),
+    (archive.STATE, False),   # a run of 0.5.0 or older: its count of the state's entries tells
+])
+def test_a_run_whose_files_are_not_the_ones_it_wrote_is_refused_before_anything_is_touched(
+        tmp_path, monkeypatch, file, digests):
+    """The operator's copy of a run, copied back short. ⛔ `tarfile` takes an archive cut
+    inside a member's header for a whole one with fewer members, so what it lists agrees
+    with what it unpacks."""
+    calls, said = [], []
+    backup = machine(tmp_path, calls)
+    assert backup.take() == 0
+    taken = backup.paths.backups / "20260923T000000Z"
+    if not digests:
+        written = {k: v for k, v in manifest_of(backup, taken.name).items() if k != "sha256"}
+        (taken / archive.MANIFEST).write_text(json.dumps(written))
+    if file == archive.STATE:
+        with tarfile.open(taken / file) as tar:
+            last = tar.getmembers()[-1].offset
+        os.truncate(taken / file, last)
+        assert len(archive.tar_entries(taken / file)) == 3   # of the four, and no error
+    else:
+        os.truncate(taken / file, 3)
+    now = archive.state_entries(backup.paths.fetch)
+    calls.clear()
+    backup.say = said.append
+    monkeypatch.setattr(run.pause, "paused", lambda *_, **__: pytest.fail("collection was paused"))
+    assert backup.restore(taken.name) == 1
+    assert calls == [] and file in said[-1] and "damaged" in said[-1]
+    assert archive.state_entries(backup.paths.fetch) == now
 
 
 def test_the_schema_is_read_from_the_dumps_own_rows():

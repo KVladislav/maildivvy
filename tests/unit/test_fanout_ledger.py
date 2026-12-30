@@ -6,7 +6,7 @@ their mailbox, in any folder, is the person's own and the check ignores it. A de
 row that outlived its file is normal - that is how a top-up avoids restoring mail
 somebody deliberately deleted.
 
-The archive's side of the reading is its directories, keyed by base name (`0100`); only
+The archive's side of the reading is its directories, keyed by base name; only
 what is above the pass's cursor comes from Dovecot, here a stand-in, so the finding
 itself, the counting by inode and the keying on the base name are driven without a
 machine.
@@ -128,7 +128,7 @@ def test_maildir_bookkeeping_files_are_never_read_as_messages(tmp_path):
     assert ledger.unaccounted(inodes(held), [(5, "ivan")], {(11, 5)}, DOMAIN, root=tmp_path) == []
 
 
-# --- a message is its file's base name, in whichever folder (`0100`) ----------------
+# --- a message is its file's base name, in whichever folder ----------------
 
 
 def test_a_row_is_keyed_by_its_files_base_name_and_never_by_a_uid():
@@ -191,7 +191,7 @@ class Rows:
 
 @pytest.fixture
 def archive_answers(monkeypatch):
-    """Dovecot, which the window and the archive's listing never ask (`0100`): what was
+    """Dovecot, which the window and the archive's listing never ask: what was
     asked of it."""
     asked = []
 

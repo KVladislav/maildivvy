@@ -8,15 +8,21 @@ read back from the rows it wrote, or did not.
 
 import pytest
 
-from admin_db import ADMIN, counts, journal_rows, main_of, redirected, requests, text
-from maildivvy.admin.screens import external
+from admin_db import (ADMIN, Fields, counts, journal_rows, main_of, opened_form, redirected,
+                      requests, text)
+from maildivvy.admin.screens import external, snapshots
 import datetime
 import logging
 import re
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 from maildivvy.admin import app as application
 from maildivvy.admin import journal, validate
 from maildivvy.admin.screens import (common, fetch)
+from maildivvy.fanout import handling, provider
+from maildivvy.fanout import requests as queue
+from maildivvy.fetch import render
 from admin_pages import main_part, page_head
 from admin_stand_in import CANARY, DatabaseError, EXTERNALS, FAILING_ROW, IntegrityError, OTHER_PIN, PIN, Queue, Recorder, SERVERS, an_addition, an_external, free_domain, page_of, row, row_of, smtp_pin_field
 
@@ -119,7 +125,7 @@ def test_the_settings_form_saves_together_and_asks_a_check_for_a_new_login_or_pa
     assert redirected(browser.post(f"{path}/settings", unchanged), path, "settings_saved")
     assert journal_rows(database)[-1][1] == "create_mailbox" and not requests(database,
                                                                           "test_credential")
-    # it has been collected, so a new login says what becomes of mpop's list (`0101`)
+    # it has been collected, so a new login says what becomes of mpop's list
     answer = browser.post(f"{path}/settings", {**unchanged, "pop3_login": "office-pop",
                                                "uid_list": "anew"})
     assert redirected(answer, path, "settings_saved_login_anew")
@@ -166,11 +172,35 @@ def test_a_new_host_or_pin_clears_the_stored_password_and_a_port_keeps_it(browse
         == [False, True, True]
 
 
+@pytest.mark.parametrize("change", [
+    {"pop3_host": "pop2.example.org", "uid_list": "anew"}, {"smtp_host": "smtp2.example.org"},
+    {"pop3_cert_fingerprint": SAME_PIN}, {"smtp_cert_fingerprint": SAME_PIN}])
+@pytest.mark.parametrize("status, said", [("ok", "accepted"), ("auth_failed", "refused")])
+def test_a_password_a_server_change_cleared_reads_not_checked_on_both_screens(
+        browser, ids, database, change, status, said):
+    external_id = ids["office_external"]
+    path = f"/external/{external_id}"
+    database.left(external_id, "last_test_at = now(), last_test_detail = 'what it said', "
+                               "last_test_status = %s", (status,))
+    assert said in main_of(browser.get(path)) and said in main_of(browser.get("/fetch"))
+    # the control: a save that keeps the password keeps what was said of it
+    database.sql("UPDATE external_mailbox SET comment = 'x' WHERE id = %s", (external_id,))
+    assert said in main_of(browser.get(path))
+    assert browser.post(f"{path}/servers", {**SERVERS, **change}).status_code == 303
+    assert credential(database, external_id) is None
+    assert "not checked yet" in main_of(browser.get(path))
+    fetch_row = main_of(browser.get("/fetch")).split("office@example.org", 1)[1].split("</tr>")[0]
+    assert "the password has not been checked yet" in fetch_row
+    assert database.one("SELECT last_test_at, last_test_status, last_test_detail FROM "
+                        "external_mailbox_run WHERE external_mailbox_id = %s",
+                        (external_id,)) == (None, None, None)
+
+
 def test_a_new_pop3_host_or_login_says_whether_the_list_of_what_was_collected_goes_with_it(
         browser, ids, database):
     """mpop keeps one list per host and login, so a new one would take the whole mailbox
     again. With no answer the save is refused and writes nothing; "carry" queues the move
-    in the save's own transaction, and "anew" queues nothing. The login is the one mpop
+    in the save's own transaction, and "anew" the drop of a list the new pair had before. The login is the one mpop
     presents: the address when the field is empty."""
     external_id = ids["office_external"]
     path = f"/external/{external_id}"
@@ -204,18 +234,19 @@ def test_a_new_pop3_host_or_login_says_whether_the_list_of_what_was_collected_go
                                                         "window": "14", "uid_list": "anew"}),
                       path, "settings_saved_login_anew")
     assert journal_rows(database, "set_pop3_login")[-1][3]["uid_list"] == "anew"
+    assert requests(database, "carry_uid_list")[-1][2] == {
+        **office, "drop": {"host": "pop2.example.org", "login": "office@example.org"}}
     # an empty login presents the address typed there just now: nothing to ask
     assert redirected(browser.post(f"{path}/settings", {"pop3_login": "", "window": "14"}),
                       path, "settings_saved_login")
     assert "uid_list" not in journal_rows(database, "set_pop3_login")[-1][3]
-    assert len(requests(database, "carry_uid_list")) == 2
+    assert len(requests(database, "carry_uid_list")) == 3
     # never collected, a POP3 mailbox has no list and its forms ask nothing
-    database.sql("UPDATE external_mailbox SET last_fetch_at = NULL WHERE id = %s",
-                 (external_id,))
+    database.left(external_id, "last_fetch_at = NULL")
     assert 'name="uid_list"' not in main_of(browser.get(path))
     assert redirected(browser.post(f"{path}/servers", {**SERVERS, "pop3_host": "pop3.example.org"}),
                       path, "servers_saved_password_cleared")
-    assert len(requests(database, "carry_uid_list")) == 2
+    assert len(requests(database, "carry_uid_list")) == 3
 
 
 def test_check_and_enable_are_requests_asked_once_and_disable_acts_at_once(browser, ids,
@@ -242,6 +273,97 @@ def test_check_and_enable_are_requests_asked_once_and_disable_acts_at_once(brows
     assert len(journal_rows(database, "deactivate_external_mailbox")) == 1
 
 
+@pytest.mark.parametrize("when", ["queued", "under way"])
+def test_a_disable_stops_the_enable_asked_before_it_and_not_the_one_asked_after(
+        browser, ids, database, monkeypatch, tmp_path, when):
+    """*Disabled.* was said to a page opened before the enable was asked, nothing was written,
+    and the pipeline then enabled the mailbox: collection began where a person had just
+    stopped it, with the provider deleting mail past the window."""
+    external_id = ids["office_external"]   # disabled
+    path = f"/external/{external_id}"
+    asked_of_the_provider = []
+
+    def disable():
+        assert redirected(browser.post(f"{path}/disable"), "/external", "disabled")
+
+    def runner(*_):
+        asked_of_the_provider.append(1)
+        if when == "under way" and len(asked_of_the_provider) == 1:
+            disable()
+        database.left(external_id, "last_test_at = clock_timestamp(), last_test_status = 'ok'")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    def drained():
+        conn = database.connect("pipeline")
+        try:
+            return queue.drain(conn, handling.Context(backup_status=backup), provider=True)
+        finally:
+            conn.close()
+
+    def state():
+        return database.one("SELECT state, state_changed_by FROM external_mailbox WHERE id = %s",
+                            (external_id,))
+
+    def waiting():
+        """The screens that say an enable is under way."""
+        says = {path: "asked to enable, ", "/external": "asked to enable, ",
+                "/fetch": "</svg> asked to enable", "/": "1 asked to enable"}
+        return [page for page, words in says.items() if words in main_of(browser.get(page))]
+
+    monkeypatch.setattr(provider, "run_runner", runner)
+    (backup := tmp_path / "backup.json").write_text(
+        '{"stamp": "20260923T000000Z", "taken_at": "2026-09-23T00:00:00+00:00"}')
+    assert redirected(browser.post(f"{path}/enable"), "/external", "enable_asked")
+    assert waiting() == [path, "/external", "/fetch", "/"]
+    if when == "queued":
+        disable()
+        assert waiting() == []
+        disable()   # nothing is on its way any more: no second journal row
+    assert drained() == (0, 1)
+    assert state() == ("deactivated", ADMIN)
+    assert len(asked_of_the_provider) == (when == "under way")
+    (failed,) = database.one("SELECT result FROM request WHERE kind = 'activate_external_mailbox'")
+    assert failed == (f"office@example.org is still deactivated: {ADMIN} disabled it after this "
+                      "was asked")
+    assert [row[3] for row in journal_rows(database, "deactivate_external_mailbox")] == [
+        {"state": "deactivated"}]
+
+    # the enable of a person who changed their mind is a new one, though the old still waits
+    assert redirected(browser.post(f"{path}/enable"), "/external", "enable_asked")
+    disable()
+    assert redirected(browser.post(f"{path}/enable"), "/external", "enable_asked")
+    assert redirected(browser.post(f"{path}/enable"), "/external", "already_asked")
+    assert waiting() == [path, "/external", "/fetch", "/"]
+    assert drained() == (1, 1)
+    assert state() == ("active", ADMIN)
+
+
+def test_an_enable_that_waited_for_a_disable_is_the_later_of_the_two(browser, ids, database):
+    """⛔ A request is as old as its transaction, and that one began before the disable it waited
+    for had stamped the row: *Enable asked.* was said, no page showed it, and the pipeline
+    failed it as overtaken."""
+    external_id, answers = ids["office_external"], []
+    path = f"/external/{external_id}"
+    disabling = database.connect("admin")
+    try:
+        with disabling.cursor() as cursor:   # as the disable's own route does it
+            cursor.execute("SELECT 1 FROM external_mailbox WHERE id = %s FOR NO KEY UPDATE", (external_id,))
+            worker = threading.Thread(target=lambda: answers.append(browser.post(f"{path}/enable")))
+            worker.start()
+            assert database.keeps_another_waiting(disabling)
+            cursor.execute("UPDATE external_mailbox SET state = 'deactivated', state_changed_at = "
+                           "clock_timestamp(), state_changed_by = %s WHERE id = %s", (ADMIN, external_id))
+        disabling.commit()
+        worker.join(30)
+    finally:
+        disabling.close()
+    assert redirected(answers[0], "/external", "enable_asked")
+    assert "asked to enable, " in main_of(browser.get(path))
+    asked = database.value("SELECT id FROM request WHERE kind = 'activate_external_mailbox'")
+    assert database.one(provider.OVERTAKEN, (external_id, asked)) is None
+    assert redirected(browser.post(f"{path}/enable"), "/external", "already_asked")
+
+
 @pytest.mark.parametrize("branch, kinds", [
     ("keep", ["delete_external_mailbox"]),
     (external.DELETE_WORD, ["delete_external_mailbox", "delete_domain"]),
@@ -256,6 +378,194 @@ def test_a_deletion_keeps_the_domain_unless_asked_and_then_asks_two_requests_in_
     assert database.value("SELECT count(*) FROM external_mailbox") == 2
 
 
+# --- a save from a page read before somebody else's ----------------------------------------
+
+def test_settings_saved_from_a_page_read_before_somebody_elses_save_undo_nothing(
+        browser, ids, database):
+    external_id = ids["office_external"]
+    path = f"/external/{external_id}"
+    old = opened_form(browser, path, f"{path}/settings")
+    theirs = opened_form(browser, path, f"{path}/settings")
+    assert browser.post(f"{path}/settings", {**theirs, "smtp_login": "office-smtp",
+                                             "window": "30"}).status_code == 303
+    before = counts(database)
+    answer = browser.post(f"{path}/settings", {**old, "comment": "mine", "credential": "typed"})
+    page = main_of(answer)
+    assert answer.status_code == 400 and counts(database) == before
+    assert "the SMTP login is now office-smtp" in page and "the window is now 30 days" in page
+    assert "the comment" not in page and "Type the new password again" in page
+    assert stored(database, external_id, "smtp_login", "delete_window_days", "comment") == (
+        "office-smtp", 30, None)
+    # the form is theirs with mine in it: saved again as it stands, it keeps both
+    again = Fields(text(answer), f"{path}/settings").sent
+    assert (again["comment"], again["smtp_login"], again["window"]) == ("mine", "office-smtp", "30")
+    assert browser.post(f"{path}/settings", again).status_code == 303
+    assert stored(database, external_id, "smtp_login", "delete_window_days", "comment") == (
+        "office-smtp", 30, "mine")
+
+
+def test_the_same_field_changed_twice_shows_what_is_stored_and_the_second_save_replaces_it(
+        browser, ids, database):
+    path = f"/external/{ids['office_external']}"
+    old = opened_form(browser, path, f"{path}/settings")
+    browser.post(f"{path}/settings", {**old, "comment": "theirs", "keep_at_provider": "yes"})
+    answer = browser.post(f"{path}/settings", {**old, "comment": "mine"})
+    page = main_of(answer)
+    assert answer.status_code == 400
+    assert "the comment is now theirs" in page and "mail is now kept at the provider" in page
+    again = Fields(text(answer), f"{path}/settings").sent
+    assert again["comment"] == "mine" and again["keep_at_provider"] == "yes"
+    assert browser.post(f"{path}/settings", again).status_code == 303
+    assert stored(database, ids["office_external"], "comment", "keep_at_provider") == ("mine", True)
+
+
+@pytest.mark.parametrize("theirs, said", [
+    ({"pop3_host": "pop2.example.org", "uid_list": "carry"}, "the POP3 host is now pop2.example.org"),
+    ({"smtp_host": "smtp2.example.org"}, "the SMTP host is now smtp2.example.org"),
+    ({"pop3_cert_fingerprint": SAME_PIN}, f"the POP3 certificate fingerprint is now {SAME_PIN}")])
+def test_a_password_typed_for_one_server_is_never_saved_for_another(browser, ids, database, theirs, said):
+    """Somebody moved the mailbox while the form was open, which cleared its password: the one
+    typed for the old server was stored beside the new, and presented there by the check."""
+    external_id = ids["office_external"]
+    path = f"/external/{external_id}"
+    old = opened_form(browser, path, f"{path}/settings")
+    servers = opened_form(browser, path, f"{path}/servers")
+    assert browser.post(f"{path}/servers", {**servers, **theirs}).status_code == 303
+    before = counts(database)
+    answer = browser.post(f"{path}/settings", {**old, "comment": "mine", "credential": "for the old one"})
+    page = main_of(answer)
+    assert answer.status_code == 400 and counts(database) == before
+    assert said in page and "Type the new password again" in page and "for the old one" not in text(answer)
+    assert stored(database, external_id, "credential", "comment") == (None, None)
+    # the page now shows the new servers, and a password typed on it is for them
+    again = {**Fields(text(answer), f"{path}/settings").sent, "credential": "for the new one"}
+    assert browser.post(f"{path}/settings", again).status_code == 303
+    assert stored(database, external_id, "credential", "comment") == ("for the new one", "mine")
+
+
+def test_settings_without_a_password_and_a_moved_port_are_no_crossing(browser, ids, database):
+    path = f"/external/{ids['office_external']}"
+    old = opened_form(browser, path, f"{path}/settings")
+    servers = opened_form(browser, path, f"{path}/servers")
+    assert browser.post(f"{path}/servers", {**servers, "pop3_port": "1995"}).status_code == 303
+    assert browser.post(f"{path}/settings", {**old, "credential": "typed"}).status_code == 303
+    assert browser.post(f"{path}/servers", {**servers, "was_pop3_port": "1995", "pop3_port": "1995",
+                                            "smtp_host": "smtp2.example.org"}).status_code == 303
+    assert browser.post(f"{path}/settings", {**old, "comment": "mine"}).status_code == 303
+    assert stored(database, ids["office_external"], "credential", "comment") == (None, "mine")
+
+
+def test_the_same_form_sent_twice_is_no_change_by_somebody_else(browser, ids, database):
+    path = f"/external/{ids['office_external']}"
+    form = {**opened_form(browser, path, f"{path}/settings"), "comment": "once", "window": "21"}
+    servers = {**opened_form(browser, path, f"{path}/servers"), "smtp_port": "465"}
+    for _ in range(2):
+        assert browser.post(f"{path}/settings", form).status_code == 303
+        assert browser.post(f"{path}/servers", servers).status_code == 303
+    assert len(journal_rows(database, "set_delete_window")) == 1
+    assert len(journal_rows(database, "set_provider_servers")) == 1
+
+
+@pytest.mark.parametrize("form, typed", [
+    ("servers", {"pop3_host": " pop2.example.org", "uid_list": "anew"}),
+    ("servers", {"smtp_host": "smtp2.example.org "}),
+    ("servers", {"pop3_port": "0996"}), ("servers", {"smtp_port": "0465"}),
+    ("servers", {"pop3_cert_fingerprint": "sha256 Fingerprint=" + SAME_PIN}),
+    ("servers", {"smtp_cert_fingerprint": SAME_PIN.replace(":", "").lower()}),
+    ("settings", {"pop3_login": " office-pop ", "uid_list": "anew"}),
+    ("settings", {"smtp_login": "office-smtp "}),
+    ("settings", {"window": "021"}), ("settings", {"window": ""})])
+def test_a_form_whose_value_is_stored_in_another_spelling_is_sent_twice_all_the_same(
+        browser, ids, database, form, typed):
+    external_id = ids["office_external"]
+    path = f"/external/{external_id}"
+    database.sql("UPDATE external_mailbox SET delete_window_days = 30 WHERE id = %s", (external_id,))
+    sent = {**opened_form(browser, path, f"{path}/{form}"), **typed}
+    assert browser.post(f"{path}/{form}", sent).status_code == 303
+    saved = stored(database, external_id, "external_mailbox"), len(journal_rows(database))
+    assert browser.post(f"{path}/{form}", sent).status_code == 303
+    assert (stored(database, external_id, "external_mailbox"), len(journal_rows(database))) == saved
+
+
+@pytest.mark.parametrize("form, theirs, mine, said", [
+    ("servers", {"smtp_port": "465"}, {"smtp_port": "0588"}, "the SMTP port is now 465"),
+    ("servers", {"smtp_cert_fingerprint": SAME_PIN},
+     {"smtp_cert_fingerprint": SAME_PIN.replace("AB", "cd")},
+     f"the SMTP certificate fingerprint is now {SAME_PIN}"),
+    ("settings", {"smtp_login": "theirs"}, {"smtp_login": " mine "}, "the SMTP login is now theirs"),
+    ("settings", {"window": "30"}, {"window": "021"}, "the window is now 30 days")])
+def test_a_value_typed_in_another_spelling_over_somebody_elses_is_refused_and_stays_as_typed(
+        browser, ids, database, form, theirs, mine, said):
+    path = f"/external/{ids['office_external']}"
+    old = opened_form(browser, path, f"{path}/{form}")
+    assert browser.post(f"{path}/{form}", {**old, **theirs}).status_code == 303
+    before = counts(database)
+    answer = browser.post(f"{path}/{form}", {**old, **mine})
+    assert answer.status_code == 400 and counts(database) == before
+    assert said in main_of(answer)
+    again = Fields(text(answer), f"{path}/{form}").sent
+    assert {name: again[name] for name in mine} == mine
+
+
+def test_the_value_shown_typed_again_in_another_spelling_is_not_a_change_of_ones_own(
+        browser, ids, database):
+    path = f"/external/{ids['office_external']}"
+    old = opened_form(browser, path, f"{path}/servers")
+    assert browser.post(f"{path}/servers", {**old, "smtp_port": "465"}).status_code == 303
+    answer = browser.post(f"{path}/servers", {**old, "smtp_port": f"0{old['smtp_port']}"})
+    assert answer.status_code == 400 and "the SMTP port is now 465" in main_of(answer)
+    assert Fields(text(answer), f"{path}/servers").sent["smtp_port"] == "465"
+
+
+def test_servers_saved_from_a_page_read_before_somebody_elses_save_undo_nothing(
+        browser, ids, database):
+    external_id = ids["office_external"]
+    path = f"/external/{external_id}"
+    old = opened_form(browser, path, f"{path}/servers")
+    assert browser.post(f"{path}/servers", {**old, "smtp_host": "smtp2.example.org",
+                                            "smtp_cert_fingerprint": SAME_PIN}).status_code == 303
+    before = counts(database)
+    answer = browser.post(f"{path}/servers", {**old, "pop3_port": "1995"})
+    page = main_of(answer)
+    assert answer.status_code == 400 and counts(database) == before
+    assert "the SMTP host is now smtp2.example.org" in page
+    assert f"the SMTP certificate fingerprint is now {SAME_PIN}" in page
+    again = Fields(text(answer), f"{path}/servers").sent
+    assert browser.post(f"{path}/servers", again).status_code == 303
+    assert stored(database, external_id, "smtp_host", "smtp_cert_fingerprint", "pop3_port") == (
+        "smtp2.example.org", SAME_PIN, 1995)
+
+
+@pytest.mark.parametrize("form, typed, said", [
+    ("settings", {"protocol": "pop3", "window": "14"}, "The protocol changes only while the mailbox is disabled"),
+    ("servers", {**SERVERS, "pop3_host": "imap2.example.net"}, None)])
+def test_a_save_that_crosses_an_activation_reads_the_mailbox_after_it(browser, database, form,
+                                                                      typed, said):
+    """The pipeline enables the mailbox while the save is under way: the save waits for it, so
+    a protocol is not changed on an enabled mailbox, and a new server says what it did there."""
+    external_id = an_imap_mailbox(database, "Inbox@example.net", mark=(7, 3))
+    path = f"/external/{external_id}"
+    enabling, answers = database.connect("pipeline"), []
+    try:
+        with enabling.cursor() as cursor:
+            cursor.execute("UPDATE external_mailbox SET state = 'active' WHERE id = %s",
+                           (external_id,))
+        worker = threading.Thread(target=lambda: answers.append(
+            browser.post(f"{path}/{form}", typed)))
+        worker.start()
+        waited = database.keeps_another_waiting(enabling)
+        enabling.commit()
+        worker.join(30)
+    finally:
+        enabling.close()
+    assert waited
+    if said:
+        assert answers[0].status_code == 400 and said in main_of(answers[0])
+        assert stored(database, external_id, "protocol", "state") == ("imap", "active")
+    else:
+        assert redirected(answers[0], path, "servers_saved_mark_cleared")
+
+
 # --- the fetch screen -------------------------------------
 
 def test_the_fetch_screen_reads_every_mailbox_and_escapes_what_the_provider_said(browser):
@@ -267,11 +577,11 @@ def test_the_fetch_screen_reads_every_mailbox_and_escapes_what_the_provider_said
 def test_resume_clears_the_freeze_and_the_skip_streak_and_leaves_the_stuck_clock(
         browser, ids, database):
     external_id = ids["free_external"]
-    database.sql("UPDATE external_mailbox SET skip_streak = 3, stuck_since = now() "
-                 "WHERE id = %s", (external_id,))
+    database.left(external_id, "skip_streak = 3, stuck_since = now()")
     assert redirected(browser.post(f"/fetch/{external_id}/resume"), "/fetch", "fetch_resumed")
     assert database.one("SELECT frozen_since, skip_streak, stuck_since IS NOT NULL FROM "
-                        "external_mailbox WHERE id = %s", (external_id,)) == (None, 0, True)
+                        "external_mailbox_run WHERE external_mailbox_id = %s",
+                        (external_id,)) == (None, 0, True)
     assert len(journal_rows(database, "resume_fetch")) == 1
     # not frozen: nothing written, nothing said
     assert browser.post(f"/fetch/{external_id}/resume").status_code == 303
@@ -294,7 +604,7 @@ def test_the_interfaces_role_may_write_two_of_the_fetchers_columns_and_no_other(
         for column in FETCHER_COLUMNS:
             with conn.cursor() as cursor:
                 try:
-                    cursor.execute(f"UPDATE external_mailbox SET {column} = {column}")
+                    cursor.execute(f"UPDATE external_mailbox_run SET {column} = {column}")
                 except database.psycopg2.Error as refused:
                     assert refused.pgcode == "42501", column        # insufficient privilege
                     assert column not in RESUME_WRITES, column
@@ -350,7 +660,7 @@ def test_the_external_list_is_a_compact_table_with_the_switch_in_the_state_colum
             '<svg class="icon attn"><use href="#i-alert"/></svg> frozen</span></a></span>'
             in box)
     # a refused credential is a red word beside its icon
-    assert ('<td><span class="state-bad"><svg class="icon bad">'
+    assert ('<td class="wrap"><span class="state-bad"><svg class="icon bad">'
             '<use href="#i-alert"/></svg> refused, since 2026-09-30 09:12 UTC</span>') in box
     acts = box.split('<td class="acts">', 1)[1]
     assert ('<form method="post" action="/external/9/check">'
@@ -752,7 +1062,7 @@ def test_the_fetch_screen_is_one_table_whose_status_speaks_in_a_worded_voice(ext
     assert ('<thead><tr><th>Address</th><th>Domain</th><th>Last fetched</th><th>Status</th>'
             '<th class="acts">Actions</th></tr></thead>') in html
     box = row_of(html, "Box@example.org")
-    assert '<span class="row-sub">the sales mailbox</span>' in box
+    assert '<span class="row-sub wrap">the sales mailbox</span>' in box
     assert ('<span class="state-bad"><svg class="icon bad"><use href="#i-alert"/></svg> '
             'credential refused') in box
     assert ('<span class="row-sub state-attn"><svg class="icon attn"><use href="#i-alert"/>'
@@ -824,7 +1134,7 @@ def test_the_same_act_posted_twice_queues_one_request_and_says_it_is_already_ask
     ({}, {"smtp_cert_fingerprint": PIN}, True),                      # an SMTP pin set
     ({"pop3_cert_fingerprint": PIN}, {"pop3_cert_fingerprint": OTHER_PIN}, True),
     ({"smtp_cert_fingerprint": PIN}, {"smtp_cert_fingerprint": OTHER_PIN}, True),
-    # never collected, so its new host asks nothing of mpop's list (`0101`)
+    # never collected, so its new host asks nothing of mpop's list
     ({"last_fetch_at": None}, {"pop3_host": "pop2.example.org", "smtp_cert_fingerprint": PIN},
      True),
     # back to the trust store and the host name, the check every unpinned mailbox has
@@ -927,6 +1237,22 @@ def test_a_held_mailbox_says_the_mail_is_waiting_at_the_provider():
     status = fetch.status_of(row(held_since=held, last_fetch_status="error",
                                  last_fetch_cause="transient"))["status"]
     assert "waiting at the provider" in status
+    # past the bound a run delivers it without the antivirus, and the hold is not over
+    for ended in ("ok", "no_new_mail"):
+        read = fetch.status_of(row(held_since=held, last_fetch_status=ended))
+        assert "has not answered yet" in read["status"] and "waiting" not in read["status"]
+        assert (read["tone"], read["icon"]) == ("attn", "alert")
+
+
+@pytest.mark.parametrize("stopped, says", [
+    ({"last_fetch_status": "auth_failed"}, "credential refused"),
+    ({"last_fetch_status": "error", "last_fetch_cause": "mark"}, "disabled and enabled again")])
+def test_what_only_a_person_ends_is_read_before_an_antivirus_hold(stopped, says):
+    """The mail does not arrive when the antivirus is back, so the row does not say it will."""
+    held = datetime.datetime(2026, 9, 22, 10, 0, tzinfo=datetime.timezone.utc)
+    said = fetch.status_of(row(held_since=held, **stopped))
+    assert says in said["status"] and "held since" not in said["status"]
+    assert said == fetch.status_of(row(**stopped))
 
 
 def test_the_retry_state_reads_frozen_before_stuck():
@@ -936,23 +1262,25 @@ def test_the_retry_state_reads_frozen_before_stuck():
     stuck = fetch.retry_of(row(stuck_since=when, stuck_runs=4), now)
     assert "stopped on one message" in stuck and "4 run(s)" in stuck
     assert "40 minute(s) before the automatic skip" in stuck
-    overdue = fetch.retry_of(row(stuck_since=now - datetime.timedelta(hours=2)), now)
+    overdue = fetch.retry_of(row(stuck_since=now - datetime.timedelta(hours=2),
+                                 stuck_runs=fetch.STUCK_RUNS), now)
     assert "the automatic skip is due" in overdue
     assert fetch.retry_of(row(), now) is None
 
 
-def test_an_imap_row_past_the_hour_names_the_runs_still_to_stop_on_the_message():
-    """Over IMAP nothing is skipped under the runner's floor of runs stopped on the message,
-    so the screen does not call a skip due that the next run will not make."""
+@pytest.mark.parametrize("protocol", ["imap", "pop3"])
+@pytest.mark.parametrize("cause", ["stuck_message", "timeout", "unreachable", None])
+def test_a_row_past_the_hour_names_the_runs_still_to_stop_on_the_message(protocol, cause):
+    """Nothing is skipped under the runner's floor of runs stopped on the message, whatever
+    the last run was, so the screen does not call a skip due that the next run will not make."""
     now = datetime.datetime(2026, 11, 19, 12, 0, tzinfo=datetime.timezone.utc)
     since = now - datetime.timedelta(hours=2)
-    few = fetch.retry_of(row(protocol="imap", stuck_since=since, stuck_runs=4), now)
-    assert f"{fetch.IMAP_STUCK_RUNS - 4} more run(s) stopped on it before the automatic skip" in few
-    enough = fetch.retry_of(row(protocol="imap", stuck_since=since,
-                                stuck_runs=fetch.IMAP_STUCK_RUNS), now)
+    few = fetch.retry_of(row(protocol=protocol, last_fetch_cause=cause, stuck_since=since,
+                             stuck_runs=4), now)
+    assert f"; {fetch.STUCK_RUNS - 4} more run(s) stopped on it before the automatic skip" in few
+    enough = fetch.retry_of(row(protocol=protocol, last_fetch_cause=cause, stuck_since=since,
+                                stuck_runs=fetch.STUCK_RUNS), now)
     assert "the automatic skip is due" in enough
-    # a POP3 mailbox has no floor: past the hour its skip is due after any number of runs
-    assert "the automatic skip is due" in fetch.retry_of(row(stuck_since=since, stuck_runs=4), now)
 
 
 def test_the_minutes_left_are_counted_against_the_runners_own_bound():
@@ -1051,17 +1379,19 @@ LONG = "an-archive-password-that-is-long"
 
 def an_imap_mailbox(database, address, state="deactivated", window=30, mark=None):
     """A provider mailbox collected over IMAP, as the interface and the runner leave one."""
-    uidvalidity, last_uid = mark or (None, None)
-    return database.value(
+    external_id = database.value(
         "INSERT INTO external_mailbox (address, address_canonical, protocol, pop3_host, "
-        "pop3_port, smtp_host, credential, keep_at_provider, delete_window_days, state, "
-        "imap_uidvalidity, imap_last_uid) VALUES (%s, %s, 'imap', 'imap.example.net', 993, "
-        "'smtp.example.net', 'provider-secret', true, %s, %s, %s, %s) RETURNING id",
-        (address, address.lower(), window, state, uidvalidity, last_uid))
+        "pop3_port, smtp_host, credential, keep_at_provider, delete_window_days, state) "
+        "VALUES (%s, %s, 'imap', 'imap.example.net', 993, 'smtp.example.net', "
+        "'provider-secret', true, %s, %s) RETURNING id",
+        (address, address.lower(), window, state))
+    database.left(external_id, "imap_uidvalidity = %s, imap_last_uid = %s", mark or (None, None))
+    return external_id
 
 
 def stored(database, external_id, *columns):
-    return database.one(f"SELECT {', '.join(columns)} FROM external_mailbox WHERE id = %s",
+    return database.one(f"SELECT {', '.join(columns)} FROM external_mailbox JOIN "
+                        "external_mailbox_run ON external_mailbox_id = id WHERE id = %s",
                         (external_id,))
 
 
@@ -1071,8 +1401,8 @@ def test_an_imap_mailbox_is_added_kept_at_the_provider_on_its_own_port_unless_on
         domain_id=str(ids["sales"]), protocol="imap", pop3_port="", keep_at_provider="yes"))
     assert redirected(answer, "/external", "external_saved")
     row = database.one("SELECT protocol, pop3_port, keep_at_provider, state, "
-                       "imap_uidvalidity FROM external_mailbox WHERE address_canonical = "
-                       "'desk@example.org'")
+                       "imap_uidvalidity FROM external_mailbox JOIN external_mailbox_run "
+                       "ON external_mailbox_id = id WHERE address_canonical = 'desk@example.org'")
     assert row == ("imap", 993, True, "deactivated", None)
     assert journal_rows(database, "add_external_mailbox")[-1][3] == {
         "credential_set": True, "protocol": "imap", "window": 21, "keep_at_provider": True}
@@ -1161,8 +1491,7 @@ def test_the_protocol_changes_only_while_disabled_and_a_change_is_journaled_and_
     assert f'<p class="help warn">{back}</p>' in choice
     # the box the IMAP form carried keeps the mail, as a person chose last; the starting
     # point an activation had set is cleared, and the journal keeps it
-    database.sql("UPDATE external_mailbox SET imap_uidvalidity = 7, imap_last_uid = 3 "
-                 "WHERE id = %s", (disabled,))
+    database.left(disabled, "imap_uidvalidity = 7, imap_last_uid = 3")
     assert redirected(browser.post(f"{path}/settings", {"protocol": "pop3",
                                                         "keep_at_provider": "yes"}),
                       path, "settings_saved_protocol_pop3")
@@ -1188,8 +1517,7 @@ def test_a_new_login_or_host_on_an_imap_mailbox_says_what_its_cleared_starting_p
     assert stored(database, enabled, "imap_uidvalidity", "imap_last_uid") == (None, None)
     assert len(requests(database, "test_credential")) == 1
 
-    database.sql("UPDATE external_mailbox SET imap_uidvalidity = 7, imap_last_uid = 3 "
-                 "WHERE id = %s", (enabled,))
+    database.left(enabled, "imap_uidvalidity = 7, imap_last_uid = 3")
     servers = {"pop3_host": "imap.example.net", "pop3_port": "993",
                "smtp_host": "smtp.example.net", "smtp_port": "587"}
     # a port alone keeps the mark, as it keeps the password
@@ -1219,8 +1547,7 @@ def test_a_new_login_or_host_on_an_imap_mailbox_says_what_its_cleared_starting_p
     assert redirected(answer, f"/external/{disabled}", "settings_saved_imap_login_cleared")
     assert journal_rows(database, "set_pop3_login")[-1][3]["mark_cleared"] == {
         "uidvalidity": 7, "last_uid": 3}
-    database.sql("UPDATE external_mailbox SET imap_uidvalidity = 7, imap_last_uid = 4 "
-                 "WHERE id = %s", (disabled,))
+    database.left(disabled, "imap_uidvalidity = 7, imap_last_uid = 4")
     answer = browser.post(f"/external/{disabled}/servers", {**servers,
                                                             "pop3_host": "mail.example.net"})
     assert redirected(answer, f"/external/{disabled}", "servers_saved_mark_cleared_disabled")
@@ -1356,41 +1683,41 @@ def said(sentence):
 
 
 def snapshot_columns(database, external_id):
-    return stored(database, external_id, "snapshot_requested_at", "snapshot_status")
+    """When it was asked for and where it stands; None for no snapshot, which has no row."""
+    return database.one("SELECT asked_at, status FROM external_mailbox_snapshot "
+                        "WHERE external_mailbox_id = %s", (external_id,))
 
 
 def wanted(database, external_id):
     """Whether the pipeline's slice would take this row's snapshot: its own predicate."""
     from maildivvy.fetch import snapshot
-    return database.value("SELECT count(*) FROM external_mailbox e WHERE e.id = %s AND "
-                          + snapshot.WANTED, (external_id,)) == 1
+    return database.value("SELECT count(*) FROM external_mailbox_snapshot s WHERE "
+                          "s.external_mailbox_id = %s AND " + snapshot.WANTED, (external_id,)) == 1
 
 
 def test_a_snapshot_is_asked_of_an_enabled_imap_mailbox_once_and_journaled(browser, database):
-    """The interface writes when it was asked and nothing else of the snapshot; the slice's
+    """The interface inserts the snapshot's row, `asked` and nothing else on it; the slice's
     own predicate then reads it as wanted. A second ask is the same one."""
     enabled = an_imap_mailbox(database, "Inbox@example.net", state="active", mark=(7, 3))
     path = f"/external/{enabled}"
     queued = requests(database)
     assert redirected(browser.post(f"{path}/snapshot"), path, "snapshot_asked")
     asked, status = snapshot_columns(database, enabled)
-    assert asked is not None and status is None and wanted(database, enabled)
+    assert asked is not None and status == "asked" and wanted(database, enabled)
     assert journal_rows(database, "request_snapshot") == [
         (ADMIN, "request_snapshot", "inbox@example.net", {"requested": True})]
     assert requests(database) == queued      # no request row: the snapshot's timer takes it
     assert redirected(browser.post(f"{path}/snapshot"), path, "already_asked")
-    assert snapshot_columns(database, enabled) == (asked, None)
+    assert snapshot_columns(database, enabled) == (asked, "asked")
     assert len(journal_rows(database, "request_snapshot")) == 1
     # under way, it is the same snapshot too
-    database.sql("UPDATE external_mailbox SET snapshot_status = 'paused' WHERE id = %s",
-                 (enabled,))
+    database.snapshot(enabled, "status = 'paused', started_at = now()")
     assert redirected(browser.post(f"{path}/snapshot"), path, "already_asked")
     # a finished one is discarded before another is asked for
-    database.sql("UPDATE external_mailbox SET snapshot_status = 'done', "
-                 "snapshot_finished_at = now() WHERE id = %s", (enabled,))
+    database.snapshot(enabled, "status = 'done', finished_at = now()")
     before = counts(database)
     answer = browser.post(f"{path}/snapshot")
-    assert answer.status_code == 400 and said(external.SNAPSHOT_THERE) in main_of(answer)
+    assert answer.status_code == 400 and said(snapshots.SNAPSHOT_THERE) in main_of(answer)
     assert counts(database) == before and snapshot_columns(database, enabled) == (asked, "done")
 
 
@@ -1399,27 +1726,25 @@ def test_a_snapshot_is_refused_where_it_could_not_be_taken_and_nothing_is_writte
     disabled = an_imap_mailbox(database, "Spare@example.net", mark=(7, 3))
     unmarked = an_imap_mailbox(database, "Fresh@example.net", state="active")
     discarding = an_imap_mailbox(database, "Done@example.net", state="active", mark=(7, 3))
-    database.sql("UPDATE external_mailbox SET snapshot_requested_at = now() - interval '1 day', "
-                 "snapshot_status = 'done', snapshot_finished_at = now() WHERE id = %s",
-                 (discarding,))
+    database.snapshot(discarding, "status = 'done', started_at = now(), finished_at = now()")
     assert redirected(browser.post(f"/external/{discarding}/snapshot/discard"),
                       f"/external/{discarding}", "snapshot_discard_asked")
     before = counts(database)
-    for external_id, sentence in ((ids["free_external"], external.SNAPSHOT_NOT_IMAP),
-                                  (disabled, external.SNAPSHOT_WHILE_DISABLED),
-                                  (unmarked, external.SNAPSHOT_NO_MARK),
-                                  (discarding, external.SNAPSHOT_DISCARDING)):
+    for external_id, sentence in ((ids["free_external"], snapshots.SNAPSHOT_NOT_IMAP),
+                                  (disabled, snapshots.SNAPSHOT_WHILE_DISABLED),
+                                  (unmarked, snapshots.SNAPSHOT_NO_MARK),
+                                  (discarding, snapshots.SNAPSHOT_DISCARDING)):
         answer = browser.post(f"/external/{external_id}/snapshot")
         assert answer.status_code == 400, external_id
         page = main_of(answer)
         assert page.count(said(sentence)) == 1, external_id     # the flash, said once
         assert '<div class="flash bad">' in page.split("<h2>Snapshot of every folder</h2>", 1)[1]
     assert counts(database) == before
-    assert database.value("SELECT count(*) FROM external_mailbox WHERE snapshot_requested_at "
-                          "IS NOT NULL") == 1                    # the discarded one's alone
+    assert database.sql("SELECT external_mailbox_id FROM external_mailbox_snapshot") == \
+        [(discarding,)]
 
 
-def test_the_request_is_written_only_where_the_row_still_allows_it(ids, database):
+def test_a_snapshots_row_is_made_only_where_the_mailbox_still_allows_it(ids, database):
     """The statement holds the rule itself, as the interface's own role runs it, so a POST
     that crossed a disable, a discard or a slice starting writes nothing: the route's own
     check came before it."""
@@ -1435,10 +1760,8 @@ def test_the_request_is_written_only_where_the_row_still_allows_it(ids, database
         "discard asked": an_imap_mailbox(database, "Gone@example.net", state="active",
                                          mark=(7, 3)),
     }
-    database.sql("UPDATE external_mailbox SET snapshot_requested_at = now() WHERE id = %s",
-                 (ruled_out["asked already"],))
-    database.sql("UPDATE external_mailbox SET snapshot_requested_at = now(), "
-                 "snapshot_status = 'running' WHERE id = %s", (ruled_out["under way"],))
+    database.snapshot(ruled_out["asked already"])
+    database.snapshot(ruled_out["under way"], "status = 'running', started_at = now()")
     database.sql("INSERT INTO request (kind, target, payload, asked_by) VALUES "
                  "('discard_snapshot', 'gone@example.net', %s, %s)",
                  (f'{{"external_mailbox_id": {ruled_out["discard asked"]}}}', ADMIN))
@@ -1457,13 +1780,94 @@ def test_the_request_is_written_only_where_the_row_still_allows_it(ids, database
     assert not wanted(database, ruled_out["a pop3 mailbox"])
 
 
+@pytest.mark.parametrize("change, written", [
+    ("UPDATE external_mailbox SET state = 'deactivated' WHERE id = %s", None),
+    ("UPDATE external_mailbox SET pop3_host = 'imap.elsewhere.example' WHERE id = %s", None),
+    ("DELETE FROM external_mailbox WHERE id = %s", None),
+    ("UPDATE external_mailbox SET comment = 'the control' WHERE id = %s", "asked")])
+def test_an_ask_that_crosses_a_change_being_saved_reads_the_mailbox_after_it(database, change, written):
+    """A disable, a server change (which clears the mark) or a deletion still in its own
+    transaction: the ask waits for it, and is made only if the mailbox still allows it."""
+    external_id = an_imap_mailbox(database, "Inbox@example.net", state="active", mark=(7, 3))
+    saving, asking = database.connect("owner"), database.connect("admin")
+    answers = []
+
+    def ask():
+        with asking.cursor() as cursor:
+            cursor.execute(external.ASK_SNAPSHOT, (external_id,))
+            answers.append(cursor.fetchone())
+        asking.commit()
+
+    try:
+        with saving.cursor() as cursor:
+            cursor.execute(change, (external_id,))
+        worker = threading.Thread(target=ask)
+        worker.start()
+        assert database.waits_for_a_lock(asking) and answers == []
+        saving.commit()
+        worker.join(30)
+        assert answers == [(external_id,) if written else None]
+        found = snapshot_columns(database, external_id)
+        assert (found and found[1]) == written
+    finally:
+        saving.close()
+        asking.close()
+
+
+def test_two_asks_at_once_are_one_snapshot_and_one_after_a_discard_is_a_new_one(
+        browser, database, tmp_path):
+    """The row is the request. The second of two asks waits for the first and writes nothing;
+    while a discard waits for the pipeline no other is asked for; and once it is performed,
+    the next ask makes a row that holds nothing of the last snapshot."""
+    from maildivvy.fanout import handling, requests as pipeline
+    external_id = an_imap_mailbox(database, "Inbox@example.net", state="active", mark=(7, 3))
+    one, other = database.connect("admin"), database.connect("admin")
+    drainer = database.connect("pipeline")
+    answers = []
+
+    def ask(conn):
+        with conn.cursor() as cursor:
+            cursor.execute(external.ASK_SNAPSHOT, (external_id,))
+            answers.append(cursor.fetchone())
+
+    try:
+        ask(one)
+        worker = threading.Thread(target=ask, args=(other,))
+        worker.start()
+        assert database.waits_for_a_lock(other) and len(answers) == 1
+        one.commit()
+        worker.join(30)
+        other.commit()
+        assert answers == [(external_id,), None]
+        first, _ = snapshot_columns(database, external_id)
+
+        database.snapshot(external_id, "status = 'done', started_at = now(), finished_at = now(), "
+                                       "detail = 'the last one', refused = 3, left_out = 1, gone = 1")
+        assert redirected(browser.post(f"/external/{external_id}/snapshot/discard"),
+                          f"/external/{external_id}", "snapshot_discard_asked")
+        ask(one)
+        one.commit()
+        assert answers.pop() is None and snapshot_columns(database, external_id) == (first, "done")
+        assert pipeline.drain(drainer, handling.Context(snapshot_root=tmp_path),
+                              provider=True) == (1, 0)
+        assert snapshot_columns(database, external_id) is None
+        ask(one)
+        one.commit()
+        assert answers.pop() == (external_id,) and wanted(database, external_id)
+    finally:
+        for conn in (one, other, drainer):
+            conn.close()
+    again, *rest = database.one(
+        "SELECT asked_at, status, started_at, finished_at, detail, paused_since, refused, left_out, "
+        "gone FROM external_mailbox_snapshot WHERE external_mailbox_id = %s", (external_id,))
+    assert again > first and rest == ["asked", *[None] * 7]
+
+
 def test_a_snapshot_is_discarded_through_its_confirmation_page_by_one_request(browser,
                                                                               database):
     failed = an_imap_mailbox(database, "Inbox@example.net", state="active", mark=(7, 3))
-    database.sql("UPDATE external_mailbox SET snapshot_requested_at = now() - interval '1 day', "
-                 "snapshot_started_at = now() - interval '1 day', snapshot_status = 'failed', "
-                 "snapshot_finished_at = now(), snapshot_detail = 'the provider renumbered "
-                 "the INBOX' WHERE id = %s", (failed,))
+    database.snapshot(failed, "status = 'failed', started_at = now() - interval '1 day', "
+                              "finished_at = now(), detail = 'the provider renumbered the INBOX'")
     path = f"/external/{failed}/snapshot/discard"
     page = main_of(browser.get(path))
     assert "danger-zone" in page and "the provider renumbered the INBOX" in page
@@ -1478,7 +1882,7 @@ def test_a_snapshot_is_discarded_through_its_confirmation_page_by_one_request(br
     # asked twice, it is the one request; the row itself is the pipeline's to change
     assert redirected(browser.post(path), f"/external/{failed}", "already_asked")
     assert len(requests(database, "discard_snapshot")) == 1
-    assert stored(database, failed, "snapshot_status") == ("failed",)
+    assert snapshot_columns(database, failed)[1] == "failed"
     # the page while it waits: the discard's row says so, and offers no second link to it
     page = main_of(browser.get(f"/external/{failed}"))
     zone = page.split('<section class="danger-zone">', 1)[1]
@@ -1488,14 +1892,13 @@ def test_a_snapshot_is_discarded_through_its_confirmation_page_by_one_request(br
 
     # with nothing there, both the page and the act are the refusal, and nothing is written
     database.sql("UPDATE request SET state = 'done' WHERE kind = 'discard_snapshot'")
-    database.sql("UPDATE external_mailbox SET snapshot_status = NULL, snapshot_started_at = "
-                 "NULL, snapshot_finished_at = now(), snapshot_detail = NULL WHERE id = %s",
+    database.sql("DELETE FROM external_mailbox_snapshot WHERE external_mailbox_id = %s",
                  (failed,))
     before = counts(database)
     for answer in (browser.get(path), browser.post(path)):
         assert answer.status_code == 400
         page = main_of(answer)
-        assert said(external.NO_SNAPSHOT) in page and "btn-danger-solid" not in page
+        assert said(snapshots.NO_SNAPSHOT) in page and "btn-danger-solid" not in page
     assert counts(database) == before
 
 
@@ -1520,31 +1923,31 @@ PROGRESS = "2 of 5 folders taken, 40 messages, 81920 bytes"
 
 @pytest.mark.parametrize("columns, badge, says", [
     ({}, '<span class="badge off">none</span>', None),
-    ({"snapshot_requested_at": ASKED_ON},
+    ({"snapshot_asked_at": ASKED_ON, "snapshot_status": "asked"},
      '<span class="badge attn"><svg class="icon attn"><use href="#i-clock"/></svg> asked</span>',
      "Asked 2026-11-15 09:00 UTC: its first slice starts it."),
-    ({"snapshot_requested_at": ASKED_ON, "snapshot_started_at": STARTED_ON,
+    ({"snapshot_asked_at": ASKED_ON, "snapshot_started_at": STARTED_ON,
       "snapshot_status": "pending", "snapshot_detail": PROGRESS},
      '<span class="badge attn"><svg class="icon attn"><use href="#i-clock"/></svg> under way'
      '</span>',
      "Started 2026-11-15 09:10 UTC; the next slice goes on from where the last one stopped."),
-    ({"snapshot_requested_at": ASKED_ON, "snapshot_started_at": STARTED_ON,
+    ({"snapshot_asked_at": ASKED_ON, "snapshot_started_at": STARTED_ON,
       "snapshot_status": "running", "snapshot_detail": PROGRESS},
      '<span class="badge attn"><svg class="icon attn"><use href="#i-clock"/></svg> a slice '
      'running</span>', "Started 2026-11-15 09:10 UTC; a slice is taking it now."),
-    ({"snapshot_requested_at": ASKED_ON, "snapshot_started_at": STARTED_ON,
+    ({"snapshot_asked_at": ASKED_ON, "snapshot_started_at": STARTED_ON,
       "snapshot_status": "paused", "snapshot_paused_since": ENDED_ON,
       "snapshot_detail": PROGRESS},
      '<span class="badge attn"><svg class="icon attn"><use href="#i-alert"/></svg> paused</span>',
      "Started 2026-11-15 09:10 UTC; paused since 2026-11-16 08:00 UTC, and every slice tries "
      "again."),
-    ({"snapshot_requested_at": ASKED_ON, "snapshot_started_at": STARTED_ON,
+    ({"snapshot_asked_at": ASKED_ON, "snapshot_started_at": STARTED_ON,
       "snapshot_status": "done", "snapshot_finished_at": ENDED_ON,
       "snapshot_detail": "5 of 5 folders taken, 80 messages, 163840 bytes"},
      '<span class="badge ok"><svg class="icon ok"><use href="#i-check"/></svg> done</span>',
      "Started 2026-11-15 09:10 UTC; done 2026-11-16 08:00 UTC."),
     # done through every slice that asked again, without what the provider still refused
-    ({"snapshot_requested_at": ASKED_ON, "snapshot_started_at": STARTED_ON,
+    ({"snapshot_asked_at": ASKED_ON, "snapshot_started_at": STARTED_ON,
       "snapshot_status": "done", "snapshot_finished_at": ENDED_ON, "snapshot_refused": 2,
       "snapshot_detail": "5 of 5 folders taken, 78 messages, 159744 bytes; 2 message(s) the "
                          "provider refused to send, not copied, asked for again 6 of 6 times"},
@@ -1552,19 +1955,27 @@ PROGRESS = "2 of 5 folders taken, 40 messages, 81920 bytes"
      'copied</span>',
      "Started 2026-11-15 09:10 UTC; done 2026-11-16 08:00 UTC."),
     # done without the folders it left out: a name the store cannot hold, or one EXAMINE refused
-    ({"snapshot_requested_at": ASKED_ON, "snapshot_started_at": STARTED_ON,
+    ({"snapshot_asked_at": ASKED_ON, "snapshot_started_at": STARTED_ON,
       "snapshot_status": "done", "snapshot_finished_at": ENDED_ON, "snapshot_left_out": 1,
       "snapshot_detail": "4 of 4 folders taken, 80 messages, 163840 bytes; 1 left out: Private"},
      '<span class="badge attn"><svg class="icon attn"><use href="#i-alert"/></svg> done, 1 folder '
      'left out</span>',
      "Started 2026-11-15 09:10 UTC; done 2026-11-16 08:00 UTC."),
-    ({"snapshot_requested_at": ASKED_ON, "snapshot_started_at": STARTED_ON,
+    ({"snapshot_asked_at": ASKED_ON, "snapshot_started_at": STARTED_ON,
       "snapshot_status": "done", "snapshot_finished_at": ENDED_ON, "snapshot_refused": 2,
       "snapshot_left_out": 3, "snapshot_detail": "4 of 4 folders taken, 78 messages"},
      '<span class="badge attn"><svg class="icon attn"><use href="#i-alert"/></svg> done, 2 not '
      'copied, 3 folders left out</span>',
      "Started 2026-11-15 09:10 UTC; done 2026-11-16 08:00 UTC."),
-    ({"snapshot_requested_at": ASKED_ON, "snapshot_started_at": STARTED_ON,
+    # done, and a folder the provider no longer had: only a person knows it was deleted
+    ({"snapshot_asked_at": ASKED_ON, "snapshot_started_at": STARTED_ON,
+      "snapshot_status": "done", "snapshot_finished_at": ENDED_ON, "snapshot_gone": 1,
+      "snapshot_detail": "5 of 5 folders taken, 80 messages, 163840 bytes; gone at the provider "
+                         "during the snapshot: Lists"},
+     '<span class="badge attn"><svg class="icon attn"><use href="#i-alert"/></svg> done, 1 folder '
+     'gone at the provider</span>',
+     "Started 2026-11-15 09:10 UTC; done 2026-11-16 08:00 UTC."),
+    ({"snapshot_asked_at": ASKED_ON, "snapshot_started_at": STARTED_ON,
       "snapshot_status": "failed", "snapshot_finished_at": ENDED_ON,
       "snapshot_detail": "the provider renumbered the <INBOX>"},
      '<span class="badge bad"><svg class="icon bad"><use href="#i-alert"/></svg> failed</span>',
@@ -1589,7 +2000,7 @@ def test_the_snapshot_section_says_its_state_its_progress_and_where_it_is(
                "counting the second copy of each message in All Mail." in " ".join(box.split())
     assert (says is None) or f"<p>{says}</p>" in box
     # where it stands is the last slice's own sentence, escaped; the copy's path is the store's
-    if status:
+    if status not in (None, "asked"):
         detail = columns["snapshot_detail"].replace("<", "&lt;").replace(">", "&gt;")
         assert f"<p>The last slice said: {detail}.</p>" in box
         assert "<code>/srv/maildivvy/store/_snapshots/12</code>" in box
@@ -1611,8 +2022,8 @@ def test_the_snapshot_section_says_its_state_its_progress_and_where_it_is(
 
 def test_a_snapshot_not_offered_says_why_and_a_pop3_mailbox_has_no_section(external_world,
                                                                           monkeypatch):
-    for changed, sentence in (({"state": "deactivated"}, external.SNAPSHOT_WHILE_DISABLED),
-                              ({"imap_uidvalidity": None}, external.SNAPSHOT_NO_MARK)):
+    for changed, sentence in (({"state": "deactivated"}, snapshots.SNAPSHOT_WHILE_DISABLED),
+                              ({"imap_uidvalidity": None}, snapshots.SNAPSHOT_NO_MARK)):
         box = snapshot_box(a_snapshot_page(external_world, monkeypatch, **changed))
         assert f'<p class="muted">{said(sentence)}</p>' in box and "<form" not in box
     _, html = main_part(external_world, "/external/9")                  # POP3
@@ -1630,7 +2041,7 @@ def test_a_snapshot_not_offered_says_why_and_a_pop3_mailbox_has_no_section(exter
 def test_the_discard_page_says_what_goes_before_its_one_solid_button(external_world,
                                                                      monkeypatch):
     html = a_snapshot_page(external_world, monkeypatch, "/external/12/snapshot/discard",
-                           snapshot_requested_at=ASKED_ON, snapshot_started_at=STARTED_ON,
+                           snapshot_asked_at=ASKED_ON, snapshot_started_at=STARTED_ON,
                            snapshot_status="done", snapshot_finished_at=ENDED_ON,
                            snapshot_detail=PROGRESS)
     assert html.startswith('<div class="crumbs"><a href="/external">External mailboxes</a> / '
@@ -1649,31 +2060,41 @@ def test_the_discard_page_says_what_goes_before_its_one_solid_button(external_wo
     assert '<svg class="icon"><use href="#i-back"/></svg> Cancel, nothing changes</a>' in html
     # asked and not begun, there is no copy yet: the request alone is what goes
     html = a_snapshot_page(external_world, monkeypatch, "/external/12/snapshot/discard",
-                           snapshot_requested_at=ASKED_ON)
+                           snapshot_asked_at=ASKED_ON, snapshot_status="asked")
     assert "Asked 2026-11-15 09:00 UTC" in html and "_snapshots" not in html
     assert html.count("btn-danger-solid") == 1
 
 
 def test_the_snapshot_states_the_screen_names_are_the_pipelines_closed_list():
     from maildivvy.fetch import snapshot
-    assert set(external.SNAPSHOT_STATES) - {None, external.ASKED} == set(snapshot.STATUSES)
-    assert external.ASKED not in snapshot.STATUSES
+    assert set(snapshots.SNAPSHOT_STATES) - {None} == set(snapshot.STATUSES)
     # every voice is one the design has, and red is the failure's alone
-    assert {tone for _, tone, _ in external.SNAPSHOT_STATES.values()} == {"off", "attn", "ok",
+    assert {tone for _, tone, _ in snapshots.SNAPSHOT_STATES.values()} == {"off", "attn", "ok",
                                                                          "bad"}
-    assert [state for state, (_, tone, _) in external.SNAPSHOT_STATES.items()
+    assert [state for state, (_, tone, _) in snapshots.SNAPSHOT_STATES.items()
             if tone == "bad"] == ["failed"]
 
 
 def test_a_message_passed_over_the_cap_is_said_on_the_list_and_the_page_for_a_week(browser,
                                                                                     database):
     over = an_imap_mailbox(database, "Large@example.net", state="active", mark=(7, 3))
-    database.sql("UPDATE external_mailbox SET oversize_skipped = jsonb_build_object('uid', 3, "
-                 "'uidvalidity', 7, 'size', 60000000, 'at', now() - interval '2 days') "
-                 "WHERE id = %s", (over,))
+    database.left(over, "oversize_skipped = jsonb_build_object('uid', 3, 'uidvalidity', 7, "
+                        "'size', 60000000, 'at', now() - interval '2 days')")
     said = "message 3 (60,000,000 bytes) was over the 52,428,800-byte cap and was not collected"
     assert said in main_of(browser.get(f"/external/{over}"))
     assert said in main_of(browser.get("/external"))
-    database.sql("UPDATE external_mailbox SET oversize_skipped = jsonb_set(oversize_skipped, "
-                 "'{at}', to_jsonb(now() - interval '8 days')) WHERE id = %s", (over,))
+    database.left(over, "oversize_skipped = jsonb_set(oversize_skipped, '{at}', "
+                        "to_jsonb(now() - interval '8 days'))")
     assert "was over the" not in main_of(browser.get(f"/external/{over}"))
+
+
+def test_a_pop3_message_over_the_cap_is_said_with_its_identifier_and_pop3s_own_cap(browser, database):
+    over = database.value("INSERT INTO external_mailbox (address, address_canonical, pop3_host, smtp_host, "
+                          "state) VALUES ('Big@example.net', 'big@example.net', 'pop.example.net', "
+                          "'smtp.example.net', 'active') RETURNING id")
+    database.left(over, "oversize_skipped = jsonb_build_object('uid', 'uidl <9>', 'uidvalidity', NULL, "
+                        "'size', 300000000, 'at', now(), 'named', '[\"uidl <9>\"]'::jsonb)")
+    said = (f"message uidl &lt;9&gt; (300,000,000 bytes) was over the {render.POP3_CAP:,}-byte cap and was "
+            "not collected")
+    for page in (f"/external/{over}", "/external"):
+        assert said in browser.get(page).get_data(as_text=True)

@@ -39,19 +39,22 @@ SUBMISSION_PORT = 465
 # Every kind the interface asks for one person, with the login as its target. The lookup
 # names both so `request_kind_target_idx` finds the rows; the payload's id stays the test,
 # because a login can come back on a later person.
-KINDS = ("delete_account",)
+KINDS = ("delete_account", "close_sessions")
 
 # the empty pair is no longer a refusal on these two
 # forms, so the only password refusals left are a mismatch, a line break and the length.
+#
+# ⛔ The journal names a person by the login alone and outlives them, so what is read of it
+# here begins with this row: an earlier person of the same login is somebody else.
 PEOPLE = """
 SELECT a.id, a.login, a.is_admin, a.state, a.comment, a.created_at,
        (SELECT count(*) FROM mailbox m WHERE m.account_id = a.id) AS mailboxes,
        (SELECT v.at FROM audit v WHERE v.action = 'set_account_state'
-         AND v.target = a.login ORDER BY v.id DESC LIMIT 1) AS state_at,
+         AND v.target = a.login AND v.at >= a.created_at ORDER BY v.id DESC LIMIT 1) AS state_at,
        (SELECT v.actor FROM audit v WHERE v.action = 'set_account_state'
-         AND v.target = a.login ORDER BY v.id DESC LIMIT 1) AS state_by,
+         AND v.target = a.login AND v.at >= a.created_at ORDER BY v.id DESC LIMIT 1) AS state_by,
        (SELECT v.at FROM audit v WHERE v.action = 'grant_admin'
-         AND v.target = a.login ORDER BY v.id DESC LIMIT 1) AS admin_since,
+         AND v.target = a.login AND v.at >= a.created_at ORDER BY v.id DESC LIMIT 1) AS admin_since,
        """ + common.newest_request(
     "r.kind IN (" + ", ".join(f"'{kind}'" for kind in KINDS) + ") AND r.target = a.login "
     "AND (r.payload ->> 'account_id')::bigint = a.id") + """
@@ -83,7 +86,7 @@ NO_THIRD = ("A person is active or blocked, and {value!r} is neither. There is n
             "state: a mailbox is open exactly when its person is active.")
 LAST_ADMIN = ("{login} is the last active administrator. {act} would leave nobody who can "
               "open this interface; give the flag to somebody else first. Break-glass is "
-              "for the day the accounts table is unusable, not a way back in after this.")
+              "for the day no administrator can sign in, not a reason to bring it about.")
 NOT_YOURSELF = ("Nobody deletes their own account: another administrator does it. That "
                 "keeps one pair of hands off the act that ends their own access.")
 
@@ -134,20 +137,23 @@ Nobody can set their own password: an administrator sets it here.{% endset %}
 <th class="acts">Actions</th></tr></thead>
 <tbody>
 {%- for row in people %}
+{#- a deletion under way hides the state it ends; sessions being ended hide nothing -#}
+{%- set going = reading[row.id].waiting and row.newest_kind == 'delete_account' %}
 <tr>
   <td><a href="{{ url_for('account', account_id=row.id) }}"><code>{{ row.login }}</code></a>
       {%- if row.is_admin %} <span class="badge"><svg class="icon"><use href="#i-lock"/></svg> administrator</span>{% endif %}</td>
   <td class="state">
-  {%- if reading[row.id].waiting %}{{ reading[row.id].waiting }}<span class="row-sub">{{ reading[row.id].look_again }}</span>
+  {%- if going %}{{ reading[row.id].waiting }}<span class="row-sub">{{ reading[row.id].look_again }}</span>
   {%- else %}
     {%- if row.state == 'blocked' %}<span class="badge attn">blocked</span>
       {%- if row.state_at %}<span class="row-sub">since {{ row.state_at|moment }} by <code>{{ row.state_by }}</code></span>{% endif %}
     {%- else %}<span class="badge ok">active</span>{% endif %}
+    {%- if reading[row.id].waiting %}<span class="row-sub">{{ reading[row.id].waiting }}</span>{% endif %}
     {{- pipeline_failed(reading[row.id].failed) }}
   {%- endif %}</td>
   <td class="num">{{ row.mailboxes }}</td>
-  <td>{{ row.comment or '' }}</td>
-  <td class="acts">{% if reading[row.id].waiting %}<span class="muted">waiting for the pipeline</span>
+  <td class="wrap">{{ row.comment or '' }}</td>
+  <td class="acts">{% if going %}<span class="muted">waiting for the pipeline</span>
       {%- else %}<a class="btn btn-sm" href="{{ url_for('account', account_id=row.id) }}">Open</a>
       <a class="btn btn-sm btn-link" href="{{ url_for('events', target=row.login, back='accounts') }}">Journal</a>{% endif %}</td>
 </tr>
@@ -221,9 +227,10 @@ Journal for this person</a>{% endset %}
 {{ refused(refusal if form == 'state') }}
 <p>{% if row.state == 'blocked' %}<span class="badge attn">blocked</span>{% else %}<span class="badge ok">active</span>{% endif %}
 {%- if row.state_at %} since {{ row.state_at|moment }} by <code>{{ row.state_by }}</code>{% endif %}.
-{% if row.state == 'blocked' %}Every mailbox they hold is closed and the login is refused;
-mail still arrives for them. Unblocking opens them all again.
-{%- else %}Blocking closes every mailbox they hold at once, while mail keeps arriving.
+{% if row.state == 'blocked' %}Their login is refused in every mailbox they hold; mail still
+arrives for them. Unblocking opens them all again.
+{%- else %}Blocking refuses their login in every mailbox they hold at once, and ends the mail
+sessions they have open at the pipeline's next run. Mail keeps arriving.
 {%- endif %}</p>
 <form class="form-foot" method="post" action="{{ url_for('account_state', account_id=row.id) }}">{{ csrf() }}
 <input type="hidden" name="state" value="{{ 'active' if row.state == 'blocked' else 'blocked' }}">
@@ -248,8 +255,9 @@ href="{{ url_for('add_mailbox', account=row.id) }}">Give a mailbox in another do
 </table></div>
 </section>
 
-{%- set about %}It opens every mailbox above, and this interface too for an administrator. Leave
-both fields empty and one is generated and shown once.{% endset %}
+{%- set about %}It opens every mailbox above, and this interface too for an administrator. The mail
+sessions open under the old one end at the pipeline's next run. Leave both fields empty and one
+is generated and shown once.{% endset %}
 {%- set fields %}
 {{- flash('ok', 'check', password_saved) }}
 {{- refused(refusal if form == 'password') }}
@@ -333,14 +341,21 @@ def needed(conn, account_id):
 
 
 def locked(conn, account_id):
-    """The person's row, read after the last-administrator lock.
+    """The person to save onto (`common.lock`)."""
+    common.lock(conn, "account", account_id)
+    return needed(conn, account_id)
+
+
+def locked_among_administrators(conn, account_id):
+    """The same, after the last-administrator lock, for a decision about the flag,
+    the state or a deletion.
 
     ⛔ Lock first, then read: a row read before the lock may be one another decision
     changed while this one waited for it, and the decision would be made on that row.
     """
     with conn.cursor() as cursor:
         adminlock.lock(cursor)
-    return needed(conn, account_id)
+    return locked(conn, account_id)
 
 
 def logins_of(boxes):
@@ -350,14 +365,26 @@ def logins_of(boxes):
 def would_leave_no_administrator(conn, account_id):
     """True when this act would leave no active administrator at all.
 
-    ⛔ The last-administrator lock first: the pipeline takes the same one when
-    it performs a deletion, so an act here and a deletion there never count at once.
+    ⛔ Only under the last-administrator lock `locked_among_administrators` takes:
+    the pipeline takes the same one when it performs a deletion, so an act here and a
+    deletion there never count at once.
     """
     with conn.cursor() as cursor:
-        adminlock.lock(cursor)
         cursor.execute(LOCK_ADMINS)
         holders = [row[0] for row in cursor.fetchall()]
     return not [holder for holder in holders if holder != account_id]
+
+
+def end_sessions(conn, row):
+    """Queue the end of the mail sessions this person has open, in the act's own
+    transaction; the request's id, for the act's journal row.
+
+    ⛔ Dovecot asks for the password and the state at the login alone: without this a client
+    already connected, a stolen phone's or a dismissed employee's, stays in the mailbox.
+    ⛔ Never `ask_once`: one already running may have ended them before this act.
+    """
+    return common.ask(conn, "close_sessions", row["login"], {"account_id": row["id"]},
+                      g.identity)
 
 
 def person_page(conn, row, status=200, form=None, refusal=None):
@@ -461,7 +488,7 @@ def register(app_):
     def account_password(account_id):
         """the only password route a person has, and it opens every mailbox."""
         conn = app.connection()
-        row = needed(conn, account_id)
+        row = locked(conn, account_id)
         try:
             password, generated = password_from(request.form)
         except validate.Refused as refused:
@@ -470,7 +497,8 @@ def register(app_):
             cursor.execute("UPDATE account SET password_hash = %s WHERE id = %s",
                            (auth.make_hash(password), account_id))
         record(conn, "set_password", row["login"],
-               {"password_set": True, "password_generated": generated})
+               {"password_set": True, "password_generated": generated},
+               request_id=end_sessions(conn, row))
         if not generated:
             return common.acted("account", "password_set", account_id=account_id)
         return shown_once(conn, row, password, f"A new password for {row['login']}")
@@ -479,7 +507,7 @@ def register(app_):
     def account_admin(account_id):
         """one checkbox. An unchanged one writes nothing."""
         conn = app.connection()
-        row = locked(conn, account_id)
+        row = locked_among_administrators(conn, account_id)
         wanted = common.checked(request.form, "is_admin")
         if wanted == row["is_admin"]:
             # ⛔ the predecessor wrote a grant or a revoke row either way, so the journal said
@@ -500,7 +528,7 @@ def register(app_):
     def account_state(account_id):
         """two states, on the person, reaching every mailbox at once."""
         conn = app.connection()
-        row = locked(conn, account_id)
+        row = locked_among_administrators(conn, account_id)
         wanted = request.form.get("state", "")
         if wanted not in ("active", "blocked"):
             return person_page(conn, row, 400, "state", NO_THIRD.format(value=wanted))
@@ -514,7 +542,8 @@ def register(app_):
             cursor.execute("UPDATE account SET state = %s WHERE id = %s",
                            (wanted, account_id))
         record(conn, "set_account_state", row["login"],
-               {"before": row["state"], "after": wanted})
+               {"before": row["state"], "after": wanted},
+               request_id=end_sessions(conn, row) if wanted == "blocked" else None)
         return common.acted("account", "state_set", account_id=account_id)
 
     @app_.post("/people/<int:account_id>/comment")
@@ -522,7 +551,7 @@ def register(app_):
         """a free note, saved from the person page or a mailbox card, and
         never journaled - it changes no state, and the journal records state."""
         conn = app.connection()
-        needed(conn, account_id)
+        locked(conn, account_id)
         with conn.cursor() as cursor:
             cursor.execute("UPDATE account SET comment = %s WHERE id = %s",
                            (request.form.get("comment") or None, account_id))
@@ -533,7 +562,7 @@ def register(app_):
     def delete_account(account_id):
         """immediate, with its numbers first, and never one's own."""
         conn = app.connection()
-        row = locked(conn, account_id)
+        row = locked_among_administrators(conn, account_id)
         refusal = None
         if g.identity.account_id == account_id:
             refusal = NOT_YOURSELF

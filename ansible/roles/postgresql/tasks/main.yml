@@ -47,7 +47,6 @@
     owner: postgres
     group: postgres
     mode: "0644"
-  register: maildivvy_pg_listen
 
 - name: Put the product's pg_hba lines above the stock ones
   ansible.builtin.blockinfile:
@@ -55,25 +54,36 @@
     insertbefore: BOF
     marker: "# {mark} maildivvy, install step 6: first match wins, so before the stock lines"
     block: "{{ maildivvy_pg_hba }}"
-  register: maildivvy_pg_hba_file
+
+# Not "this run wrote it": a run stopped between the write and the restart leaves the file
+# as this step writes it and the server on the old addresses, and the read-back below would
+# then fail at every later run (ansible/library/maildivvy_stale.py).
+- name: Are the listen addresses newer than the running server?
+  maildivvy_stale:
+    unit: "{{ maildivvy_pg_service }}"
+    paths: ["{{ maildivvy_pg_etc }}/conf.d/10-listen.conf"]
+  register: maildivvy_pg_stale
 
 - name: Restart PostgreSQL for the listen addresses
   ansible.builtin.systemd:
     name: "{{ maildivvy_pg_service }}"
     state: restarted
-  when: maildivvy_pg_listen.changed
-
-- name: Reload PostgreSQL for pg_hba
-  ansible.builtin.systemd:
-    name: "{{ maildivvy_pg_service }}"
-    state: reloaded
-  when: maildivvy_pg_hba_file.changed and not maildivvy_pg_listen.changed
+  when: maildivvy_pg_stale.stale
 
 - name: PostgreSQL runs and starts at boot
   ansible.builtin.systemd:
     name: "{{ maildivvy_pg_service }}"
     state: started
     enabled: true
+
+# On every run: `pg_hba_file_rules`, read below, is the file and not what the server last
+# loaded, and nothing the server answers says when it loaded its rules. Left to "this run
+# wrote it", a run stopped before the reload would pass for ever on rules not in force.
+- name: Load pg_hba.conf into the running server
+  ansible.builtin.systemd:
+    name: "{{ maildivvy_pg_service }}"
+    state: reloaded
+  changed_when: false
 
 # --- read back the server ------------------------------------------------------------
 
@@ -93,7 +103,7 @@
     fail_msg: "PostgreSQL listens on {{ maildivvy_pg_listening.stdout_lines }}"
     quiet: true
 
-- name: Read the rules the server loaded from pg_hba.conf
+- name: Read the rules of pg_hba.conf, as the server parses the file it has just loaded
   ansible.builtin.command:
     argv: [runuser, -u, postgres, --, psql, -X, -At, -F, ' ', -c,
            "SELECT type, array_to_string(database, ','), array_to_string(user_name, ','), coalesce(address, '-'),
@@ -101,7 +111,7 @@
   register: maildivvy_pg_rules
   changed_when: false
 
-- name: The product's rules are the first four, and every rule loaded
+- name: The product's rules are the first four, and every rule parses
   ansible.builtin.assert:
     that:
       - maildivvy_pg_rules.stdout_lines[:4] == maildivvy_pg_rules_ours
@@ -221,6 +231,26 @@
   register: maildivvy_pg_roles
   changed_when: "'created role' in maildivvy_pg_roles.stderr"
 
+# Before the role has a password, so no session of its own is without it
+- name: Keep what the programs' statements carry out of the server's log
+  ansible.builtin.command:
+    argv: [runuser, -u, postgres, --, psql, -X, -q, -v, ON_ERROR_STOP=1, -d, postgres]
+    stdin: |
+      DO $$
+      BEGIN
+      {% for item in maildivvy_db_role_settings %}
+          IF NOT EXISTS (SELECT FROM pg_db_role_setting
+                          WHERE setrole = '{{ item.role }}'::regrole AND setdatabase = 0
+                            AND '{{ item.name }}={{ item.value }}' = ANY (setconfig)) THEN
+              ALTER ROLE {{ item.role }} SET {{ item.name }} = '{{ item.value }}';
+              RAISE NOTICE 'made setting {{ item.name }} of {{ item.role }}';
+          END IF;
+      {% endfor %}
+      END
+      $$;
+  register: maildivvy_pg_role_settings
+  changed_when: "'made setting' in maildivvy_pg_role_settings.stderr"
+
 - name: Write each consumer's db.conf, with no password
   ansible.builtin.copy:
     content: |
@@ -262,6 +292,8 @@
 
 # --- the schema -----------------------------------------
 
+# The applier reads every grant back on every run, one with nothing to apply included: a
+# grant changed by hand since the install stops the step here.
 - name: Apply the schema as the owner, over the socket, with no password argument
   ansible.builtin.command:
     argv: ["{{ maildivvy_schema_program }}"]
@@ -285,17 +317,6 @@
       {{ lookup('ansible.builtin.fileglob', playbook_dir ~ '/../schema/*.sql', wantlist=True)
          | map('basename') | map('regex_replace', '_.*$', '') | sort }}
 
-# A migration runs check_grants() once, when it is applied, so a run that applies nothing
-# would never read the grants again: one granted or revoked by hand since the install
-# would pass every later run. The catalog is asked on every run.
-- name: The grants the schema relies on still hold, read from the catalog
-  ansible.builtin.command:
-    argv: [runuser, -u, postgres, --, psql, -X, -At, -v, ON_ERROR_STOP=1, -d, "{{ maildivvy_db_name }}",
-           -c, "SELECT check_grants()"]
-  register: maildivvy_schema_grants
-  changed_when: false
-  failed_when: maildivvy_schema_grants.rc != 0 or maildivvy_schema_grants.stdout != 't'
-
 # --- every role queried as itself (step 6's proof) ---------------------
 
 - name: Each consumer, logged in through its own passfile as its own user, reads a permitted column
@@ -318,6 +339,21 @@
   changed_when: false
   failed_when: maildivvy_pg_denied.rc == 0 or 'permission denied for' not in maildivvy_pg_denied.stderr
 
+# A database's own setting for the role would win over the role's: so it is asked for here,
+# in a session of the role in the product's database, and not read from the catalog
+- name: Each role's own sessions run with the settings made for it
+  ansible.builtin.command:
+    argv: [runuser, -u, "{{ consumer.reader }}", --, env, "PGPASSFILE=/etc/maildivvy/{{ consumer.consumer }}/pgpass",
+           psql, -X, -w, -At, -U, "{{ item.role }}", -d, "{{ maildivvy_db_name }}", -c, "SHOW {{ item.name }}"]
+  vars:
+    consumer: "{{ maildivvy_db_consumers | selectattr('role', 'equalto', item.role) | first }}"
+  loop: "{{ maildivvy_db_role_settings }}"
+  loop_control:
+    label: "{{ item.role }} {{ item.name }}"
+  register: maildivvy_pg_role_setting
+  changed_when: false
+  failed_when: maildivvy_pg_role_setting.rc != 0 or maildivvy_pg_role_setting.stdout != item.value
+
 - name: Each daemon's role reads its view, and is refused a table
   ansible.builtin.command:
     argv: [runuser, -u, postgres, --, psql, -X, -At, -d, "{{ maildivvy_db_name }}", -c,
@@ -338,8 +374,16 @@
     argv: [/usr/local/sbin/maildivvy-pg, breakglass, --db, "{{ maildivvy_db_name }}"]
     stdin: "{{ maildivvy_breakglass_password }}"
   register: maildivvy_pg_breakglass
-  changed_when: (maildivvy_pg_breakglass.stdout | from_json).changed
+  changed_when: "'\"changed\": true' in maildivvy_pg_breakglass.stdout | default('')"
+  failed_when: false    # the next task says why, which no_log would hide
   no_log: true
+
+# The program says neither the password nor the hash
+- name: The break-glass hash is stored
+  ansible.builtin.assert:
+    that: maildivvy_pg_breakglass.rc | default(1) == 0
+    fail_msg: "the break-glass password was not stored: {{ maildivvy_pg_breakglass.stderr | default(maildivvy_pg_breakglass.msg, true) }}"
+    quiet: true
 
 - name: Read the break-glass row by shape, never by content
   ansible.builtin.command:

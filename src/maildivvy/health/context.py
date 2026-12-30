@@ -6,10 +6,19 @@ each of those checks becomes UNKNOWN; the others go on.
 """
 
 import datetime
+import functools
+from dataclasses import replace
+from pathlib import Path
 
 from maildivvy.health import helper, probe, settings as settings_module
 from maildivvy.health.probe import Unreadable
-from maildivvy.health.report import PASS, UNKNOWN, Check
+from maildivvy.health.report import FAIL, PASS, UNKNOWN, WARN, Check
+
+
+# ⛔ A CHECK WAITS ON THE DATABASE FOR A BOUNDED TIME ( way): behind a restore's or a
+# migration's lock each is UNKNOWN in seconds, and the run writes its report before its
+# unit would kill it. Together the checks' queries take under what the helpers leave of it.
+TIMEOUTS = {"statement_timeout": "10s", "lock_timeout": "5s"}
 
 
 def check(name):
@@ -38,7 +47,7 @@ class Context:
         if self._db is None:
             try:
                 from maildivvy.lib import db
-                conn = db.connect("health")
+                conn = db.connect("health", settings=TIMEOUTS)
                 conn.set_session(readonly=True, autocommit=True)
             except Exception as err:  # noqa: BLE001 - the driver's own errors, and ConfigError
                 self._db = err
@@ -124,3 +133,45 @@ def run_check(function, ctx):
 
 def passed(name, reading):
     return Check(name, PASS, reading)
+
+
+# maildivvy-install's record of an upgrade's pause (installer.upgrade.PAUSE_RECORD): there
+# while an upgrade runs its steps, and after one that failed past its migrations
+UPGRADE_PAUSE = Path("/etc/maildivvy/upgrade-paused.json")
+
+
+def upgrading():
+    """Whether an upgrade's pause is recorded. ⛔ A FAILED RUN UNDER IT IS THE REPLACED
+    RELEASE'S. The fetch, the pass and the requests refuse to start under the record,
+    so the last run of each ended before the upgrade began, on the code it
+    replaces: when the release fixes that very failure, a FAIL of it stopped step 17 of the
+    upgrade that installs the fix (measured 0.4.1 to 0.4.2, 2026-11-25). It reads WARN,
+    printed, and the first run after the upgrade, the new release's, is judged as ever."""
+    return UPGRADE_PAUSE.exists()
+
+
+def not_the_upgrades(found):
+    """A check's result, each FAIL of it a WARN while an upgrade's pause is recorded.
+
+    ⛔ FOR WHAT NO STEP OF THE INSTALL MAKES AND NOTHING CLEARS UNDER THE PAUSE. What the
+    fetch or the pass alone writes (a mailbox's last fetch, its rendered window, a hold, a
+    request left running) says how it stood before the upgrade, and both refuse to start
+    under the record; a message queued for a day was queued before it too. Read FAIL, one
+    provider's expired password stopped the upgrade at step 17, and once a migration was
+    applied for good: the fetch, held by that very stop, was the only thing that could
+    clear it. So is how many people are connected.
+    """
+    if not upgrading():
+        return found
+    return [replace(one, state=WARN, problem=f"{one.problem}; no step of the upgrade makes this or can "
+                                             "end it, and it does not stop the upgrade")
+            if one.state == FAIL else one
+            for one in ([found] if isinstance(found, Check) else found)]
+
+
+def no_upgrade_stops_on(function):
+    """A check whose every FAIL is one `not_the_upgrades`."""
+    @functools.wraps(function)
+    def read(ctx):
+        return not_the_upgrades(function(ctx))
+    return read

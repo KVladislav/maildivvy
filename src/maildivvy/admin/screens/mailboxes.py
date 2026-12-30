@@ -54,7 +54,7 @@ ARCHIVES = """
 SELECT d.id AS domain_id, d.label,
        (SELECT count(*) FROM message g WHERE g.domain_id = d.id) AS total,
        """ + common.newest_request(
-    "r.kind IN ('create_domain', 'delete_domain') "
+    "r.kind IN ('create_domain', 'delete_domain', 'close_sessions') "
     "AND (r.payload ->> 'domain_id')::bigint = d.id") + """
   FROM domain d
 """
@@ -90,18 +90,20 @@ SHAPE = """{%- from "common.SHAPES" import pipeline_failed %}
 {%- if 'domain' in columns %}<th>Domain</th>{% endif -%}
 <th>Status</th><th class="num">Total mails</th><th class="acts">Actions</th></tr></thead>
 {%- endmacro -%}
+{#- an archive's sessions being ended hide nothing: it is there, and so are its acts -#}
 {%- macro mailbox_status(box) -%}
-{%- if box.reading.waiting -%}
+{%- if box.reading.waiting and not box.ending -%}
 {{ box.reading.waiting }}<span class="row-sub">{{ box.reading.look_again }}</span>
 {%- else -%}
 {%- if box.kind == 'archive' %}<span class="badge ok">active</span>
 {%- elif box.account_state == 'blocked' %}<span class="badge attn">blocked</span><span class="row-sub"><a href="{{ url_for('account', account_id=box.account_id) }}">set on the person &mdash; mail still arrives</a></span>
 {%- else %}<span class="badge ok">active</span>{% endif -%}
+{%- if box.reading.waiting %}<span class="row-sub">{{ box.reading.waiting }}</span>{% endif -%}
 {{- pipeline_failed(box.reading.failed) -}}
 {%- endif -%}
 {%- endmacro -%}
 {%- macro mailbox_acts(box) -%}
-{%- if box.reading.waiting %}<span class="muted">waiting for the pipeline</span>
+{%- if box.reading.waiting and not box.ending %}<span class="muted">waiting for the pipeline</span>
 {%- elif box.kind == 'archive' -%}
 <a class="btn btn-sm" href="{{ url_for('archive_listing', domain_id=box.domain_id) }}">Archive listing</a>
 <a class="btn btn-sm btn-link" href="{{ url_for('events', target=box.label, back='mailboxes') }}">Journal</a>
@@ -286,7 +288,8 @@ def archive_box(row, period=None):
     return {"kind": "archive", "id": None, "address": f"{ARCHIVE}@{row['label']}",
             "login": None, "account_id": None, "account_state": None, "comment": None,
             "domain_id": row["domain_id"], "label": row["label"], "as_of": None,
-            "total": row["total"], "reading": common.reading_of(row, period)}
+            "total": row["total"], "reading": common.reading_of(row, period),
+            "ending": row["newest_kind"] == "close_sessions"}
 
 
 def listing(conn, domain_id=None, period=None):

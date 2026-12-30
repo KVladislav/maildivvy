@@ -7,6 +7,8 @@ Description=Maildivvy: collect mail from every external mailbox
 Documentation=file://{{ maildivvy_opt }}/lib/maildivvy/fetch/runner.py
 After=network-online.target postgresql.service dovecot.service
 Wants=network-online.target
+# Not without the mail disks: a boot goes on without one, and orders nothing after it.
+RequiresMountsFor={{ maildivvy_store }} {{ maildivvy_index }}
 # A pause holds this unit, whatever starts it: while a record of one is there a
 # start is skipped, not failed, so a timer that fires inside a pause, after a reboot too,
 # starts nothing; the program never runs on a schema or a fetch state it may not pair with.
@@ -27,6 +29,25 @@ ExecStart={{ maildivvy_opt }}/bin/maildivvy-fetch
 # held and skips it. mpop itself is bounded by the runner's own wall-clock
 # timeout, which is what this allows for.
 TimeoutStartSec={{ maildivvy_fetch_run_timeout }}
+# ⛔ THE RUNNER OUTLIVES A FILTER THE KERNEL KILLED FOR MEMORY. By default systemd
+# then ends the whole unit, the runner with it, and nobody is left to count the message
+# that took the memory: the next run asks for it again, and every run after that.
+OOMPolicy=continue
+# What a run may hold at most, twice over (resident memory measured 2026-12-23 at 2
+# to 32 MiB a message, reckoned here for one of 50 MiB). Everything it starts is counted:
+#   the runner over IMAP     28 + 2 x 50              = 128 MiB
+#   the filter               24 + 4 x 50 + 256 + 30   = 510 (256 is its bound on a parse)
+#   the delivery agent       20 + 50, not measured    =  70
+#   the file it reads        50, in memory            =  50
+#   together                                            758
+# Over POP3 a message of up to 256 MiB is collected (`render.POP3_CAP`), and of that one the
+# limit is what a run holds, not twice it. Measured with no swap: 3 times the message and 80.
+#   the runner and mpop      28 + 7                   =   35 MiB
+#   the filter               24 + 3 x 256 + 256 + 30  = 1078 (2 x, but for one marked as spam)
+#   the delivery agent                                =   20
+#   the file it reads                                 =  256
+#   together                                           1389
+MemoryMax=1536M
 
 # Install step 13's hardening, one set on every program of ours.
 ProtectSystem=strict

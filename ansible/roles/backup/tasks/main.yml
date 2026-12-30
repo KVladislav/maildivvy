@@ -8,7 +8,8 @@
 # Proof: a first run taken through the unit itself - so its sandbox, its one capability
 # and its pause of collection and fan-out are what is exercised - and read back. A re-run
 # over a machine that has one takes no second run: it reads the newest one back instead,
-# so a re-run changes nothing.
+# so a re-run changes nothing. Unless the newest run's store copy failed: that one is taken
+# again, so a command that never worked never passes here, and one put right is proved.
 
 - name: The runs' directory, root's alone
   ansible.builtin.file:
@@ -69,12 +70,25 @@
     path: "{{ maildivvy_backup_status }}"
   register: maildivvy_backup_status_file
 
+- name: Read what its store copy did
+  ansible.builtin.slurp:
+    src: "{{ maildivvy_backup_status }}"
+  register: maildivvy_backup_status_before
+  when: maildivvy_backup_status_file.stat.exists
+
 # `systemctl start` on a oneshot returns when the run has ended, with its exit: a run that
-# failed fails the step here, with the unit's own words in its journal.
+# failed fails the step here, with the unit's own words in its journal. ⛔ The run writes its
+# status before the store copy, so a status alone is not a run that succeeded. `none
+# configured` is no failure: a command set since is proved by the run the guide asks for by
+# hand, since the first copy of a whole store may take hours.
 - name: Take the first run, through the unit
   ansible.builtin.command:
     argv: [systemctl, start, "{{ maildivvy_backup_unit }}"]
-  when: not maildivvy_backup_status_file.stat.exists
+  when: >-
+    not maildivvy_backup_status_file.stat.exists or
+    (maildivvy_backup_store_copy | default('', true) | length > 0 and
+     (maildivvy_backup_status_before.content | b64decode | from_json).store_copy | default('')
+     is match('failed|not finished'))
   changed_when: true
 
 # --- read back --------------------------------------------------------------------------------
@@ -106,6 +120,7 @@
       - maildivvy_backup_files.results | selectattr('stat.exists') | list | length == 3
       - maildivvy_backup_files.results | map(attribute='stat.mode') | unique | list == ['0600']
       - maildivvy_backup_files.results | map(attribute='stat.pw_name') | unique | list == ['root']
+      - maildivvy_backup_store_copy | default('', true) | length == 0 or held.store_copy in ['ok', 'none configured']
       - maildivvy_backup_dir_read.stat.mode == '0700'
       - maildivvy_backup_dir_read.stat.pw_name == 'root'
     fail_msg: "the newest backup run {{ held.stamp | default('?') }} is not whole: {{ held }}"

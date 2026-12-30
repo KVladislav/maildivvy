@@ -8,6 +8,8 @@ Description=Maildivvy: take a slice of each snapshot of an IMAP mailbox
 Documentation=file://{{ maildivvy_opt }}/lib/maildivvy/fetch/snapshot.py
 After=network-online.target postgresql.service
 Wants=network-online.target
+# Not without the mail disks: a boot goes on without one, and orders nothing after it.
+RequiresMountsFor={{ maildivvy_snapshots }}
 # A pause holds this unit, whatever starts it: while a record of one is there a
 # start is skipped, not failed, so a timer that fires inside a pause, after a reboot too,
 # starts nothing; the program never runs on a schema or a fetch state it may not pair with.
@@ -25,6 +27,11 @@ ExecStart={{ maildivvy_opt }}/bin/maildivvy-fetch --snapshot
 # SNAPSHOT_RUN_SECONDS, 3300 s), so a run ends inside this and the snapshots it had no
 # time for are the next run's first.
 TimeoutStartSec={{ maildivvy_snapshot_run_timeout }}
+# Four times what it holds with a message at the 50 MiB cap in hand, 28 + 2 x 50 = 128 MiB
+# (measured 2026-12-23): it is one process, with no filter, and an answer past the
+# client's bounds is never read. A run the kernel ends all the same fails the unit, and the
+# next one takes each snapshot up where it stood.
+MemoryMax=512M
 
 # Install step 13's hardening, one set on every program of ours.
 ProtectSystem=strict

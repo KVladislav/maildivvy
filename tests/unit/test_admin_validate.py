@@ -149,6 +149,12 @@ def test_an_address_that_is_not_one_is_refused(typed):
     assert refusal(validate.external_address, typed)
 
 
+def test_an_address_has_the_length_an_address_may_have_and_no_more():
+    longest = "a" * (validate.ADDRESS_MAX - len("@example.org")) + "@example.org"
+    assert validate.external_address(longest) == (longest, longest)
+    assert "at most 320 characters" in refusal(validate.external_address, "a" + longest)
+
+
 def test_the_duplicate_check_also_reads_a_googlemail_row_saved_before_the_two_were_one():
     assert validate.legacy_spellings("ab@gmail.com") == ["ab@gmail.com", "ab@googlemail.com"]
     assert validate.legacy_spellings("ab@example.org") == ["ab@example.org"]

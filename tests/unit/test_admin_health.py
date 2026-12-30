@@ -21,16 +21,13 @@ from maildivvy.admin import app as application
 from maildivvy.admin import auth, style
 from maildivvy.admin.screens import common
 from maildivvy.admin.screens import health as screen
-from maildivvy.admin.screens import (accounts, domains, events, external, fetch, mailboxes,
-                                     maintenance, moderation, overview)
+from maildivvy.admin.screens import accounts, overview
 from maildivvy.health import report, settings
 
 UTC = datetime.timezone.utc
 NOW = datetime.datetime(2026, 9, 29, 14, 3, 20, tzinfo=UTC)
 TAKEN = datetime.datetime(2026, 9, 29, 14, 0, 4, tzinfo=UTC)
 SOURCE = Path(application.__file__).resolve().parent
-SCREENS = (overview, domains, external, fetch, accounts, mailboxes, moderation, maintenance,
-           events, screen)
 
 
 def check(name, state, reading, problem=None):
@@ -220,9 +217,6 @@ def client(files, monkeypatch):
     """The application's own rules and shell, signed in, with no database behind them."""
     made = Flask("maildivvy-test")
     application.register(made)
-    for module in SCREENS:
-        module.register(made)
-    application.guard_every_endpoint(made)
     made.config.update(MAILDIVVY_HEALTH_REPORT=files["report"],
                        MAILDIVVY_HEALTH_CONF=files["conf"],
                        MAILDIVVY_HEALTH_TIMER=files["timer"], MAILDIVVY_HEALTH_NOW=NOW)
@@ -337,8 +331,6 @@ def test_a_check_is_rendered_as_text_never_as_markup(client, files):
 def test_the_screen_needs_a_session_as_every_other_does(files):
     made = Flask("maildivvy-test")
     application.register(made)
-    screen.register(made)
-    application.guard_every_endpoint(made)
     assert getattr(made.view_functions["health"], "maildivvy_guarded", False)
     assert "health" not in application.PUBLIC
 
@@ -535,7 +527,6 @@ def test_the_solid_badge_is_the_maildivvy_sections_one_red_ground_and_reads():
 
 
 def test_the_people_lists_badges_speak_the_designs_voices_and_never_healths_states():
-    from maildivvy.admin.screens import accounts
     assert '<span class="badge attn">blocked</span>' in accounts.LIST_PAGE
     assert '<span class="badge ok">active</span>' in accounts.LIST_PAGE
     assert not re.search(r"state-(pass|warn|fail|unknown)", accounts.LIST_PAGE)
@@ -558,8 +549,8 @@ def status_of(response):
 def test_a_current_report_is_its_state_and_age_in_the_header(client, files):
     write(files["report"], [s for s in MIXED if s["name"] in ("host", "tls")])
     assert status_of(client.get("/health")) == (
-        '<a class="health badge attn" href="/health">Health: WARN &middot; '
-        '3 minutes ago</a>')
+        '<a class="health badge attn" href="/health">Health: WARN<span> &middot; '
+        '3 minutes ago</span></a>')
 
 
 def test_a_fail_is_in_the_header_of_every_page_not_only_the_health_screen(client, files,
@@ -574,7 +565,7 @@ def test_a_stale_pass_is_never_pass_in_the_header(client, files):
     write(files["report"], ALL_PASS, taken_at=NOW - datetime.timedelta(minutes=42))
     said = status_of(client.get("/health"))
     assert "PASS" not in said and "badge ok" not in said
-    assert "Health: UNKNOWN &middot; stale, 42 minutes old" in said
+    assert "Health: UNKNOWN<span> &middot; stale, 42 minutes old</span>" in said
 
 
 def test_a_missing_report_is_no_report_in_the_header_and_alarms_in_red(client, files):
@@ -622,8 +613,6 @@ def test_the_report_is_read_once_per_page(client, files, quiet_database, monkeyp
 def test_the_sign_in_page_has_no_shell_and_no_health(files):
     made = Flask("maildivvy-test")
     application.register(made)
-    screen.register(made)
-    application.guard_every_endpoint(made)
     made.config.update(MAILDIVVY_HEALTH_REPORT=files["report"], MAILDIVVY_SECRET="x" * 32)
     write(files["report"], ALL_PASS)
     page = made.test_client().get("/sign-in").get_data(as_text=True)

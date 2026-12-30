@@ -62,7 +62,6 @@
     owner: root
     group: root
     mode: "0644"
-  register: maildivvy_clamav_conf_written
 
 - name: The updater runs and starts at boot
   ansible.builtin.systemd:
@@ -84,10 +83,20 @@
   retries: "{{ (maildivvy_clamav_database_wait | int / 10) | int }}"
   delay: 10
 
+# Not "this run wrote it": a run stopped before the restart wrote it too
+# (ansible/library/maildivvy_stale.py). The socket is asked as well as the daemon: a client
+# starts the daemon again through a socket still made from the old configuration.
+- name: Is the configuration newer than the running daemon or its socket?
+  maildivvy_stale:
+    unit: "{{ item }}"
+    paths: ["{{ maildivvy_clamav_conf }}"]
+  loop: [clamav-daemon.service, clamav-daemon.socket]
+  register: maildivvy_clamav_stale
+
 - name: Read the systemd units again, so the socket unit is generated from our clamd.conf
   ansible.builtin.systemd:
     daemon_reload: true
-  when: maildivvy_clamav_conf_written.changed
+  when: maildivvy_clamav_stale.results | selectattr('stale') | list | length > 0
 
 # The socket's mode and group come from the generator reading clamd.conf, so a changed
 # configuration means both are made again, the service first since the socket triggers it.
@@ -96,7 +105,7 @@
     name: "{{ item }}"
     state: stopped
   loop: [clamav-daemon.service, clamav-daemon.socket]
-  when: maildivvy_clamav_conf_written.changed
+  when: maildivvy_clamav_stale.results | selectattr('stale') | list | length > 0
 
 - name: The socket and the daemon run and start at boot
   ansible.builtin.systemd:
@@ -131,8 +140,11 @@
 
 # Run through its own unit, as the timer will, so the run proves the unit too. The
 # journal keeps what it did; a failure here is a failure of the step (:
-# signatures are never quietly left out).
+# signatures are never quietly left out). Not once an upgrade has stopped mail: the feed is
+# forty files, a server that hangs costs half a minute on each, and the timer below
+# brings them once mail runs again.
 - name: Refresh the community signatures now
+  when: not maildivvy_mail_stopped | default(false)
   ansible.builtin.systemd:
     name: fangfrisch.service
     state: restarted
@@ -234,10 +246,12 @@
   register: maildivvy_clamav_community
   changed_when: false
 
+# None yet is no failure once an upgrade has stopped mail: a feed its settings have just
+# turned on is not fetched above, and waits for its timer.
 - name: They are beside the official databases and owned by the same account
   ansible.builtin.assert:
     that:
-      - maildivvy_clamav_community.stdout_lines | length > 0
+      - maildivvy_clamav_community.stdout_lines | length > 0 or maildivvy_mail_stopped | default(false)
       - maildivvy_clamav_community.stdout_lines | reject('match', maildivvy_clamav_user ~ ' ') | list == []
     fail_msg: "community signatures: {{ maildivvy_clamav_community.stdout_lines }}"
     quiet: true

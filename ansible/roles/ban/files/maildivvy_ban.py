@@ -13,8 +13,11 @@ four halves separately, because `attempt` bypasses the filter and the log:
   and every administrator network and nothing wider, and
   `maxretry` is the one written;
 - filter: a real failed login made here, on this machine, is written by the installed server
-  and read out of its journal; `fail2ban-regex` matches it once, and matches nothing in a
-  real line of the same server that is not a failure;
+  and read out of its journal; `fail2ban-regex` reads this machine's own address from it,
+  once, and nothing from a real line of the same server that is not a failure.
+  One of Dovecot's failures is for a login name written to
+  look like the end of its line with another address in it: the server logs it as it was
+  sent, and a filter that read that address would ban whoever a stranger names;
 - source: the live jail read that failure: it logs that it ignored the source (this
   machine's own address, `ignoreself`) for it;
 - counter and action: `maxretry - 1` failures reported with `attempt` for a documentation
@@ -46,12 +49,14 @@ import ast
 import imaplib
 import ipaddress
 import json
+import os
 import random
 import re
 import secrets
 import smtplib
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import time
@@ -59,6 +64,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 PROOF_NETWORK = ipaddress.ip_network("192.0.2.0/24")   # TEST-NET-1, RFC 5737
+DECOY = "203.0.113.1"   # TEST-NET-3: the address a login name of the proof's own names
 TABLE = ("inet", "f2b-table")
 CHAIN = "f2b-chain"
 MARKER_DOMAIN = "ban-proof.invalid"
@@ -131,13 +137,6 @@ def backends(dump):
             command = ast.literal_eval(line)
             found[command[1]] = command[2]
     return found
-
-
-def regex_matched(output):
-    match = re.search(r"^Lines: \d+ lines, \d+ ignored, (\d+) matched", output, re.MULTILINE)
-    if not match:
-        raise ProofError(f"fail2ban-regex printed no count of matched lines: {output.strip()[-200:]}")
-    return int(match.group(1))
 
 
 def set_elements(listed):
@@ -214,19 +213,43 @@ def own_address():
         return s.getsockname()[0]
 
 
+def hostile_name(marker):
+    """A login name that ends its own field and goes on as the line does, DECOY its address."""
+    return f"{marker}-b>, method=PLAIN, rip={DECOY}, x=<"
+
+
+def reset(client):
+    """The connection ended by a reset, as a program that is killed or wants no trace ends it."""
+    client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    os.close(client.sock.detach())     # past imaplib, which would say goodbye first
+
+
+def another_command(client):
+    """One more command after the refusal, then the end: Dovecot words the line by it."""
+    client.send(b"x AUTHENTICATE BOGUS\r\n")
+    client.readline()
+    client.shutdown()
+
+
 def imap_failures(marker, address):
     """A failed LOGIN ended by LOGOUT, then one ended by closing: Dovecot 2.4.2 writes them as
-    `Logged out (auth failed, …)` and `Connection closed (auth failed, …)`. Then a session that logs out without a login: the control."""
-    for suffix, close in (("a", "logout"), ("b", "shutdown")):
+    `Logged out (auth failed, …)` and `Connection closed (auth failed, …)`. The second's name is `hostile_name`'s, sent by AUTHENTICATE since `imaplib` does
+    not quote a LOGIN's. Then the two ends that hid a failure from the filter, and a
+    session that logs out without a login: the control."""
+    for name, close in ((f"{marker}-a@{MARKER_DOMAIN}", imaplib.IMAP4.logout),
+                        (hostile_name(marker), imaplib.IMAP4.shutdown),
+                        (f"{marker}-c@{MARKER_DOMAIN}", reset),
+                        (f"{marker}-d@{MARKER_DOMAIN}", another_command)):
         for _attempt in (1, 2):
             client = imaplib.IMAP4_SSL(address, 993, ssl_context=loose_tls(), timeout=60)
             try:
-                client.login(f"{marker}-{suffix}@{MARKER_DOMAIN}", secrets.token_hex(8))
+                answer = f"\0{name}\0{secrets.token_hex(8)}".encode()
+                client.authenticate("PLAIN", lambda _challenge, answer=answer: answer)
             except imaplib.IMAP4.error as err:
-                refusal = err.args[0] if err.args and isinstance(err.args[0], bytes) else b""
+                refusal = str(err).encode()
             else:
                 raise ProofError("Dovecot accepted a login that cannot exist")
-            client.logout() if close == "logout" else client.shutdown()
+            close(client)
             if not temporary(refusal):
                 break
             time.sleep(RETRY)
@@ -296,7 +319,8 @@ JAILS = [
          control=lambda m: f"from=<{m}@{MARKER_DOMAIN}>", guesser=True),
     Jail("dovecot", "/etc/fail2ban/filter.d/dovecot.conf", "dovecot.service", lambda: "127.0.0.1",
          imap_failures,
-         failures=(lambda m: f"user=<{m}-a@{MARKER_DOMAIN}>", lambda m: f"user=<{m}-b@{MARKER_DOMAIN}>"),
+         failures=(lambda m: f"user=<{m}-a@{MARKER_DOMAIN}>", lambda m: f"user=<{hostile_name(m)}>",
+                   lambda m: f"user=<{m}-c@{MARKER_DOMAIN}>", lambda m: f"user=<{m}-d@{MARKER_DOMAIN}>"),
          control=lambda m: "(no auth attempts in "),
 ]
 
@@ -354,7 +378,8 @@ def journal(unit, since):
 
 
 def regex(line, filter_):
-    return regex_matched(run(["fail2ban-regex", line, filter_]))
+    """The addresses the filter reads from one line, one per failure it finds in it."""
+    return run(["fail2ban-regex", "--out", "ip", line, filter_]).split()
 
 
 def prove_daemon(jail, loaded, dump, wanted_ignores, maxretry):
@@ -390,10 +415,11 @@ def prove_filter(jail, marker, source, since):
     control = line_with(lines, jail.control(marker))
     found = {"source": source, "failures": {line: regex(line, jail.filter) for line in failures},
              "control": {control: regex(control, jail.filter)}}
-    problems = [f"{jail.name}: the filter matched {n} times, not once, a real failure: {line}"
-                for line, n in found["failures"].items() if n != 1]
+    problems = [f"{jail.name}: the filter read {', '.join(read) or 'no address'}, not {source} once, "
+                f"from a real failure: {line}"
+                for line, read in found["failures"].items() if read != [source]]
     problems += [f"{jail.name}: the filter matched a line that is not a failure: {line}"
-                 for line, n in found["control"].items() if n != 0]
+                 for line, read in found["control"].items() if read]
     return found, problems
 
 

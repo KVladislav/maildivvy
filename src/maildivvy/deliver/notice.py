@@ -15,14 +15,21 @@ milter scanned at submission. It also could not be scanned here: pipe(8) gives a
 its user's primary group alone, and the scanners' sockets are reached through others.
 
 Exit codes are what pipe(8) reads: 67 for a recipient that is no external mailbox of
-ours (Postfix logs it and discards the notice), 75 while the database cannot be asked
-(Postfix tries again), and otherwise the delivery agent's own.
+ours (Postfix logs it and discards the notice), 75 while the database cannot be asked or
+the delivery agent gave no answer (Postfix tries again), and otherwise the agent's own.
+
+⛔ AN AGENT THAT GAVE NO ANSWER IS 75: past its bound, killed by a signal, or not run at all.
+pipe(8) bounces on any status outside `sysexits.h`, so on the 1 of a program that raised
+and on a signal's number passed on, and a notice that bounces is discarded: it has the null
+sender. An agent stopped after it had saved the notice files it a second time on the retry;
+two notices are better than none.
 """
 
 import argparse
+import subprocess
 import sys
 
-from maildivvy.deliver.filter import LDA, run_lda
+from maildivvy.deliver import filter as delivery
 from maildivvy.lib import db, store
 
 CONSUMER = "pipeline"
@@ -53,7 +60,7 @@ def label_of(recipient):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="file a notice Postfix wrote in its domain archive")
     parser.add_argument("recipient")
-    parser.add_argument("--lda", default=LDA)
+    parser.add_argument("--lda", default=delivery.LDA)
     args = parser.parse_args(argv)
     raw = sys.stdin.buffer.read()
     try:
@@ -65,9 +72,20 @@ def main(argv=None):
         sys.stderr.write(f"maildivvy-notice: {args.recipient} is no external mailbox here; "
                          "the notice is not filed\n")
         return EX_NOUSER
-    done = run_lda(args.lda, f"{store.ARCHIVE}@{label}", raw)
+    archive = f"{store.ARCHIVE}@{label}"
+    try:
+        done = delivery.run_lda(args.lda, archive, raw)
+        unanswered = f"was killed by signal {-done.returncode}" if done.returncode < 0 else None
+    except subprocess.TimeoutExpired:
+        unanswered = f"did not finish within {delivery.LDA_TIMEOUT} s"
+    except OSError as err:
+        unanswered = f"could not be run: {err}"
+    if unanswered:
+        sys.stderr.write(f"maildivvy-notice: the delivery agent for {archive} {unanswered}; "
+                         "Postfix keeps the notice and tries again\n")
+        return EX_TEMPFAIL
     if done.returncode != 0:
         sys.stderr.write(f"maildivvy-notice: the delivery agent refused the notice for "
-                         f"{store.ARCHIVE}@{label} (exit {done.returncode}): "
+                         f"{archive} (exit {done.returncode}): "
                          f"{done.stderr.decode('utf-8', 'replace').strip()}\n")
     return done.returncode

@@ -10,50 +10,59 @@ The installed version is `/etc/maildivvy/version`; the release carries its own i
   installs it afresh only while no one used it: one given an account, a domain or an
   external mailbox before it finished (the interface runs from step 15) runs the release
   recorded, and is upgraded from it;
-- takes a machine with our schema and no version file for one installed before 0.1.0
-  (the first version, or a run from a control machine, which writes no version), and
-  upgrades it to a 0.1 release, never installs it afresh;
+- refuses a machine with our schema and no version file, one installed before 0.1.0: a
+  0.1 release upgrades it, never this one, and nothing installs it afresh;
 - re-runs every step for the same version, which re-proves the machine;
 - upgrades to a newer release: while the major is 0 only to the next minor, so each
   migration path is one that was tested; from 1.0 within the major;
 - refuses an older release, and a jump past the next minor.
 
-An upgrade runs in this order: the new release's step 1 alone (its checks change nothing),
-a backup already running waited for, collection and fan-out paused, `maildivvy-backup` (its
-unit's run, as the daily timer does it, and one taken after the pause, never one joined),
-both timers checked still stopped, the release's new migrations (each in its own
-transaction, by the release's own applier), every installation step (step 13 enables the
-timers but leaves them stopped), the version written, and collection resumed, with any
-timer a backup left to it. Step 1 refusing, a backup that fails or timers started again
-during it stop the upgrade before any change; a later failure prints the backup's stamp
-and the steps back, and once a migration was applied collection stays paused: the programs still
-running may be the old ones, on the new schema. Mail itself is not paused: from the
-migrations until each program's step, the previous release's daemons, milter, interface
-and Sent hook serve on the new schema, which is why a migration only adds (the
-applier's rule, `maildivvy.lib.schema`).
+An upgrade runs in this order:
 
-The pause is recorded in `/etc/maildivvy/upgrade-paused.json`, so the timers a run left
-stopped (a failed upgrade, or one killed with its SSH session) are started again at the
-end of the next run's upgrade. ⛔ THE TIMERS ARE THE UPGRADE'S WHILE IT RUNS. Joined, a
-backup already running would start the timers it stopped in its `finally`, under the
-migrations: so the upgrade waits for it first, and stops the timers itself; and a backup
-that runs while the record is there starts none, and leaves what it stopped to the
-upgrade (`maildivvy-backup`), which starts it whenever its own pause ends with collection
-resumed, failed or not, and removes that backup's record. Before its migrations a run records its backup's stamp in
-`/etc/maildivvy/upgrade-held`: until an upgrade finishes, every later run keeps collection
-paused whatever fails, even having applied nothing itself, and names that backup as the
-way back, since its own already holds the new migrations; `maildivvy-backup` keeps that run
-beside its count while the record is there; from before 0.1.0, whose `maildivvy-backup`
-runs until step 13 and knows no hold, the installer keeps it hard-linked as
-`.held-<stamp>` beside the runs too. An installer run that finishes (the upgrade,
-or the old version's run that goes back) removes both records.
+1. the new release's step 1 alone, whose checks change nothing;
+2. a backup already running waited for, collection, fan-out and the snapshots paused,
+   `maildivvy-backup` (its unit's run, as the daily timer does it, and one taken after the
+   pause, never one joined);
+3. when the release brings migrations the database lacks: steps 2 to 5, the scanner's image
+   and mpop, which may wait for a person or a server (`BEFORE_THE_STOP`). Mail works until here;
+4. then every program that reads the database (`PROGRAMS`) is disabled, so that no boot
+   starts it, and stopped, and the migrations are applied by the release's own applier.
+   Nothing runs on the database while it changes, so a migration may drop what the previous
+   release read;
+5. every installation step, each starting its program and enabling it at boot again: step 8
+   Dovecot, 9 Postfix, 14 the milter, 15 the interface, 16 and 17 the backup's timer and
+   health. Step 13 starts a timer the release adds, and leaves one a person stopped stopped;
+6. the version written, and the pause ended.
+
+A release with no such migration skips 3 and the stop: each step replaces its own program.
+A run after one that failed past its migrations stops everything again whether or not it has
+more to apply: a person may have started the programs in place on the new database.
+
+What fails before the migrations committed leaves the release that was there, running:
+what was stopped is enabled and started again by the upgrade itself (`untouched` asks
+the database, never the applier's exit), and the records go only after that, so one
+interrupted there is ended by the next run. What fails after them starts nothing, and
+neither does a reboot: the database is the new release's, and the programs in place may
+still be the old ones. The run says what is stopped, that running the installer again
+goes on from there, and the way back.
+
+The pause is `/etc/maildivvy/upgrade-paused.json` (`backup/pause.py`): while it is there no
+fetch, pass, request or slice starts, whatever a backup inside it does with its own record.
+It also names the programs a run stopped and those a boot started, before the first of them
+stops: what a run left stopped (a failed upgrade, or one killed) is started again by the
+next one. Before its migrations a run records its backup's stamp in
+`/etc/maildivvy/upgrade-held`: once they are in the database, and until an upgrade
+finishes, every later run keeps collection paused whatever fails, even having applied
+nothing itself, and names that backup as the way back, since its own already holds the
+new migrations; `maildivvy-backup` keeps that run beside its count while the record is
+there. An installer run that finishes (the upgrade, or the old version's run that goes
+back) removes both records.
 """
 
 import datetime
-import os
+import json
 import pwd
 import re
-import shutil
 import subprocess
 import time
 import traceback
@@ -64,12 +73,13 @@ from pathlib import Path
 from maildivvy.backup import archive, pause, status
 from maildivvy.backup import run as backup_run
 from maildivvy.installer import FAILED, Refusal, shown
+from maildivvy.lib.files import replace_whole
 
 import maildivvy_installed   # ansible/library: maildivvy-install puts it on the path
 
 VERSION_FILE = Path("/etc/maildivvy/version")
 UNFINISHED = Path("/etc/maildivvy/installing")
-PAUSE_RECORD = backup_run.UPGRADE_PAUSED            # maildivvy-backup reads it too
+PAUSE_RECORD = Path("/etc/maildivvy/upgrade-paused.json")
 HELD = backup_run.HELD                            # maildivvy-backup reads it too
 BACKUP_PAUSE_RECORD = status.STATUS.parent / backup_run.PAUSED   # a backup's own pause
 BACKUPS = backup_run.BACKUPS
@@ -79,11 +89,36 @@ PSQL = maildivvy_installed.PSQL
 PYTHON = "/usr/bin/python3"
 BACKUP_UNIT = "maildivvy-backup.service"
 BACKUP_PROGRAM = "/opt/maildivvy/bin/maildivvy-backup"
+BACKUP_TIMER = "maildivvy-backup.timer"
+INSTALLED_SCHEMA = Path("/opt/maildivvy/schema")   # the migrations the programs in place ship
 
-# The timers a release added, with the release that added them. The way back to a release
-# before one leaves it enabled and running a program that release does not have, failing at
-# every tick: the old release's own run never names it, so the way back stops it.
-TIMERS_SINCE = {"maildivvy-snapshot.timer": (0, 3, 0)}
+# Everything that reads the database beside the paused collection (pause.py), in the order an
+# upgrade stops it: health first, whose runs would report the others down; the backup's timer,
+# then a run of it waited for; the daemons last, so mail is off for the shortest time. The
+# reverse is the order they are started again in.
+PROGRAMS = ("maildivvy-health.timer", "maildivvy-health-ledger.timer", "maildivvy-health-store.socket",
+            "maildivvy-health-system.socket", BACKUP_TIMER, "maildivvy-admin.service", "postfix.service",
+            "maildivvy-milter.service", "dovecot.service")
+# health's runs, which their timers and sockets start: ended, and never started again by hand
+RUNS = ("maildivvy-health.service", "maildivvy-health-ledger.service", "maildivvy-health-store@*.service",
+        "maildivvy-health-system@*.service")
+# those of PROGRAMS that write to the database
+DAEMONS = ("maildivvy-admin.service", "postfix.service", "maildivvy-milter.service", "dovecot.service")
+# What a boot starts that the release an upgrade comes from does not have (a test holds it to
+# that release's roles): its installer takes the program away and leaves the unit, so the way
+# back disables it
+ADDED = ("maildivvy-index-guard.service",)
+WHAT_FOR = {"dovecot.service": "dovecot (reading mail)", "postfix.service": "postfix (sending mail)",
+            "maildivvy-milter.service": "maildivvy-milter (sending mail: without it every message is answered "
+                                        "\"try again later\")",
+            "maildivvy-admin.service": "maildivvy-admin (the interface)"}
+
+PREFLIGHT = ("preflight",)
+# steps 2 to 5, step 11's image and step 12, by their tags: none touches a table or a program
+# that runs then (only the paused collection runs mpop), and each may wait for a person (3 and
+# 4, a new SSH login) or for someone else's server (5, 11 and 12), so an upgrade runs them
+# before it stops mail
+BEFORE_THE_STOP = ("disks", "firewall", "docker_block", "certificate", "rspamd_image", "mpop")
 
 _VERSION = re.compile(r"(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})")
 
@@ -161,12 +196,12 @@ def installed(release=None, schema=schema_versions, used=used):
 class Plan:
     action: str                    # install, reprove or upgrade
     release: tuple
-    installed: tuple | None        # None: nothing, or a machine from before 0.1.0
+    installed: tuple | None        # None: nothing
     unfinished: bool = False
 
     @property
     def came_from(self):
-        return shown(self.installed) if self.installed else "before 0.1.0"
+        return shown(self.installed)
 
     @property
     def still(self):
@@ -182,17 +217,15 @@ class Plan:
         if self.action == "reprove":
             return f"Maildivvy {shown(self.release)} is installed: every step is run again, and proves the machine"
         came_from = f"the unfinished installation of {self.came_from}" if self.unfinished else self.came_from
-        return (f"upgrading Maildivvy from {came_from} to {shown(self.release)}: step 1's checks, a "
-                "backup, then the new migrations and every step")
+        return (f"upgrading Maildivvy from {came_from} to {shown(self.release)}: step 1's checks and a backup "
+                "while mail works; then, if the database changes, mail stops until the steps have started it again")
 
 
 def decide(found, release):
     """What to do with this release on this machine, or a Refusal saying why nothing."""
     if found.first_version:
-        if release[:2] != (0, 1):
-            raise Refusal(f"this machine runs Maildivvy from before 0.1.0, and {shown(release)} is past "
-                          "the next minor: upgrade it with a 0.1 release first")
-        return Plan("upgrade", release, None)
+        raise Refusal(f"this machine runs Maildivvy from before 0.1.0, and {shown(release)} is past "
+                      "the next minor: upgrade it with a 0.1 release first")
     if found.version is None:
         return Plan("install", release, None, unfinished=found.unfinished)
     old = found.version
@@ -216,14 +249,7 @@ def decide(found, release):
 def _write(path, text):
     path = Path(path)
     path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    partial = path.with_name(f".{path.name}.partial")
-    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-    with os.fdopen(fd, "w") as f:
-        os.fchmod(f.fileno(), 0o644)
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(partial, path)
+    replace_whole(path, text)
 
 
 def mark_unfinished(release):
@@ -236,42 +262,15 @@ def write_version(release):
     _write(VERSION_FILE, shown(release) + "\n")
     UNFINISHED.unlink(missing_ok=True)
     HELD.unlink(missing_ok=True)
-    _drop_held_copies()
 
 
 def finished(release, write=lambda line: None, systemd=None):
-    """A run that was no upgrade passed every step: as write_version, and a failed upgrade's
-    pause record goes too, since step 13 started the timers; left for the way back through
-    this version's run, it would read as a pause in health. An upgrade's own record is its
-    pause's, removed when the pause ends.
-
-    ⛔ THE WAY BACK ENDS HERE, SO WHAT WAS HANDED TO THE UPGRADE IS STARTED HERE TOO. A
-    restore run under the failed upgrade's record (its way back, step 1) stops the timers a
-    reboot started and leaves them to the upgrade as a backup's record. Step 13
-    starts nothing while that record is there, and this run is no upgrade, so without this
-    the machine the way back brought back never collected again."""
+    """A run that was no upgrade passed every step: as write_version, and the pause of a
+    failed upgrade ends here, as its way back does; so does one a killed backup left. An
+    upgrade's own record goes when its pause ends."""
     write_version(release)
-    PAUSE_RECORD.unlink(missing_ok=True)
-    resume_handed(systemd or pause.Systemd(), write)
-
-
-def held_copy(stamp):
-    """Where an upgrade from before 0.1.0 keeps its held run until an upgrade finishes: the
-    first version's maildivvy-backup runs until step 13 installs the new one, and its
-    retention knows no hold. Hard links beside the runs, under a name no retention counts."""
-    return BACKUPS / f".held-{stamp}"
-
-
-def _keep_held_copy(stamp):
-    copy = held_copy(stamp)
-    if copy.exists():
-        shutil.rmtree(copy)
-    shutil.copytree(BACKUPS / stamp, copy, copy_function=os.link)
-
-
-def _drop_held_copies():
-    for copy in BACKUPS.glob(".held-*"):
-        shutil.rmtree(copy)
+    pause.remove(PAUSE_RECORD)
+    end_backups_pause(systemd or pause.Systemd(), write)
 
 
 def held_since():
@@ -281,6 +280,71 @@ def held_since():
 
 
 # --- the upgrade's parts --------------------------------------------------------------------
+
+
+def shipped(directory):
+    """The migrations a tree ships, by number."""
+    return sorted(path.name[:4] for path in Path(directory).glob("[0-9][0-9][0-9][0-9]_*.sql"))
+
+
+def untouched(stamp, versions):
+    """Whether the machine is still the release that took run `stamp`: its database holds the
+    migrations that run holds and no other, and the programs in place ship the same ones.
+    What cannot be read is no."""
+    try:
+        before = json.loads((BACKUPS / stamp / MANIFEST).read_text())["migrations"]
+        return versions() == before == shipped(INSTALLED_SCHEMA)
+    except (OSError, ValueError, KeyError, TypeError, Refusal):
+        return False
+
+
+def recorded():
+    """What an upgrade's pause records of the programs: `programs`, those it stopped, and
+    `at_boot`, those a boot started, which it disabled. Only ours are ever read from it."""
+    found = pause.read(PAUSE_RECORD) or {}
+    return {key: [unit for unit in PROGRAMS if unit in (found.get(key) or [])] for key in ("programs", "at_boot")}
+
+
+def stop_programs(systemd, sleep, write):
+    """Stop everything that reads the database, and let no boot start it: after the migrations
+    a reboot would start the programs in place, which may be the old ones, on the new
+    database. Both are recorded in the pause's record first, and what an earlier run
+    recorded stays, since that run left nothing running or enabled to read it from.
+
+    `busy_with`, never `active`: a program that keeps failing is not active between two
+    tries, and its automatic restart would bring it up under the migrations."""
+    before = recorded()
+    running = [unit for unit in PROGRAMS if unit in before["programs"] or systemd.busy_with(unit)]
+    at_boot = [unit for unit in PROGRAMS if unit in before["at_boot"] or systemd.enabled(unit)]
+    pause.write_record(PAUSE_RECORD, {"by": "upgrade", "programs": running, "at_boot": at_boot})
+    for unit in at_boot:
+        if systemd.enabled(unit):
+            systemd.disable(unit)
+    write("mail stops now: reading, sending and the interface, until the steps below have started them again")
+    for unit in PROGRAMS:
+        if systemd.busy_with(unit):
+            systemd.stop(unit)
+        if unit == BACKUP_TIMER:
+            wait_for_backup(systemd, sleep, write)
+    for unit in RUNS:
+        if systemd.installed(unit):
+            systemd.stop(unit)
+
+
+def start_programs(systemd, programs, at_boot, write):
+    """Enable `at_boot`, what a boot started, then start `programs`, what ran, the last stopped
+    first: the two are not the same units where a person had set one so. Returned are those
+    that would not be enabled, and those that would not start."""
+    programs, at_boot = ([unit for unit in PROGRAMS if unit in units and systemd.installed(unit)]
+                         for units in (programs, at_boot))
+    for unit in at_boot:
+        try:
+            systemd.enable(unit)
+        except pause.SystemdError as err:
+            write(f"could not enable {unit} at boot again: {err}")
+    pause.start_each(systemd, reversed(programs), write)
+    return ([unit for unit in at_boot if not systemd.enabled(unit)],
+            [unit for unit in programs if not systemd.active(unit)])
 
 
 def _logged(log, argv, done):
@@ -293,8 +357,8 @@ def now():
 
 
 def wait_for_backup(systemd, sleep, write):
-    """A backup already running stopped the timers and starts them again as it ends: it is
-    waited out before the upgrade pauses. Its unit's timeout bounds it, systemd stopping it
+    """A backup already running is waited out: its dump is from before the upgrade's pause, and
+    a start of its unit would join it. Its unit's timeout bounds it, systemd stopping it
     there (the backup role's `maildivvy_backup_run_timeout`)."""
     if systemd.busy_with(BACKUP_UNIT):
         write(f"waiting for the backup already running ({BACKUP_UNIT}) to finish, at most its "
@@ -333,8 +397,10 @@ def apply_migrations(root, write, log, run=subprocess.run):
     done = run(argv, capture_output=True, text=True, cwd="/")
     _logged(log, argv, done)
     if done.returncode != 0:
-        lines = [line for line in (done.stderr or done.stdout or "").splitlines() if line.strip()]
-        raise Failed(lines[-1].removeprefix("maildivvy-schema: ") if lines else f"the applier exited {done.returncode}")
+        # its one error, which PostgreSQL may run over several lines; without it, a traceback's last
+        _, ours, said = (done.stderr or done.stdout or "").rpartition("maildivvy-schema: ")
+        lines = [line for line in said.splitlines() if line.strip()][0 if ours else -1:]
+        raise Failed("\n  ".join(lines) if lines else f"the applier exited {done.returncode}")
     applied = 0
     for line in done.stdout.splitlines():
         if line.strip():
@@ -343,59 +409,71 @@ def apply_migrations(root, write, log, run=subprocess.run):
     return applied
 
 
-def rollback(plan, stamp, store_copy, held, from_earlier_run=False, taken=None):
+def rollback(plan, stamp, store_copy, held, stopped=(), from_earlier_run=False, taken=None):
     """What the operator reads when the upgrade failed after its backup. `stamp` is the way
     back; with `from_earlier_run` it is an earlier run's, taken before the migrations that
-    run applied, and `taken` this run's own, which already holds them."""
+    run applied, and `taken` this run's own, which already holds them. `stopped`: the
+    programs the upgrade stopped and nothing has started again."""
     back = (f"Run the installer of {plan.came_from} again, from its unpacked release: it "
             + ("finishes the installation" if plan.unfinished else "re-proves the machine at that version")
-            + ", starts collection and fan-out and removes the upgrade's records."
-            if plan.installed else
-            "Run the installation of the version from before 0.1.0 again, as you did, from your control "
-            f"machine; it does not know the upgrade's records, so remove them after: sudo rm -f {PAUSE_RECORD} "
-            f"{HELD}" + (f"; sudo rm -rf {held_copy(stamp)}." if held else "."))
-    added = [timer for timer, since in TIMERS_SINCE.items()
-             if plan.installed is None or plan.installed < since <= plan.release]
+            + ", starts mail, collection and fan-out and removes the upgrade's records.")
     store = ("the store from the copy that run made" if store_copy else
              "the store from your own copy of it (maildivvy_backup_store_copy is not set: the backup holds no store)")
     if from_earlier_run:
         lines = [f"The upgrade to {shown(plan.release)} failed. {plan.still} An earlier run applied the new "
                  f"migrations after backup {stamp} was taken"
                  + (f"; this run's backup {taken} already holds them and is no way back." if taken else ".")]
-        gone = not (BACKUPS / stamp / MANIFEST).is_file()
-        if gone and (held_copy(stamp) / MANIFEST).is_file():
-            lines.append(f"Run {stamp} was removed by the backup of the version from before 0.1.0, which knows "
-                         f"no hold; the upgrade kept a copy. To go back, put it back first: sudo cp -al "
-                         f"{held_copy(stamp)} {BACKUPS / stamp}")
-        elif gone:
+        if not (BACKUPS / stamp / MANIFEST).is_file():
             lines.append(f"Warning: run {stamp} is no longer in {BACKUPS}. Restore it from a copy of it if you "
                          f"have one; without it there is no way back to {plan.came_from}, and the way on is to fix "
                          "what failed and run this installer again.")
     else:
         lines = [f"The upgrade to {shown(plan.release)} failed after backup {stamp} was taken. {plan.still}"]
+    if stopped:
+        lines.append(f"Stopped now: {', '.join(WHAT_FOR.get(unit, unit) for unit in stopped)}.")
     if held:
-        lines.append("Collection and fan-out stay paused: the database has the new migrations, and the programs "
-                     "running may be the old ones. The next installer run that finishes starts them again.")
+        lines.append(("They stay stopped, and collection and fan-out" if stopped else "Collection and fan-out stay")
+                     + f" paused: the database is {shown(plan.release)}'s, and the programs in place may still be "
+                     f"{plan.came_from}'s. Start none by hand; a restart of the machine starts none that the steps "
+                     "had not reached. Nothing that arrives meanwhile is lost: it waits at the providers.")
     return [*lines,
-            f"To go back to {plan.came_from}:",
-            f"  1. Restore run {stamp} as the administration guide's Restore says: {store}, then "
+            "Fix what failed and run this installer again: it takes a new backup, goes on from here and starts "
+            "everything.",
+            f"To go back to {plan.came_from} instead:",
+            # disabled too: neither a boot nor a certificate renewed meanwhile, whose publication
+            # reloads each daemon a boot starts, is to meet one that is stopped
+            f"  1. sudo systemctl disable --now {' '.join(DAEMONS + ADDED)}: whatever of them runs is not to write "
+            f"to the restored database before {plan.came_from}'s installer has replaced it, which enables again each "
+            "that it knows; one it does not know, left on, would fail for good. systemctl names one that is not "
+            "installed yet, and stops the others.",
+            f"  2. Restore run {stamp} as the administration guide's Restore says: {store}, then "
             f"sudo {BACKUP_PROGRAM} --restore {stamp}.",
-            f"  2. {back}",
-            *([f"  3. Stop and disable what {plan.came_from} does not have, which would fail at every tick: "
-               f"sudo systemctl disable --now {' '.join(added)}."] if added else []),
-            "Or fix what failed and run this installer again: it takes a new backup and goes on."]
+            f"  3. {back}"]
 
 
 def upgrade(plan, root, steps, write, log, *, store_copy=True, systemd=None, sleep=time.sleep,
-            backup=take_backup, migrate=apply_migrations):
+            backup=take_backup, migrate=apply_migrations, versions=schema_versions):
     """The upgrade in its order; 0 when the new version is installed, else FAILED.
 
-    `steps(preflight_only=False)` runs the release's play and returns its exit code."""
+    `steps(tags=(), mail_stopped=False)` runs the release's play, or only the steps of
+    `tags`, and returns its exit code; told that mail is stopped, it asks no outside server
+    what the run, or the one before it, asked already. `versions()` is the migrations the
+    database records."""
     if not store_copy:
         write("warning: maildivvy_backup_store_copy is not set: the backup before the upgrade holds the "
               "database, not the store; copy the store yourself first if you may need to go back")
-    earlier = held_since()   # an earlier run failed past its migrations: they are applied already
+    systemd = systemd or pause.Systemd()
+    earlier = held_since()   # an earlier run failed or was killed past its stop
+    if earlier and untouched(earlier, versions):
+        HELD.unlink()        # killed before its migrations committed
+        earlier = None
     held = earlier is not None
+    not_enabled = not_started = []
+    if not held and PAUSE_RECORD.exists():
+        # the old release, stopped: it runs again first, and does not wait for this run's backup
+        write("an earlier upgrade was killed before it changed the database: starting what it stopped")
+        not_enabled, not_started = start_programs(systemd, **recorded(), write=write)
+        pause.end(systemd, PAUSE_RECORD, write)
 
     def stopped(reason=None):
         if not held:
@@ -403,45 +481,75 @@ def upgrade(plan, root, steps, write, log, *, store_copy=True, systemd=None, sle
             was = (f"the unfinished installation of {plan.came_from} is as it was: finish it with that release's "
                    "installer" if plan.unfinished else f"Maildivvy {plan.came_from} is installed as it was")
             write(f"The upgrade stopped before any change: {because}{was}.")
+            if not_enabled or not_started:
+                write(f"What an earlier run stopped did not start again whole. {finish_it()}")
             return
-        for line in rollback(plan, earlier, store_copy, held, from_earlier_run=True):
+        for line in rollback(plan, earlier, store_copy, held, still_stopped(), from_earlier_run=True):
             write(line)
 
-    code = steps(preflight_only=True)
+    def still_stopped():
+        return [unit for unit in recorded()["programs"] if not systemd.active(unit)]
+
+    def finish_it():
+        return "Finish it: " + "; ".join(f"sudo systemctl {act} {' '.join(units)}" for act, units in
+                                         (("enable", not_enabled), ("start", not_started)) if units)
+
+    def run_steps(tags=(), mail_stopped=False):
+        code = steps(tags, mail_stopped)
+        if code != 0:
+            raise Failed(f"an installation step failed (exit {code}); nothing after it ran")
+
+    def change_the_database():
+        """The migrations, with nothing running on the database. What fails before they
+        committed starts again what was stopped, whatever ended the run."""
+        nonlocal held, not_enabled, not_started
+        if not held:
+            # before the stop: a run killed in the migrations is held too, until one asks the database
+            _write(HELD, stamp + "\n")
+            held = True
+        try:
+            stop_programs(systemd, sleep, write)
+            migrate(root, write, log)
+        except BaseException:
+            if earlier is None and untouched(stamp, versions):
+                # ⛔ THE RECORDS GO AFTER THE STARTS. A hangup among them would leave the rest
+                # stopped, health with it, and nothing to say so or to start them from
+                before = recorded()
+                not_enabled, not_started = start_programs(systemd, before["programs"] + not_started,
+                                                          before["at_boot"] + not_enabled, write)
+                HELD.unlink()
+                held = False
+            raise
+
+    code = steps(PREFLIGHT, held)   # held: mail may be stopped already
     if code != 0:
         stopped(f"step 1 refused (exit {code})")
         return FAILED
-    systemd = systemd or pause.Systemd()
     wait_for_backup(systemd, sleep, write)
     PAUSE_RECORD.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    with handed_back(systemd, write), pause.paused(systemd, sleep, write, record=PAUSE_RECORD,
-                                                   owner={"by": "upgrade"}, keep=lambda: held):
+    with with_the_backups(systemd, write), pause.paused(systemd, sleep, write, PAUSE_RECORD,
+                                                        {"by": "upgrade", **recorded()}, keep=lambda: held):
         write("collection and fan-out are paused; taking a backup")
         try:
             stamp = backup(write, log, since=now())
-            started = [timer for timer in pause.TIMERS if systemd.active(timer)]
-            if started:
-                raise Failed(f"active again after the backup: {', '.join(started)}; the migrations never run "
-                             "with collection on")
-        except Failed as failure:
+            pending = set(shipped(Path(root) / "schema")) - set(versions())
+        except (Failed, Refusal) as failure:
             write(f"failed: {failure}")
             stopped()
             return FAILED
         write(f"backup {stamp} taken before the upgrade")
+        as_it_was = f"The upgrade stopped before it stopped mail or changed the database: Maildivvy {plan.came_from}"
         try:
-            if not held:
-                # before the migrations: a run that fails in them, or is killed, is held too
-                if not plan.installed:
-                    _keep_held_copy(stamp)
-                _write(HELD, stamp + "\n")
-                held = True
-            if migrate(root, write, log) == 0 and earlier is None:
-                HELD.unlink()
-                _drop_held_copies()
-                held = False
-            code = steps()
-            if code != 0:
-                raise Failed(f"an installation step failed (exit {code}); nothing after it ran")
+            stops = bool(pending) or held   # held: a person may have started the old programs on this database
+            if pending:
+                run_steps(BEFORE_THE_STOP, mail_stopped=held)
+            as_it_was = f"Nothing was changed in the database: Maildivvy {plan.came_from}"
+            if stops:
+                change_the_database()
+            else:
+                migrate(root, write, log)
+            as_it_was = None
+            run_steps(mail_stopped=stops)
             write_version(plan.release)
             held = False
         except Exception as failure:   # noqa: BLE001 - whatever failed, the operator gets the way back
@@ -449,43 +557,44 @@ def upgrade(plan, root, steps, write, log, *, store_copy=True, systemd=None, sle
                 log.write(traceback.format_exc())
                 log.flush()
             write(f"failed: {failure}")
-            lines = (rollback(plan, earlier, store_copy, held, from_earlier_run=True, taken=stamp) if earlier else
-                     rollback(plan, stamp, store_copy, held))
+            if held or as_it_was is None:
+                lines = rollback(plan, earlier or stamp, store_copy, held, still_stopped(),
+                                 from_earlier_run=earlier is not None, taken=stamp if earlier else None)
+            elif not_enabled or not_started:
+                lines = [f"{as_it_was} is installed, and did not start again whole. {finish_it()}"]
+            else:
+                lines = [f"{as_it_was} runs as before. Fix what failed and run this installer again."]
             for line in lines:
                 write(line)
             return FAILED
+        except BaseException:   # told to stop, or Ctrl-C: no failure, and no way back to print
+            if held:
+                where = (f"The database was not changed, and Maildivvy {plan.came_from} was being started again: run "
+                         "this installer again, which starts the rest first."
+                         if earlier is None and untouched(stamp, versions) else
+                         f"The database is {shown(plan.release)}'s already: run this installer again, which goes on "
+                         "from here.")
+                write(f"{where} Stopped now: {', '.join(still_stopped()) or 'collection and fan-out'}.")
+            raise
     return 0
 
 
 @contextmanager
-def handed_back(systemd, write):
-    """Entered before the upgrade's pause, so it ends after it, whichever way the upgrade
-    went: what a backup left to the upgrade is started on every way out that resumed
-    collection (a failed backup, a step that failed after no migration), not on success
-    alone."""
+def with_the_backups(systemd, write):
+    """Entered before the upgrade's pause, so it ends after it, whichever way the upgrade went.
+
+    ⛔ 0.5'S BACKUP LEAVES ITS PAUSE TO THE UPGRADE. Run under the upgrade's record, it stops
+    the timers, starts none and keeps its own record, which names them: ended here, or
+    collection waits for the next backup. After the upgrade's own record is gone, since a
+    run of it by hand that ends sooner leaves its pause too. This goes once no upgrade
+    starts from 0.5."""
     try:
         yield
     finally:
-        resume_handed(systemd, write)
+        end_backups_pause(systemd, write)
 
 
-def resume_handed(systemd, write):
-    """The timers a backup stopped while the upgrade's pause was recorded, and left to it:
-    started, and the backup's record removed. One naming no timer is removed too (a backup
-    of a release that still left one, having stopped none): whatever reads the record,
-    the import for one, takes its existence for a pause.
-
-    Not while the upgrade's own record is there: it failed after its migrations, collection
-    stays paused, and both records wait for the run that finishes. Not a restore's record:
-    that restore is to be run again. Not while a backup runs: what it stopped is its own
-    until it ends."""
-    if PAUSE_RECORD.exists():
-        return
-    found = pause.read(BACKUP_PAUSE_RECORD)
-    if not found or found.get("by") != "backup" or systemd.busy_with(BACKUP_UNIT):
-        return
-    if found["timers"]:
-        write(f"starting what a backup left stopped during the upgrade: {', '.join(found['timers'])}")
-        if pause.resume(systemd, found["timers"], write):
-            return   # said above; the record stays, and a backup's run resumes from it
-    BACKUP_PAUSE_RECORD.unlink(missing_ok=True)
+def end_backups_pause(systemd, write):
+    """End the pause a backup left behind; not a restore's, nor that of one still running. While
+    an upgrade that failed holds collection, its own record goes on holding it."""
+    backup_run.resume(systemd, BACKUPS, BACKUP_PAUSE_RECORD, write)

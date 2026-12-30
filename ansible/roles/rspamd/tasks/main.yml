@@ -51,8 +51,13 @@
 
 # --- DNSBLs and the resolver, which are one decision -----------------------------
 
+# With the image's tag: an upgrade asks the lists while mail still works, and not again
+# once it has stopped it.
 - name: Refuse DNSBLs while this machine's resolver answers for an address that is not listed
-  when: maildivvy_rspamd_rbls | bool
+  tags: [rspamd_image]
+  when:
+    - maildivvy_rspamd_rbls | bool
+    - not maildivvy_mail_stopped | default(false)
   block:
     - name: Ask a list about an address that is listed and one that is not
       ansible.builtin.command:
@@ -167,9 +172,12 @@
 
 # --- the image, pinned by digest -------------------------------------------------
 
+# These two carry the tag too: an upgrade runs them alone while mail still works,
+# since a registry that is slow or down must not leave the machine with mail stopped.
 - name: Is the pinned image already on this machine?
   ansible.builtin.command:
     argv: [docker, image, inspect, "{{ maildivvy_rspamd_image }}", --format, "{{ '{{.Id}}' }}"]
+  tags: [rspamd_image]
   register: maildivvy_rspamd_present
   changed_when: false
   failed_when: false
@@ -178,6 +186,7 @@
 - name: Pull the pinned image
   ansible.builtin.command:
     argv: [docker, pull, "{{ maildivvy_rspamd_image }}"]
+  tags: [rspamd_image]
   when: maildivvy_rspamd_present.rc != 0
 
 - name: Read the image's own user and group
@@ -199,6 +208,14 @@
     quiet: true
 
 # --- start, or recreate for a changed pin or a changed tree --------------------------------------
+
+# The image a changed pin replaces, for the removal at the end of this step.
+- name: Read which image the scanner has run until now
+  ansible.builtin.command:
+    argv: [docker, inspect, "{{ maildivvy_rspamd_container }}", --format, "{{ '{{.Config.Image}}' }}"]
+  register: maildivvy_rspamd_replaced
+  changed_when: false
+  failed_when: false          # a first install has no scanner yet
 
 # Not "this run wrote it": a run stopped between the write and the recreate leaves the
 # tree as this step writes it and the scanner on the old one, for ever. The container's
@@ -267,6 +284,13 @@
     fail_msg: "{{ maildivvy_rspamd_inspect.stdout }}"
     quiet: true
 
+# The runtime chose the network's subnet, and the block of step 4 knows containers by the
+# setting's range alone: outside it the chain reads as written and matches nothing.
+- name: The scanner's network is inside the range the container firewall block matches
+  maildivvy_container_network:
+    network: "{{ maildivvy_rspamd_network }}"
+    pool: "{{ maildivvy_container_pool }}"
+
 - name: Read the configuration the running daemon was started from
   ansible.builtin.shell:
     cmd: >-
@@ -318,3 +342,37 @@
       - probe.scored.detail is none
     fail_msg: "{{ maildivvy_rspamd_probe_read.stdout }}"
     quiet: true
+
+# --- the images of the pins before --------------------------------------------------------
+
+# Each repin left its predecessor's image, for ever, on the disk PostgreSQL shares. The one
+# this run replaced stays: the way back to the release before starts it, with mail stopped,
+# and must not wait for a registry. Read by id and digest: an image pulled by digest has no
+# tag, and `docker image ls` hides those. Not worth failing a run whose scanner is proved,
+# so an image something else on the machine still runs is left, as the runtime refuses it.
+- name: Read the digests of the images on this machine, once a changed pin is proved
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      docker image ls --all --quiet --no-trunc | sort -u |
+          xargs -r docker image inspect --format '{{ '{{range .RepoDigests}}{{println .}}{{end}}' }}'
+    executable: /bin/bash
+  register: maildivvy_rspamd_images
+  when: maildivvy_rspamd_replaced.rc == 0 and maildivvy_rspamd_replaced.stdout != maildivvy_rspamd_image
+  changed_when: false
+  failed_when: false
+
+- name: Remove the scanner's images but the pinned one and the one it replaced
+  vars:
+    # the runtime lists docker.io's without the registry's name
+    short: '^docker\.io/(library/)?'
+    ours: "{{ maildivvy_rspamd_repository | regex_replace(short, '') ~ '@' }}"
+    kept: "{{ [maildivvy_rspamd_image, maildivvy_rspamd_replaced.stdout] | map('regex_replace', short, '') | list }}"
+  ansible.builtin.command:
+    argv: [docker, image, rm, "{{ item }}"]
+  loop: >-
+    {{ maildivvy_rspamd_images.stdout_lines | default([]) | map('regex_replace', short, '')
+       | select('match', ours | regex_escape) | reject('in', kept) | unique | list }}
+  register: maildivvy_rspamd_removed
+  changed_when: maildivvy_rspamd_removed.rc == 0
+  failed_when: false

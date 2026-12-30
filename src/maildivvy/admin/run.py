@@ -24,6 +24,7 @@ never holds more than ten database connections or `openssl` children.
 import argparse
 import ipaddress
 import os
+import re
 import shutil
 import signal
 import socket
@@ -49,6 +50,10 @@ FORWARDED_FOR = "X-Forwarded-For"
 
 EX_CONFIG = 78          # sysexits: something a person has to fix in a file
 
+# of a request line, up to the version after it; in a line that does not parse, a space in the
+# query ends nothing
+QUERY = re.compile(r"\?(?:.*(?= HTTP/)|.*)")
+
 
 def client_address(value):
     """The address in what the proxy forwarded, or `""` when there is no address in it.
@@ -68,6 +73,13 @@ class Handler(WSGIRequestHandler):
     """The wsgiref handler, taught that a unix socket has no client address of its own."""
 
     timeout = REQUEST_TIMEOUT
+    # ⚠️ `http.server` sets this once it has read the request's headers, and answers a request
+    # line that does not parse before that, through `log_message` and so `forwarded`
+    headers = None
+
+    def send_error(self, code, message=None, explain=None):
+        # ⛔ the code's own words: `http.server`'s quote the line, and its query with it
+        super().send_error(code)
 
     def forwarded(self):
         return client_address(self.headers.get(FORWARDED_FOR) if self.headers else None)
@@ -77,12 +89,20 @@ class Handler(WSGIRequestHandler):
         # who they were, and the socket itself otherwise - never an invented value
         return self.forwarded() or "unix"
 
+    def log_message(self, format, *args):
+        # ⛔ the path and never the query, as in the proxy's access log: the archive's
+        # search is a GET, and what it looks for is a sender or a subject
+        super().log_message("%s", QUERY.sub("", format % args))
+
     def get_environ(self):
         # ⛔ a unix socket's `client_address` is the empty string, and wsgiref reads
         # `self.client_address[0]`, which raises IndexError before the request is ever
         # parsed: every request answers nothing at all while the unit reads active.
         if not isinstance(self.client_address, tuple):
             self.client_address = ("", 0)
+        # a line with no version, which is HTTP/0.9: `http.server` leaves a plain dict here,
+        # and wsgiref asks it for what only a message's headers have
+        self.headers = self.headers or self.MessageClass()
         environment = super().get_environ()
         # the client on the other end of the socket is the proxy; the person's own
         # address arrives in a header, and is trusted only because this is that socket
@@ -121,10 +141,6 @@ class UnixServer(socketserver.ThreadingMixIn, WSGIServer):
             super().process_request_thread(request, client_address)
         finally:
             self.slots.release()
-
-    def get_environ(self):
-        return self.base_environ
-
 
 def listen(path, group=None, mode=MODE, backlog=BACKLOG):
     """Bind and listen on the unix socket, never wider than `mode`, even for an instant."""

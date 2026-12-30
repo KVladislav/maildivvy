@@ -4,18 +4,24 @@
 # IMAP and nothing else: submission is Postfix's, delivery the pipeline's.
 protocols = imap
 
-# IPv4 only, as Postfix and the interface (0049): the default `*, ::` also binds [::]:993,
+# IPv4 only, as Postfix and the interface: the default `*, ::` also binds [::]:993,
 # a family the firewall's limits, the ban and the outside probe never see. `*` is every
 # IPv4 interface.
 listen = *
 
 service imap-login {
+  # A process for each TLS session, for its whole life: it carries the encryption, apart
+  # from every other person's. So this is how many IMAP connections the machine holds at
+  # once, and past it new logins fail for everybody. The default 100 was one a person;
+  # this is four for each of a hundred people. Under about 890, anvil's and auth's
+  # client_limit (1000) hold as they are, and so does imap's process_limit (1024).
+  process_limit = {{ maildivvy_dovecot_sessions }}
   # Cleartext IMAP is closed by port 0, not by `ssl = required`, which still answers on
   # 143 and refuses at the wrong layer.
   inet_listener imap {
     port = 0
   }
-  # Implicit TLS only. The firewall keeps 993 closed until publication (step 19, 0001).
+  # Implicit TLS only. The firewall keeps 993 closed until step 19 publishes it.
   inet_listener imaps {
     port = 993
     ssl = yes
@@ -48,7 +54,7 @@ service anvil {
 
 # A search indexes what it searches (fts_search_add_missing, 20-fts.conf), in this
 # service. Under the default 256 MB it could not even read the uidlist of an archive's
-# INBOX of 500,000 messages, which an import fills (0088): every search of it, and
+# INBOX of 500,000 messages, which an import fills: every search of it, and
 # health's search reading, failed. Under 1 GB it was indexed, about 3.3 KB of index a
 # message, and searched in seconds.
 service indexer-worker {
@@ -58,7 +64,7 @@ service indexer-worker {
 # Opening a folder whose cur/ changed since its index reads the whole uidlist. Under the
 # default 256 MB the IMAP process died doing that on an imported archive's INBOX of
 # 360,000 messages, and so did every later opening, since the failed one never updated
-# the index (0088). Under 1 GB it opened.
+# the index. Under 1 GB it opened.
 service imap {
   vsz_limit = 1G
 }

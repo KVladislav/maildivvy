@@ -63,7 +63,7 @@ def test_the_connection_names_the_passfile_and_carries_no_password(etc, driver):
     assert args == ()
     assert kwargs == {
         "host": "127.0.0.1", "dbname": "maildivvy", "user": "maildivvy_pipeline",
-        "passfile": str(etc / "pipeline" / "pgpass"),
+        "passfile": str(etc / "pipeline" / "pgpass"), "options": "-c timezone=UTC",
     }
     assert "hunter2" not in repr(driver)
 
@@ -203,13 +203,14 @@ def test_the_scan_sees_a_spelled_connection_string(tmp_path):
         "psycopg2.connect", "dbname=", "password="}
 
 
-def test_settings_are_sent_at_connection_start_and_only_when_asked_for(etc, driver):
+def test_settings_are_sent_at_connection_start_beside_the_zone_every_connection_reads_in(
+        etc, driver):
     db.connect("pipeline", etc=etc, settings={"statement_timeout": "10s",
                                               "lock_timeout": "3s"})
     db.connect("pipeline", etc=etc)
     [(_, asked), (_, plain)] = driver
-    assert asked["options"] == "-c statement_timeout=10s -c lock_timeout=3s"
-    assert "options" not in plain
+    assert asked["options"] == "-c timezone=UTC -c statement_timeout=10s -c lock_timeout=3s"
+    assert plain["options"] == "-c timezone=UTC"
 
 
 @pytest.mark.parametrize("name, value", [("statement_timeout", "10s -c role=x"),
@@ -219,3 +220,22 @@ def test_a_setting_that_would_need_quoting_is_refused_before_connecting(etc, dri
     with pytest.raises(ValueError):
         db.connect("pipeline", etc=etc, settings={name: value})
     assert driver == []
+
+
+def test_a_database_error_is_said_by_its_code_and_constraint_and_never_with_its_row(database):
+    conn = database.connect("pipeline")
+    try:
+        with pytest.raises(database.psycopg2.IntegrityError) as refused, conn.cursor() as cur:
+            cur.execute("INSERT INTO message (domain_id, state, subject) "
+                        "VALUES (1, 'nonsense', 'a-private-subject')")
+    finally:
+        conn.close()
+    assert "a-private-subject" in str(refused.value)      # the control: its own text quotes it
+    said = db.said(refused.value)
+    assert "a-private-subject" not in said and "\n" not in said
+    assert "SQLSTATE 23514" in said and "constraint message_state_check" in said
+
+
+def test_a_failure_that_is_not_the_databases_refusal_is_said_whole_in_one_line():
+    assert db.said(OSError(28, "No space left")) == "OSError: [Errno 28] No space left"
+    assert db.said(RuntimeError("two\n\tlines")) == "RuntimeError: two lines"

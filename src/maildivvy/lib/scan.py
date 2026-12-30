@@ -315,12 +315,13 @@ def current_cvd(record=CURRENT_CVD, timeout=20):
 
     This is the record freshclam itself reads (`DNSDatabaseInfo`), so it is the same
     reading that makes freshclam call an installation outdated. None when the record
-    cannot be read; health reports UNKNOWN then.
+    cannot be read; health reports UNKNOWN then, which stops no install. A `dig`
+    that cannot be run is this machine's own fault, raised as it is, and stops one.
     """
     try:
         done = subprocess.run(["dig", "+short", "TXT", record], capture_output=True,
                               text=True, timeout=timeout)
-    except (OSError, subprocess.SubprocessError):
+    except subprocess.TimeoutExpired:
         return None
     return parse_current_cvd(done.stdout) if done.returncode == 0 else None
 

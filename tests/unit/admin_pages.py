@@ -157,12 +157,13 @@ def busy(database, ids, app):
     app.config["MAILDIVVY_HEALTH_NOW"] = HEALTH_NOW
     ids["held_external"] = database.value(
         "INSERT INTO external_mailbox (address, address_canonical, pop3_host, smtp_host, "
-        "state, last_fetch_at, last_fetch_status, last_test_at, last_test_status, "
-        "last_test_detail, held_since, last_skip_at, last_skip_uidl, stuck_since, stuck_runs) "
-        "VALUES ('held@example.org', 'held@example.org', 'pop.example.org', "
-        "'smtp.example.org', 'active', now(), 'auth_failed', now(), 'auth_failed', "
-        "'-ERR [AUTH] <refused>', now(), now() - interval '1 day', 'uidl-7', now(), 2) "
-        "RETURNING id")
+        "state) VALUES ('held@example.org', 'held@example.org', 'pop.example.org', "
+        "'smtp.example.org', 'active') RETURNING id")
+    database.left(ids["held_external"],
+                  "last_fetch_at = now(), last_fetch_status = 'auth_failed', last_test_at = now(), "
+                  "last_test_status = 'auth_failed', last_test_detail = '-ERR [AUTH] <refused>', "
+                  "held_since = now(), last_skip_at = now() - interval '1 day', "
+                  "last_skip_uidl = 'uidl-7', stuck_since = now(), stuck_runs = 2")
     database.sql("INSERT INTO request (kind, target, payload, asked_by) VALUES "
                  "('create_mailbox', 'ivan@sales', '{}'::jsonb, %s)", (ADMIN,))
     database.sql("INSERT INTO request (kind, target, payload, asked_by, state, result, "
@@ -179,6 +180,7 @@ def open_state(state, app, database, ids, monkeypatch):
     - `waiting`: the creation of `sales` asked for and not performed yet;
     - `gone`: deletions whose directories are not all removed yet: `ivan@sales`'s
       mailbox, and the domain `north` with its archive and `ivan`'s mailbox there;
+    - `sent`: a message olga sent from `sales`, as `{sent}`;
     - `unforeseen`: a form's own check lets through a window the column refuses, as a
       validator gone wrong would;
     - `imap`: mailboxes collected over IMAP, in front of no domain: `imap_on`
@@ -201,6 +203,9 @@ def open_state(state, app, database, ids, monkeypatch):
         left_by_deletion(database, "delete_mailbox", "ivan@sales", [["sales", "ivan"]])
         left_by_deletion(database, "delete_domain", "north",
                          [["north", "ivan"], ["north", "archive"], ["north", None]])
+    if state == "sent":
+        ids["sent"] = database.value("INSERT INTO message (domain_id, state, sender, subject) VALUES "
+                                     "(%s, 'sent', 'olga@sales', 'Our offer') RETURNING id", (ids["sales"],))
     if state == "unforeseen":
         monkeypatch.setattr(validate, "window", lambda typed: 0)
     if state == "imap":
@@ -219,15 +224,17 @@ def open_state(state, app, database, ids, monkeypatch):
                  "the provider renumbered the <INBOX>; 0 of 3 folders taken")):
             ids[name] = database.value(
                 "INSERT INTO external_mailbox (address, address_canonical, protocol, pop3_host, "
-                "pop3_port, smtp_host, keep_at_provider, state, imap_uidvalidity, imap_last_uid, "
-                "snapshot_requested_at, snapshot_started_at, snapshot_finished_at, "
-                "snapshot_status, snapshot_detail, snapshot_paused_since) VALUES "
-                "(%s, %s, 'imap', 'imap.example.net', 993, 'smtp.example.net', true, 'active', "
-                "7, 3, CASE WHEN %s::text IS NOT NULL THEN now() - interval '3 days' END, "
-                "CASE WHEN %s::text IS NOT NULL THEN now() - interval '2 days' END, "
-                "CASE WHEN %s = 'failed' THEN now() END, %s, %s, "
-                "CASE WHEN %s = 'paused' THEN now() - interval '1 day' END) RETURNING id",
-                (address, address, status, status, status, status, detail, status))
+                "pop3_port, smtp_host, keep_at_provider, state) VALUES (%s, %s, 'imap', "
+                "'imap.example.net', 993, 'smtp.example.net', true, 'active') RETURNING id",
+                (address, address))
+            database.left(ids[name], "imap_uidvalidity = 7, imap_last_uid = 3")
+            if status is not None:
+                database.snapshot(
+                    ids[name], "status = %s, detail = %s, asked_at = now() - interval '3 days', "
+                               "started_at = now() - interval '2 days', "
+                               "finished_at = CASE WHEN %s = 'failed' THEN now() END, "
+                               "paused_since = CASE WHEN %s = 'paused' THEN now() - interval '1 day' END",
+                    (status, detail, status, status))
     browser = Browser(app)
     assert browser.sign_in(login, password).status_code == 303
     assert browser.get("/").status_code == 200
@@ -248,6 +255,7 @@ SWEPT = [
     ("plain", "/domains/{sales}/archive/listing?q=anna&until=2026-12-01", 200),
     ("plain", "/domains/{sales}/archive/listing?before={delivered}", 200),
     ("plain", "/domains/{sales}/archive/listing?until=nope", 400),
+    ("plain", "/domains/{sales}/archive/listing?until=9999-12-31", 200),   # no day after it
     ("waiting", "/domains/{sales}", 200), ("waiting", "/domains/{sales}/archive", 200),
     ("waiting", "/domains/{sales}/archive/listing", 400),
     ("busy", "/people", 200), ("plain", "/people/{admin}", 200),
@@ -273,6 +281,8 @@ SWEPT = [
     ("imap", "/external/{imap_snap}/snapshot/discard", 400),
     ("plain", "/withheld", 200), ("plain", "/withheld?before={withheld}", 200),
     ("busy", "/journal", 200), ("plain", "/journal?since=last-tuesday", 400),
+    ("busy", "/journal?before=2&target=petr&back=accounts", 200),
+    ("plain", "/journal?until=9999-12-31", 200),
 ]
 
 # The refused forms: each is its screen again, at 400, with the refusal on it, and
@@ -284,6 +294,7 @@ REFUSALS = [
     ("plain", "/domains/add", {"label": "NOT A LABEL", "password": LONG, "password2": LONG}),
     ("plain", "/domains/{sales}/outbound", {"outbound_unscanned": "whatever"}),
     ("plain", "/domains/{sales}/spam", {"threshold": "999"}),
+    ("plain", "/domains/{sales}/spam", {"was_threshold": "3.00", "threshold": "4.00"}),
     ("plain", "/domains/{sales}/archive/password", {"password": LONG, "password2": "other"}),
     ("plain", "/people/add", {"login": "no such login!", "password": "a-long-enough-password",
                               "password2": "a-long-enough-password"}),
@@ -293,6 +304,7 @@ REFUSALS = [
     ("plain", "/people/{olga}/state", {"state": "sleepy"}),
     ("plain", "/mailboxes/add", {"domain_id": "999999", "account_id": "{ivan}"}),
     ("plain", "/mailboxes/{olga_sales}/deliver-one", {"message_id": "the third one"}),
+    ("sent", "/mailboxes/{olga_sales}/deliver-one", {"message_id": "{sent}"}),
     ("plain", "/mailboxes/{olga_sales}/transfer", {"to_account_id": ""}),
     ("plain", "/mailboxes/{olga_sales}/top-up", {"since": "2026-02-30", "until": "2026-03-01"}),
     ("plain", "/external/add", {"address": "new@example.org", **SERVERS, "window": "nope",
@@ -308,8 +320,18 @@ REFUSALS = [
                                 "domain_choice": "free", "domain_id": "{sales}"}),
     ("plain", "/external/{office_external}/settings", {"pop3_login": "re cent",
                                                        "window": "14"}),
+    # a page read before somebody else's save
+    ("plain", "/external/{office_external}/settings", {
+        "was_comment": "what it said", "comment": "mine", "was_window": "30", "window": "30",
+        "pop3_login": ""}),
+    ("plain", "/external/{office_external}/servers", {
+        **SERVERS, "was_smtp_host": "smtp2.example.org", "smtp_host": "smtp3.example.org"}),
+    # a password typed for the server the page showed, somebody else's by now
+    ("plain", "/external/{office_external}/settings", {
+        "was_pop3_host": "pop3.example.org", "credential": "for-the-old-one", "window": "14",
+        "pop3_login": ""}),
     # a new host or login on a POP3 mailbox that has been collected, with no word on what
-    # becomes of mpop's list of what it collected (`0101`)
+    # becomes of mpop's list of what it collected
     ("plain", "/external/{office_external}/servers", {**SERVERS,
                                                       "pop3_host": "pop2.example.org"}),
     ("plain", "/external/{office_external}/settings", {"pop3_login": "office-pop",

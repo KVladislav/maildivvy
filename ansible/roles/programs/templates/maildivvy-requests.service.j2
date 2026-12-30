@@ -11,6 +11,8 @@ Description=Maildivvy: perform the requests that wait on a provider
 Documentation=file://{{ maildivvy_opt }}/lib/maildivvy/fanout/requests.py
 After=network-online.target postgresql.service dovecot.service
 Wants=network-online.target
+# Not without the mail disks: a boot goes on without one, and orders nothing after it.
+RequiresMountsFor={{ maildivvy_store }} {{ maildivvy_index }}
 # A pause holds this unit, whatever starts it: while a record of one is there a
 # start is skipped, not failed, so a timer that fires inside a pause, after a reboot too,
 # starts nothing; the program never runs on a schema or a fetch state it may not pair with.
@@ -25,6 +27,13 @@ ExecStart={{ maildivvy_opt }}/bin/maildivvy-pass --provider-requests
 # A refetch is bounded at 1800 s and a password check at 600 by the handlers themselves;
 # this only has to be wider than a run of them.
 TimeoutStartSec={{ maildivvy_pass_run_timeout }}
+# A refetch is the fetch runner and its filter as children of this unit, so both lines are
+# maildivvy-fetch.service's, for its reasons: a filter the kernel killed for
+# memory is counted by the runner, which outlives it, and the limit is twice what a run holds
+# with a message of 50 MiB, 758 MiB by the arithmetic there and 30 for this program, and more
+# than it holds with the largest one over POP3, 1389 and the same 30.
+OOMPolicy=continue
+MemoryMax=1600M
 
 # Install step 13's hardening, one set on every program of ours.
 ProtectSystem=strict

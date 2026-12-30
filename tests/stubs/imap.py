@@ -38,12 +38,15 @@ Control file (JSON, read again at every session):
   fault acts on a fetch that asks for the body, and the size asked before it is answered
   as asked, unless the fault says `"on_size": true`:
   `no` answers NO, on a login the same `[AUTHENTICATIONFAILED]` as a wrong password and
-  elsewhere with no response code, with the fault's `text` instead when it has one;
+  elsewhere with no response code, with the fault's `text` instead when it has one, in
+  its `charset` (utf-8);
   `bad` answers BAD, with the fault's `text` when it has one;
   `drop` closes without answering;
   `bye` sends `* BYE` with the fault's `text` and closes, as Dovecot answers by default a
   message it cannot read (`* BYE FETCH failed: ...`);
   `hang` sends nothing and keeps the connection until the client leaves or the stub stops;
+  `says` answers `* ` and the fault's `text`, a byte for each character of latin-1, in
+  place of the command's own answer, then OK; as the command `GREETING` it is the greeting;
   and for UID FETCH only:
   `truncate` sends the literal's size and half the message, then closes;
   `expunged` answers OK with nothing for the message, as for one expunged since the
@@ -163,7 +166,11 @@ class IMAPStub(Stub):
     def session(self, conn, number):
         conn.starttls(self.tls)
         session = _Session(self, conn, number, self.control())
-        session.reply(f"* OK [CAPABILITY {session.capabilities()}] maildivvy stub IMAP ready")
+        odd = session.fault("GREETING")
+        if odd is not None:
+            session.says(odd)
+        else:
+            session.reply(f"* OK [CAPABILITY {session.capabilities()}] maildivvy stub IMAP ready")
         while True:
             line = conn.readline()
             if not line or not session.handle(line):
@@ -179,6 +186,9 @@ class _Session:
 
     def reply(self, line):
         self.conn.send(line.encode() + CRLF)
+
+    def says(self, fault):
+        self.conn.send(f"* {fault['text']}".encode("latin-1") + CRLF)
 
     def log(self, **record):
         self.stub.log.write(stub="imap", session=self.number, **record)
@@ -232,7 +242,8 @@ class _Session:
         if action == "no":
             default = ("[AUTHENTICATIONFAILED] Authentication failed." if verb in LOGINS
                        else "fault scripted by the stub")
-            self.reply(f"{tag} NO {fault.get('text', default)}")
+            self.conn.send(f"{tag} NO {fault.get('text', default)}".encode(fault.get("charset", "utf-8"))
+                           + CRLF)
             return True
         if action == "bad":
             self.reply(f"{tag} BAD {fault.get('text', 'fault scripted by the stub')}")
@@ -240,6 +251,10 @@ class _Session:
         if action == "bye":
             self.reply(f"* BYE {fault.get('text', 'fault scripted by the stub')}")
             return False
+        if action == "says":
+            self.says(fault)
+            self.reply(f"{tag} OK {verb} completed")
+            return True
         if action == "hang":
             self.conn.hold()
         return False
@@ -370,7 +385,7 @@ class _Session:
                     and fault["action"] != "size":
                 fault = None   # the size asked before the body is answered as asked
             action = fault["action"] if fault else None
-            if action in ("no", "bad", "bye", "drop", "hang"):
+            if action in ("no", "bad", "bye", "drop", "hang", "says"):
                 return self.act(tag, "UID FETCH", fault, uid)
             if fault:
                 self.log(event="fault", on="UID FETCH", action=action, uid=uid)

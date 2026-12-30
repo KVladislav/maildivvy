@@ -17,8 +17,8 @@ import pytest
 from flask import Flask
 from maildivvy.admin import app as application
 from maildivvy.admin import auth, journal
-from maildivvy.admin.screens import (accounts, common, domains, events, external, fetch,
-                                     health, mailboxes, maintenance, moderation, overview)
+from maildivvy.admin.screens import (accounts, common, domains, external, fetch,
+                                     mailboxes, maintenance, moderation, snapshots)
 
 
 UTC = datetime.timezone.utc
@@ -29,25 +29,18 @@ def at(text):
     return datetime.datetime.fromisoformat(text).replace(tzinfo=UTC)
 
 
-SCREENS = (overview, domains, external, fetch, accounts, mailboxes, moderation,
-           maintenance, events, health)
-
-
 @pytest.fixture(scope="module")
 def built():
     """The application's rules, registered the way `create_app` registers them."""
     made = Flask("maildivvy-test")
     application.register(made)
-    for screen in SCREENS:
-        screen.register(made)
-    application.guard_every_endpoint(made)
     return made
 
 
 def templates():
     """Every template string the screens hold, by the name of the module holding it."""
     found = {}
-    for screen in SCREENS:
+    for screen in (*application.screens(), snapshots):   # a part of one screen's page, with no route
         for name, value in vars(screen).items():
             if isinstance(value, str) and name.isupper() and "{" in value:
                 found[f"{screen.__name__}.{name}"] = value
@@ -81,9 +74,6 @@ def shell(tmp_path, monkeypatch):
     the database; health's report is missing, so the header says "no report"."""
     made = Flask("maildivvy-test")
     application.register(made)
-    for screen in SCREENS:
-        screen.register(made)
-    application.guard_every_endpoint(made)
     made.config.update(MAILDIVVY_HEALTH_REPORT=tmp_path / "health.json",
                        MAILDIVVY_HEALTH_CONF=tmp_path / "health.conf",
                        MAILDIVVY_HEALTH_TIMER=tmp_path / "health.timer")
@@ -137,10 +127,10 @@ MESSAGES = [
     {"id": 58120, "received_at": at("2026-09-30 14:31"),
      "message_date": at("2026-09-30 14:30"),
      "sender": "orders@example.org", "subject": "Order confirmed", "state": "delivered",
-     "is_spam": False, "spam_score": Decimal("1.2"), "archive_uid": 1},
+     "is_spam": False, "spam_score": Decimal("1.2")},
     {"id": 58116, "received_at": at("2026-09-30 09:44"), "message_date": None,
      "sender": "bounce@example.org", "subject": "Returned", "state": "delivered",
-     "is_spam": True, "spam_score": None, "archive_uid": 2},
+     "is_spam": True, "spam_score": None},
 ]
 
 
@@ -170,6 +160,7 @@ def domains_world(shell, monkeypatch):
                    account_state="blocked", total=3)]
     monkeypatch.setattr(common, "one", one)
     monkeypatch.setattr(common, "rows", rows)
+    monkeypatch.setattr(application, "connection", lambda: Connection())
     monkeypatch.setattr(mailboxes, "listing", lambda conn, domain_id=None, period=None:
                         [dict(box) for box in boxes] if domain_id == 1 else [])
     return shell
@@ -209,7 +200,10 @@ PEOPLE = {1: a_person(id=1, login="t28admin", is_admin=True, comment=None,
 
 
 class Cursor:
-    """A cursor that takes every statement and answers the one `RETURNING id` with 3."""
+    """A cursor that takes every statement, each on one row, and answers the one
+    `RETURNING id` with 3."""
+
+    rowcount = 1
 
     def __enter__(self):
         return self
@@ -358,12 +352,12 @@ def an_external(**changed):
         "frozen_since": at("2026-09-30 11:40"), "last_skip_at": None,
         "last_skip_uidl": None,
         "held_since": None, "domain_id": 1, "label": "sales", "checking": False,
-        "enabling": False, "deleting": False, "enable_asked_at": None, "newest_kind": None,
+        "enabling": False, "changed_while_waiting": False, "deleting": False, "enable_asked_at": None, "newest_kind": None,
         "newest_state": None, "newest_created_at": None, "newest_result": None,
-        "imap_uidvalidity": None, "imap_last_uid": None, "snapshot_requested_at": None,
+        "imap_uidvalidity": None, "imap_last_uid": None, "snapshot_asked_at": None,
         "snapshot_started_at": None, "snapshot_finished_at": None, "snapshot_status": None,
         "snapshot_detail": None, "snapshot_paused_since": None, "snapshot_refused": None,
-        "snapshot_left_out": None, "discarding": False}
+        "snapshot_left_out": None, "snapshot_gone": None, "discarding": False}
     return {**mailbox, **changed}
 
 
@@ -516,7 +510,7 @@ class QueueCursor(Cursor):
         self.queue.said.append(sql)
         self.answer = None
         if sql.startswith("SELECT id FROM request"):
-            kind, target, same = parameters
+            kind, target, same = parameters[:3]   # then how old one may be
             same = json.loads(same).items()
             self.answer = next(((row["id"],) for row in self.queue.requests
                                 if (row["kind"], row["target"]) == (kind, target)
@@ -600,7 +594,7 @@ def journal_world(shell, monkeypatch):
 
 
 def subject_row(html, subject):
-    return next(row for row in html.split("<tr>") if f"<td>{subject}</td>" in row)
+    return next(row for row in html.split("<tr>") if f">{subject}</td>" in row)
 
 
 @pytest.fixture
@@ -639,9 +633,6 @@ def signed_out():
     """The application as a stranger meets it: no session stood in, the real guard."""
     made = Flask("maildivvy-test")
     application.register(made)
-    for screen in SCREENS:
-        screen.register(made)
-    application.guard_every_endpoint(made)
     made.config.update(MAILDIVVY_SECRET=b"a-secret")
     return made.test_client()
 

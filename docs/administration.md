@@ -24,39 +24,50 @@ without it restores mail with no accounts, passwords, credentials or delivery re
 `maildivvy-backup.timer` runs `maildivvy-backup.service` daily, with up to an hour of
 jitter. A run, as root:
 
-1. pauses collection, fan-out and the snapshots of IMAP mailboxes: it stops their three
-   timers, `maildivvy-fetch.timer`, `maildivvy-pass.timer` and `maildivvy-snapshot.timer`,
-   and waits for a fetch, a pass or a run of snapshot slices already running to finish.
-   It never kills one. A run of slices ends within about an hour, so the pause may wait
-   that long ([snapshots](#a-snapshot-of-every-folder));
+1. pauses collection, fan-out and the snapshots of IMAP mailboxes: from here on their units
+   refuse to start, and it waits for a fetch, a pass or a run of snapshot slices already
+   running to finish. It never kills one. A run of slices ends within about an hour, so
+   the pause may wait that long ([snapshots](#a-snapshot-of-every-folder)). It waits for a
+   fetch or a pass you started by hand too, and for the file an import has in hand, and its
+   line in the journal names the process; one started by hand inside the pause does nothing
+   and says so;
 2. dumps the database and archives `/var/lib/maildivvy/fetch`, checks both by what they
    hold, and only then keeps them as `/var/backups/maildivvy/<stamp>/` (the stamp is the
    dump's UTC moment, shaped `YYYYMMDDTHHMMSSZ`);
 3. removes the runs beyond `maildivvy_backup_keep`. Two are kept beside the count: the one
    a failed upgrade holds as its way back (`/etc/maildivvy/upgrade-held`), and the newest
    whose store copy succeeded, so nights of a failing copy never remove the last run
-   that has a store to restore with;
+   that has a store to restore with. A run dated more than an hour ahead of the clock
+   counts as the oldest: it was taken while the clock was wrong. The run says so, and it is
+   restored only if you name it;
 4. runs your store copy, if one is set, as root in a transient unit of its own,
    `maildivvy-store-copy.service`, with `MAILDIVVY_BACKUP_STAMP=<stamp>` in its
    environment. It runs after the dump, still inside the pause, so the copy is never
    older than the dump it pairs with. A copy that exits 0 leaves `store-copied` in the
    run's directory;
-5. starts again the timers that were running, whatever happened above. A run killed
-   inside the pause has them started again by its unit's `ExecStopPost`.
+5. ends the pause, whatever happened above: collection goes on with the next period of its
+   timer. The pause of a run that was killed is ended by its unit's `ExecStopPost`, which
+   first stops a store copy that run left going, or by the next backup.
 
 The pause is recorded in `/var/lib/maildivvy/backup/paused.json` for as long as it lasts,
 and the record is the pause itself: while it is there, the fetch, pass and snapshot units
-refuse to start whoever starts them (a reboot, a re-run of the installer, you by hand), and
-the installer's re-run leaves the timers to the backup that holds them. Health reads a
-record left with no backup running as WARN and says how to end it.
+refuse to start whoever starts them (their timers, a reboot, you by hand: the start says
+nothing, and `systemctl show -p ConditionResult` reads `no`). The timers stay on all the
+while, and one you have stopped stays stopped. A second backup started while one runs, the
+nightly one beside yours run by hand, is refused and leaves the first one's pause alone.
+Health reads the record as WARN; when the backup's unit is
+not the one running, it says how to end a pause a killed run left. Once a pause is over, its
+time does not count in the age of the last fetch or of the last fan-out.
 
 A store copy that exits non-zero fails the run and keeps the dump.
 `/var/lib/maildivvy/backup/status.json` then says `failed, exit <n>`, and
 `newest_store_copied` names the newest run that has `store-copied` (null when none kept
-has).
+has). It says `not finished` while your command runs, and for good of a run that was ended
+in it: by the unit's timeout, a kill or the power.
 
 ⚠️ **Health reports whether the store copy ran, never the copy itself.** A run whose
-store copy failed reads `backup/newest run` WARN, naming the newest run with a store copy
+store copy failed, or has not finished in six hours (`pause_hours`, as long as the unit may
+run), reads `backup/newest run` WARN, naming the newest run with a store copy
 and its age, the restore point you actually have; with none kept it says no dump can be
 restored with the store. The command's own output is in
 `journalctl -u maildivvy-backup.service`. A copy that exits 0 but wrote nothing usable is
@@ -69,8 +80,20 @@ still PASS: check the copy where it landed.
 - **Keep hardlinks.** Each message is one file with a name in the archive and in every
   mailbox that received it. A copy that breaks the links multiplies the store by its
   holders when it is put back. Copy all of `/srv/maildivvy/store` in one pass. GNU tar
-  keeps the links.
+  keeps the links. `rsync` keeps them only with `-H`: on a small test machine 1.5 million
+  names over half a million messages took two minutes, and 50 s when nothing had changed,
+  with about 400 MB of memory, which follows the largest folder and not the number of
+  names. Leave out `--delete-before`, `--delete-after` and `--delay-updates`: with them it
+  holds the list of every name at once.
 - **Keep owners and modes.** The files belong to `vmail`, with its fixed uid.
+- **Name no credential.** While it runs, every account on the machine can read the command,
+  and what it starts, with `systemctl show` and `ps`. Keep a password or a token in a file
+  of root's alone (`0600`) that the command reads itself, an SSH key or the copy program's
+  own password file, and never write it into the command or a program's arguments.
+- **Remove old copies.** Nothing here does: `maildivvy_backup_keep` counts the runs on this
+  machine alone, and the example below adds a whole store every day. Remove a copy and the
+  run beside it together, keep at least as many as the machine keeps runs, and never the one
+  `newest_store_copied` names or a failed upgrade holds (`/etc/maildivvy/upgrade-held`).
 - **Be taken inside the backup's pause, by the store-copy command.** Only such a copy
   pairs with its dump. With a dump newer than the store, mail that arrives after a
   restore can be skipped; with a dump older than the store, mail is collected and stored
@@ -79,6 +102,11 @@ still PASS: check the copy where it landed.
   store, under `/srv/maildivvy/store/_snapshots`, and in no dump: a copy of the whole
   store carries them, and grows by them until they are discarded
   ([snapshots](#a-snapshot-of-every-folder)).
+- **Take a store in use.** The pause stops collection, fan-out and the snapshots, not
+  people's mail programs. Reading, flagging or moving a message renames its file, so one
+  touched at that moment can be missing from that mailbox in the copy. For a still copy,
+  have the command take a snapshot of the store's filesystem (LVM's, or the virtual
+  machine host's) and copy from that.
 - **Leave the index out, or copy it whole with the store.** `/srv/maildivvy/index` may
   be left out: Dovecot rebuilds it, at the cost of clients synchronising again and the
   archive's folders numbered again, which the pass sets right on its next tick by each
@@ -89,8 +117,11 @@ A command of this shape keeps, in a directory off the machine, one tar per run n
 its stamp, and the run beside it:
 
 ```
-tar -C /srv/maildivvy -cf <copy directory>/store-$MAILDIVVY_BACKUP_STAMP.tar store && cp -a /var/backups/maildivvy/$MAILDIVVY_BACKUP_STAMP <copy directory>/
+tar -C /srv/maildivvy -cf <copy directory>/store-$MAILDIVVY_BACKUP_STAMP.tar store; [ $? -le 1 ] && cp -a /var/backups/maildivvy/$MAILDIVVY_BACKUP_STAMP <copy directory>/
 ```
+
+`tar` exits 1 when a file changed or went while it read it, which a store in use does, and
+that copy is kept: the run's directory goes with it. Any higher exit fails the command.
 
 ⛔ A copy you take on your own schedule, outside the command, is not a valid pair for any
 dump.
@@ -105,41 +136,87 @@ dump.
    command above `cp -a <copy directory>/<stamp> /var/backups/maildivvy/`, owned by root.
    Upgrade after the restore, as usual.
 2. Put the store back first, from the copy that run made inside its pause, and no other.
-   End open IMAP sessions (`doveadm kick '*'`), empty the store filesystem (it is a mount
-   point: remove what is in it, not the directory), and extract with owners and modes
-   kept, for the tar above `tar -C /srv/maildivvy -xpf <copy directory>/store-<stamp>.tar`.
-   Check that a message a person received has a link count above 1
-   (`stat -c %h <file>`). Emptying the store removes `_snapshots` too: when the copy
-   holds none, `maildivvy-snapshot.service` cannot start (systemd reports `226/NAMESPACE`,
-   since its one writable path is missing) until the installer runs again or you make it:
-   `sudo install -d -o vmail -g vmail -m 0700 /srv/maildivvy/store/_snapshots`.
-3. `sudo /opt/maildivvy/bin/maildivvy-backup --restore <stamp>`. It pauses collection and
-   fan-out, unpacks the fetch state beside the live one and checks it, swaps the state
-   in, and only then restores the database in one transaction: a restore stopped between
-   the two leaves the state older than the database, which fetches mail again, never
-   newer, which would skip it. The transaction replaces everything the database holds, so
-   what a failed upgrade's migrations added goes too, and reads the grants back before it
-   commits. A database that refuses the restore gets the state back as it was. One that
-   may have committed (psql lost its server or was stopped after the COMMIT went out)
-   keeps the restored state, leaves collection and fan-out stopped and says so: run the
-   same restore again. Until then the daily backup refuses to run and names that
-   restore, and nothing starts collection. It does not touch the store. Before it pauses
-   anything it compares the run's `manifest.json` with the machine: a run whose
-   migrations are not the ones the installed programs ship is refused, unless the release
-   that took it is the one `/etc/maildivvy/version` names (the way back from a failed
-   upgrade) and it was not taken while a failed upgrade was held. A run from before 0.3.0
-   names neither and is restored with a warning: restore it only on the release that took
-   it. Run it inside `tmux` or `screen`: a
-   run whose terminal closes, or that is stopped with Ctrl-C, stops where it is, and the
-   restore must then be run again.
+   Nothing may write to the store meanwhile: not collection, fan-out or a snapshot, and not
+   people's clients, which sign in again as soon as they are only disconnected. So stop the
+   timers, wait for what they started, and stop Dovecot: nobody reads or sends mail until
+   step 3 has started it again. `maildivvy-index-guard` stops with it: it removes the search
+   index of a folder the store no longer holds, and would take one that is not put back yet
+   for deleted. The backup's timer goes first, and a backup that is running is waited for,
+   since it would copy a store half replaced:
+
+   <!-- runnable: shell -->
+   ```
+   sudo systemctl stop maildivvy-backup.timer
+   while systemctl is-active maildivvy-backup | grep -q activating; do sleep 5; done
+   sudo systemctl stop maildivvy-fetch.timer maildivvy-pass.timer maildivvy-snapshot.timer
+   while systemctl is-active maildivvy-fetch maildivvy-pass maildivvy-requests maildivvy-snapshot | grep -q activating; do sleep 5; done
+   sudo systemctl stop dovecot maildivvy-index-guard
+   ```
+
+   A wait may take up to an hour while a run of snapshot slices finishes. A restart of the
+   machine starts all of them again: after one, begin this step again.
+
+   Then empty the store and extract the copy with owners and modes kept, for the tar above:
+
+   <!-- runnable: shell -->
+   ```
+   sudo find /srv/maildivvy/store -mindepth 1 -delete
+   sudo tar -C /srv/maildivvy -xpf <copy directory>/store-<stamp>.tar
+   sudo -u vmail mkdir -p -m 0700 /srv/maildivvy/store/_snapshots
+   ```
+
+   `/srv/maildivvy/store` is a mount point on a machine with data disks, so what is in it
+   goes and the directory stays.
+   The last line is for a copy that holds no `_snapshots`: `maildivvy-snapshot.service`
+   cannot start without that directory (systemd's `226/NAMESPACE`). Check that a
+   message a person received has a link count above 1 (`stat -c %h <file>`).
+3. Restore the database and the fetch state, inside `tmux` or `screen`: a run whose terminal
+   closes, or that is stopped with Ctrl-C, stops where it is, and the restore must then be
+   run again.
+
+   <!-- runnable: shell -->
+   ```
+   sudo /opt/maildivvy/bin/maildivvy-backup --restore <stamp>
+   ```
+
+   It pauses collection and fan-out itself, unpacks the fetch state beside the live one and
+   checks it, swaps the state in, and only then restores the database in one transaction: a
+   restore stopped between the two leaves the state older than the database, which fetches
+   mail again, never newer, which would skip it. The transaction replaces everything the
+   database holds, so what a failed upgrade's migrations added goes too, and reads the
+   grants back before it commits. A database that refuses the restore gets the state back as
+   it was. One that may have committed (psql lost its server or was stopped after the COMMIT
+   went out) keeps the restored state, holds collection and fan-out and says so: run the
+   same restore again. Until a restore completes the daily backup refuses to run and names
+   that restore, and nothing starts collection, a second restore that fails included. It
+   does not touch the store. Before it pauses anything it compares the run's `manifest.json`
+   with the machine: a run whose migrations are not the ones the installed programs ship is
+   refused, unless it is the run `/etc/maildivvy/upgrade-held` names (the way back from a
+   failed upgrade), or the release that took it is the one `/etc/maildivvy/version` names
+   and it was not taken while a failed upgrade was held. A run from before 0.3.0 names
+   neither and is restored with a warning: restore it only on the release that took it.
+   A run whose files are not the ones it wrote, a copy that came back cut short, is refused
+   as damaged in the same place: copy it back again.
+
+   When it has said `restored <stamp>: the database and the fetch state`, and not before,
+   start what step 2 stopped. The restore starts none of it:
+
+   <!-- runnable: shell -->
+   ```
+   sudo systemctl start maildivvy-index-guard dovecot
+   sudo systemctl start maildivvy-fetch.timer maildivvy-pass.timer maildivvy-snapshot.timer maildivvy-backup.timer
+   ```
+
+   After any other ending start nothing, since the store is already the run's and the
+   database may not be: do what the message says and run the same restore again. On the way
+   back from a failed upgrade start nothing either: the installer of the old release does.
 4. After the next pass, read `store/fan-out skips` in health. A machine rebuilt from
    nothing has no index for the store you put back, so Dovecot numbers each archive
-   folder's messages again. The pass finds every row's file by its name, gives the row
-   the file's new number, records and links a message it had not read yet, and takes the
-   folder's new numbering, in its first tick; `store/fan-out skips` warns of each folder
+   folder's messages again. The pass finds every row's file by its name, records and
+   links a message it had not read yet, and takes the folder's new numbering, in its first
+   tick; `store/fan-out skips` warns of each folder
    it set right, naming it (`journalctl -u maildivvy-pass.service -g 'maildivvy-pass:
-   renumbered:'`). Nothing is for you to run. A row whose file is not in the store you
-   put back keeps no number, and the line counts it.
+   renumbered:'`). Nothing is for you to run.
 
 The database and the fetch state are always restored together. Without the fetch state,
 the fetcher collects every provider mailbox's whole window again, and every message in it
@@ -308,6 +385,11 @@ older than 15 minutes. Two things to know:
 
 ### Monitoring systems
 
+⚠️ The report is read by any account on the machine, on purpose: your monitoring needs no
+privilege. It names each external mailbox by its address and repeats what its provider
+answered, so give no account here to anyone who may not know them. `maildivvy.prom` holds
+neither.
+
 Each of these connects to the machine or reads a file there; none needs a port the
 firewall does not already open. Keep every agent you add off the network, as above.
 
@@ -346,8 +428,16 @@ The file, and `maildivvy-health --format prometheus`, carry:
 | `maildivvy_health_last_run_timestamp_seconds` | none | when the checks were taken |
 
 ⚠️ The numbers are the exit codes, not the order of severity: FAIL is 2 and UNKNOWN 3.
-Compare with `==`, never `>`. The file says nothing about its own age: a timer that has
-stopped leaves the last states in place, so alert on the timestamp too. Alert rules:
+Compare with `==`, never `>`.
+
+`check` is the check's name as the command prints it, except for an external mailbox: its
+check in `collection` is `external mailbox <id>`, so that no address leaves the machine
+with the metrics. The id is the number in the address of the mailbox's page in the
+administration interface (`/external/<id>`); the command and `health.json` name the
+address itself.
+
+The file says nothing about its own age: a timer that has stopped leaves the last states
+in place, so alert on the timestamp too. Alert rules:
 
 ```yaml
 groups:
@@ -452,28 +542,29 @@ UNKNOWN service there too.
 
 | subsystem | checks | common WARN and FAIL causes |
 |---|---|---|
-| `host` | store and index mount, free space on each and on the root and backup filesystems (read once where they share one), memory, swap | FAIL: a data filesystem not mounted (with one disk: a data directory not on the shared ext4 or xfs filesystem); under 10 % free (15 % with one disk); under 256 MiB available. WARN: under 20 % free (30 % with one disk), under 512 MiB, no swap, swap over half used |
+| `host` | store and index mount, free space on each and on the root and backup filesystems (read once where they share one), memory, swap, security updates | FAIL: a data filesystem not mounted (with one disk: a data directory not on the shared ext4 or xfs filesystem); under 10 % free (15 % with one disk); under 256 MiB available. WARN: under 20 % free (30 % with one disk), under 512 MiB, no swap, swap over half used; the distribution's unattended updates, which are what patches ClamAV, Dovecot, Postfix, PostgreSQL and nginx, not installed, turned off, or without a successful run for 3 days (`security_updates_days`). On a machine you patch another way, write `security_updates_elsewhere=1` in `/etc/maildivvy/health.conf` |
 | `network` | listeners, firewall, containers, publication | FAIL: a listener off loopback that is not expected; incoming traffic not dropped by default; 22 or 443 open to anywhere; 993 or 465 open without step 19's record; a container publishing a port; the last probe failed, or it proved another certificate. UNKNOWN: no probe result recorded, or older than 30 days |
-| `ban` | fail2ban, jails, filter, rate limits | FAIL: fail2ban not running, a jail not loaded, the Dovecot filter not matching a real failure line, the rate-limit chain missing |
-| `tls` | mode, expiry, renewal | WARN: a test certificate mode; under 21 days left (under 30 for a provided certificate, which nothing renews). FAIL: under 7 days; a port serving another certificate than the published one; the renewal timer stopped or its last run failed |
-| `dovecot` | IMAP login, configuration, Sent hook | FAIL: no answer on 993; the password database not answering; the effective configuration not the product's. WARN: a sent message got no archive name in the last 24 h |
+| `ban` | fail2ban, jails, filter, rate limits | FAIL: fail2ban not running, a jail not loaded, the Dovecot filter not matching the line this Dovecot last wrote for health's own refused login, or taking the address from the login name, the rate-limit chain missing |
+| `tls` | mode, expiry, renewal | WARN: a test certificate mode; a renewal that is late: under 21 days left of a 90-day certificate, 15 of a 64-day one, 10.5 of a 45-day one (under 30 for a provided certificate, which nothing renews). FAIL: under 7, 5 and 3.5 days (7 for a provided one); a port serving another certificate than the published one; the renewal timer stopped or its last run failed |
+| `dovecot` | IMAP login, sessions, configuration, Sent hook | FAIL: no answer on 993; the password database not answering; 400 IMAP connections open, past which nobody can sign in (`doveadm who` names who holds them); the effective configuration not the product's. WARN: 320 connections open; a sent message got no archive name in the last 24 h |
 | `postfix` | submission, transports, milter binding, queue | FAIL: 465 not greeting or not offering AUTH; the milter not bound on submission; a message queued over 24 h. WARN: over 60 min, usually a provider refusing the relay (`postqueue -p`) |
 | `milter` | running, socket, answers | FAIL: not running, socket missing or of the wrong group, no negotiation. Every submission is deferred meanwhile |
 | `antivirus` | daemon, signatures, held mail, upstream release | FAIL: ClamAV not answering (mail waits at the provider), or answering but not scanning a clean sample clean (mail it fails on is withheld as unscanned); a mailbox held; signatures over 7 days old; a newer upstream release unshipped for over 7 days. WARN: signatures over 48 h; a newer upstream release |
-| `spam` | scores, sender rule, container, modules, configuration log, repin | FAIL: no probe score; the product's own rule did not run; the container down; a required module off; a configuration error since start; a newer rspamd patch released, so repin ([the roles' README](../ansible/README.md)); the install prints this one and does not stop on it |
-| `search` | index plugin, search | FAIL: the full-text plugin not loaded, or a search that read the messages instead of the index. UNKNOWN until an archive holds mail |
-| `collection` | each external mailbox, fetch runs, deletion windows, fetcher, collection timer, snapshots | FAIL: the provider refused the stored password; the last fetch failed, an IMAP mailbox's with the cause `mark` included ([§ 6](#when-an-imap-mailbox-stops-with-mark)); a mailbox not fetched for 30 min; a mailbox frozen (only **Resume** on the fetch screen ends it); the fetch timer stopped. WARN: a message skipped after an hour of failures, naming the date the provider deletes it (a mailbox that keeps its mail at the provider, as every IMAP one does, names the skip in its reading and passes); paused while a backup runs; a snapshot of an IMAP mailbox failed, paused for longer than a day, done without messages the provider refused to send or folders it left out, or asked for or under way for longer than 7 days (its mailbox disabled, unmapped or switched to POP3, or its timer stopped) ([§ 6](#a-snapshot-of-every-folder)) |
-| `store` | store hold, ledger, daily ledger, link classes, directories, fan-out timer, fan-out, provider requests, fan-out skips, requests, requests left running, request queue | FAIL: a mailbox whose last fetch was held because the archive's store could not take mail - full, read-only, a folder the mail owner may not write, or Dovecot not answering, or the delivery filter failing on a message of its own as well as on the one in hand - so its mail waits at the provider until a delivery succeeds (for a POP3 mailbox `journalctl -u maildivvy-fetch.service -g 'store cannot take mail'`, for an IMAP one the mailbox's detail on the fetch screen); a name in a mailbox with no delivery row; a message in a domain archive at or below the pass's cursor that no row holds, which the pass skipped and nobody has (`daily ledger` names the domain, the folder and the UIDs: record each with `runuser -u vmail -- /opt/maildivvy/bin/maildivvy-pass --only <domain> --folder <folder> --uid <UID>`, then start the daily pass again; a message that command cannot record either stays FAIL, and the command's own error says why); the pass failed or has not run for 10 min, and when it failed because Dovecot numbered an archive folder again before the pass had named the previous release's rows of it, the folders, which nothing is linked from until you go back to the previous release, run its `maildivvy-pass --only <domain> --folder <folder> --renumber` and upgrade again (`journalctl -u maildivvy-pass.service -g 'maildivvy-pass: no archive names:'`); the last run of the requests that wait on a provider failed, which leaves them queued (`journalctl -u maildivvy-requests.service`); a request left `running` by a pass that was stopped while performing it (below). WARN: a top-up, connect, transfer, deliver-one or release still linking in a domain, whose names have no committed row yet: `ledger` and `daily ledger` name the request and how many names, and list none of them (read again after it; the daily pass waits up to 15 min for it first); a pass or a run of the requests that wait on a provider going for more than 10 min; a mailbox or domain directory no row holds, which a mailbox made later for that person would inherit: one a failed deletion left is removed by the next run of the pass, once what its request names is fixed (its reason is on its row); any other is yours to look at and remove; a message the pass could not record in the last 24 h, which nobody has until you record it with the command its line names (`journalctl -u maildivvy-pass.service -g 'maildivvy-pass: skipped:'`); a day later its line is out of that window, and the daily pass's FAIL above is what still names it; an archive folder Dovecot numbered again in the last 24 h, which the pass set right by each file's name, recording any file no row named: an index tree was lost or put back (`journalctl -u maildivvy-pass.service -g 'maildivvy-pass: renumbered:'`); a request failed in the last 24 h (its reason is on its row); a request queued over 60 min while the pass's timer runs (`journalctl -u maildivvy-pass.service` and `-u maildivvy-requests.service`) |
+| `spam` | scores, sender rule, container, modules, configuration log, repin | FAIL: no probe score; the product's own rule did not run; the container down; a required module off; a configuration error at its last start; a newer rspamd patch released, so repin ([the roles' README](../ansible/README.md)); the install prints this one and does not stop on it |
+| `search` | index plugin, search, search room | FAIL: a folder whose index did not fit beside the mail and was removed, named with the command that allows its search again, or the guard that does it not running; the full-text plugin not loaded, or a search that read the messages instead of the index, or found nothing, for each of up to six letters asked for. WARN: none of the letters read (up to 60, the newest and others from the whole archive) has a word to search for, or every archive's own search is off, so the index was not tried. UNKNOWN until an archive holds mail |
+| `collection` | each external mailbox, fetch runs, deletion windows, fetcher, collection timer, pause, snapshots | FAIL: a pause left behind for more than 6 hours (`pause_hours`), by an upgrade that did not finish or by a backup or a restore that no longer runs, naming its record and what ends it; the provider refused the stored password; one fetch after another failed, an IMAP mailbox's with the cause `mark` included ([§ 6](#when-an-imap-mailbox-stops-with-mark)); a mailbox not fetched for 30 min; the fetch's last run failed as a whole (`journalctl -u maildivvy-fetch.service`); a mailbox frozen (only **Resume** on the fetch screen ends it); the fetch timer stopped. WARN: one fetch failed, with its cause: the next one, three minutes later, usually ends it, and each failure stays in the journal (`journalctl -u maildivvy-fetch.service -g '<address>'`); a message skipped after an hour of failures, naming the date the provider deletes it (a mailbox that keeps its mail at the provider, as every IMAP one does, names the skip in its reading and passes); a message left at the provider in the last seven days because it is too large to collect, with its size ([§ 6](#a-message-too-large-to-collect)); paused while a backup runs; a snapshot of an IMAP mailbox failed, paused for longer than a day, done without messages the provider refused to send, folders it left out or folders gone at the provider, or asked for or under way for longer than 7 days (its mailbox disabled, unmapped or switched to POP3, or its timer stopped) ([§ 6](#a-snapshot-of-every-folder)) |
+| `store` | store hold, ledger, daily ledger, link classes, directories, fan-out timer, fan-out, provider requests, fan-out skips, requests, requests left running, request queue | FAIL: a mailbox whose last fetch was held because the archive's store could not take mail - full, read-only, a folder the mail owner may not write, or Dovecot not answering, or the delivery filter failing on, or not even starting for, a message of its own as well as the one in hand - so its mail waits at the provider until a delivery succeeds (for a POP3 mailbox `journalctl -u maildivvy-fetch.service -g 'store cannot take mail'`, for an IMAP one the mailbox's detail on the fetch screen); a name in a mailbox with no delivery row; a message in a domain archive at or below the pass's cursor that no row holds, which the pass skipped and nobody has (`daily ledger` names the domain, the folder and the UIDs: record each with `runuser -u vmail -- /opt/maildivvy/bin/maildivvy-pass --only <domain> --folder <folder> --uid <UID>`, then start the daily pass again; a message that command cannot record either stays FAIL, and the command's own error says why); the pass failed or has not run for 10 min; the last run of the requests that wait on a provider failed, which leaves them queued (`journalctl -u maildivvy-requests.service`); a request left `running` by a pass that was stopped while performing it (below). WARN: people's mailboxes hold more of the archive's messages as files of their own than as links to it (`link classes`): the store was put back without its hard links, takes each copy's size again, and the two ledger checks cannot see those names; if it was only now restored and no mail has come since, restore it again with a tool that keeps hard links; a top-up, connect, transfer, deliver-one or release still linking in a domain, whose names have no committed row yet: `ledger` and `daily ledger` name the request and how many names, and list none of them (read again after it; the daily pass waits up to 15 min for it first); a pass or a run of the requests that wait on a provider going for more than 10 min; a mailbox or domain directory no row holds, which a mailbox made later for that person would inherit: one a failed deletion left is removed by the next run of the pass, once what its request names is fixed (its reason is on its row); any other is yours to look at and remove; a message the pass could not record in the last 24 h, which nobody has until you record it with the command its line names (`journalctl -u maildivvy-pass.service -g 'maildivvy-pass: skipped:'`); a day later its line is out of that window, and the daily pass's FAIL above is what still names it; an archive folder Dovecot numbered again in the last 24 h, which the pass set right by each file's name, recording any file no row named: an index tree was lost or put back (`journalctl -u maildivvy-pass.service -g 'maildivvy-pass: renumbered:'`); a request failed in the last 24 h (its reason is on its row); a request queued over 60 min while the pass's timer runs (`journalctl -u maildivvy-pass.service` and `-u maildivvy-requests.service`) |
 | `database` | answers, schema | FAIL: PostgreSQL not answering; a migration missing or unknown |
 | `interface` | through the proxy | FAIL: no answer on 443, or the application behind nginx not answering |
-| `backup` | newest run, backup timer | FAIL: no run yet, or the newest older than 48 h; the timer stopped. WARN: the newest run's store copy failed, naming the newest run that has one, or saying none kept has |
+| `backup` | newest run, backup timer | FAIL: no run yet, or the newest older than 48 h; the timer stopped. WARN: the newest run's store copy failed or was stopped before it ended, naming the newest run that has one, or saying none kept has; the newest run is dated in the future, so its age says nothing: set the clock right and run `maildivvy-backup` |
 
 ### A request left running
 
 The pass takes a request from the queue before it performs it. A pass stopped in the
 middle, by a reboot or a kill, leaves that request `running` until the pass runs again:
 `store/requests left running` names each such request and its number. The next run marks
-it failed, "the pass was stopped while performing it", followed by what the request
+it done when its work was complete and only the answer was missing. Otherwise it marks it
+failed, "the pass was stopped while performing it", followed by what the request
 had said until then, for a top-up how many messages it had linked; then ask for it
 again on its screen: a top-up goes on from what is linked. The requests that wait on a provider are marked by the next run of
 `maildivvy-requests.service`. A request still `running` after that run is the run's own
@@ -518,17 +609,33 @@ and stopped before the restart.
 
 Maildivvy is released as 0.x versions. The machine records the version it runs in
 `/etc/maildivvy/version`, and the release carries its own in `VERSION`. An upgrade is
-four things, in this order.
+five things, in this order.
 
 **Read the release's notes.** Read the new version's section of `CHANGELOG.md`, and of
-every version between yours and it, before you start. Its **Changed** part names every
-setting or behaviour the release changes and what you do about it, and some of those are
-yours to do by hand, before or after the upgrade.
+every version between yours and it, before you start. Its **Changed** part begins with what
+is yours to do by hand, before the upgrade and after it, when there is any, and names every
+setting or behaviour the release changes.
 
 **Get and verify the release**, exactly as for the first installation
 ([the installation guide](installation.md#getting-and-verifying-the-release)): download
 the tarball, its `.minisig` and `SHA256SUMS`, check the signature with the key the README
 publishes and the sums, and install nothing that fails either.
+
+**Choose the hour.** A release that changes the database stops mail while it is installed;
+its notes say so. On a machine with 2 CPUs and 4 GiB, the upgrade from 0.5.0 took about
+seven minutes, and in them reading was away for a little over one minute, sending for two
+and a half and the interface for nearly three. Meanwhile:
+
+- a mail client says it cannot connect, and connects again by itself when Dovecot is back.
+  What it was sending stays in it, unsent: for a part of the time nothing answers on 465,
+  and then the machine answers "try again later" until the program that checks every
+  message sent, the milter, is up too;
+- the interface answers `502 Bad Gateway`;
+- no incoming mail is lost or refused: it waits at the providers, and is collected when
+  the upgrade ends.
+
+Tell people, and do not start an upgrade you cannot stay with: one that stops half way may
+leave mail off until you run it again (below).
 
 **Run the new release's installer.** Unpack the new release beside the old one and run
 its installer, as for the first installation, inside `tmux` or `screen` so that the
@@ -550,9 +657,8 @@ sudo ./maildivvy-install
   sudo runuser -u maildivvy-health -- /opt/maildivvy/bin/maildivvy-health --quiet
   ```
 
-- Collection runs again:
-  `systemctl is-active maildivvy-fetch.timer maildivvy-pass.timer maildivvy-snapshot.timer`
-  reads `active` three times, unless you had stopped one yourself.
+- Collection runs again: `/etc/maildivvy/upgrade-paused.json` is gone, and health's
+  `collection/pause` reads PASS. The timers say nothing of it: they stay on through a pause.
 - When the release's notes mention the outside probe or publication, run the probe again
   from outside and record its result ([the outside probe](#2-the-outside-probe)).
 
@@ -574,64 +680,108 @@ The installer reads the installed version before anything changes, and:
 
 A refusal says why and changes nothing.
 
-An upgrade runs in this order:
+An upgrade runs in this order, with Ubuntu's own automatic upgrades held from its start to
+its end:
 
 1. step 1 of the new release checks the settings, the disks and the certificate, and
    refuses before it changes anything (once they pass, it installs any base package the
-   new release adds), so a problem there stops the upgrade before any change;
+   new release adds, and downloads those its later steps will install), so a problem there stops the upgrade before any change;
 2. collection, fan-out and the snapshots' slices are paused, as a backup pauses them,
    after the installer waited for a backup already running to finish. The pause is recorded in
-   `/etc/maildivvy/upgrade-paused.json`, so a run that was killed has them started again
-   by the next one; while the record is there, a backup starts none of them;
+   `/etc/maildivvy/upgrade-paused.json`: while it is there their units refuse to start,
+   and the next run takes over the pause of one that was killed;
 3. a backup is taken, as a run of `maildivvy-backup.service`, your store copy included
    when one is set ([backup and restore](#1-backup-and-restore)). The installer prints
    its stamp: `backup <stamp> taken before the upgrade`. Without
    `maildivvy_backup_store_copy` it warns first that the backup will not hold the store:
    copy the store yourself before you go on, if you may need to go back;
-4. the new release's migrations are applied, each in its own transaction, with the
-   applier of the new release;
-5. every installation step runs, as on any re-run. Collection, fan-out and the
-   snapshots' slices stay paused through every step;
-6. the new version is written to `/etc/maildivvy/version`;
-7. collection, fan-out and the snapshots' slices are started again, those that were
-   running before, and a timer the new release installed.
+4. when the release brings migrations the database lacks, everything that may wait for you
+   or for another server is done first, with mail still working: the data disks, the
+   firewall (which may wait for your new SSH login), the certificate with the servers its
+   renewal needs, the scanner's image, and mpop, which is built on the machine when the
+   release changes it;
+5. then mail stops, and the installer says so: health, the interface, Postfix, the milter
+   and Dovecot. A reboot starts none of them until their step has. The migrations are applied by the applier of the new release, all in one
+   transaction, with nothing else running on the database. A release with no migration
+   skips 4 and 5, and stops nothing;
+6. every installation step runs, as on any re-run, and starts each program again as it
+   reaches it: Dovecot first, then Postfix, the milter, the interface, the backup's timer
+   and health. Collection, fan-out and the snapshots' slices stay paused through every
+   step;
+7. the new version is written to `/etc/maildivvy/version`;
+8. the pause ends: collection, fan-out and the snapshots' slices go on with the next period
+   of their timers. A timer you had stopped stays stopped; one the new release adds runs.
 
-The upgrade stops at the first failure.
+The upgrade stops at the first failure. What was failing before it began, and is no step's
+to put right, does not stop it: a mailbox whose provider refuses the password or cannot be
+reached, a frozen one, mail held at the provider, a message queued for a day, a message that
+fan-out moved past and nobody has recorded yet (its command waits until the upgrade is over),
+IMAP connections at their limit. The health step
+prints each as a WARN, and health reads it as ever once the upgrade is over.
 
 - **If step 1 refuses or the backup fails**, nothing else has run: the installer says
   `The upgrade stopped before any change`, collection, fan-out and the snapshots' slices
   run as before, and
   the machine runs the version it ran. Fix what it names (for the backup, usually its store
   copy: `journalctl -u maildivvy-backup.service`) and run the installer again.
-- **If a migration or a step fails**, the version file still names the old version, and
-  the installer prints the backup's stamp and the way back. Once a migration was applied,
-  collection, fan-out and the snapshots' slices **stay paused**, since the database may be
-  ahead of the programs
-  that run: they start again at the end of the next installer run that finishes (the old
-  release's, after a restore, or the new one's). A reboot meanwhile starts their timers,
-  but the fetch, pass and snapshot units refuse to run while
-  `/etc/maildivvy/upgrade-paused.json` is there. The installer records that backup's stamp
-  in `/etc/maildivvy/upgrade-held`: until an upgrade finishes, every later run keeps
-  collection paused whatever fails, and names that backup as the way back, since its own
-  backup already holds the new migrations; the backup keeps that run beside
-  `maildivvy_backup_keep` until an upgrade finishes. On a machine from before 0.1.0 the
-  first version's backup runs until the upgrade installs the new one, and it does not know
-  the hold, so the installer also keeps a hard-linked copy of that run as
-  `/var/backups/maildivvy/.held-<stamp>`; if the run itself is gone, the installer prints
-  the `cp -al` that puts it back. Either fix what failed and run the new
-  installer again, which takes a new backup and goes on; or go back:
-  1. restore that run as [Restore](#restore) says: the store from the copy that run made
-     (from your own copy of it when no store copy is set), then
+- **If it fails before the database changed** (a step before the stop, or a migration), the
+  installer starts again what it stopped and says that the version you had runs as before.
+  Its database and its mail are as they were, and there is nothing to restore. What the new
+  release's steps before the stop put in place stays, and the old version works with it: the
+  firewall's rules, the certificate's renewal, mpop. Fix what it names and run it again.
+- **If a step fails after the migrations**, the database is the new release's and the
+  programs in place may still be the old ones, so nothing is started for you. The version
+  file still names the old version. The installer says what is stopped now, prints the
+  backup's stamp and the way back, and leaves collection, fan-out and the snapshots' slices
+  **paused**. What it stopped and had not reached stays stopped: people may be without
+  mail until you go on. Start none of it by hand. A restart of the machine starts none of
+  it either: the installer disabled those units, and the step that starts one enables it
+  again. Health is among them, so nothing but the installer's own lines tells you that the
+  upgrade failed. (The timers of collection, fan-out and the snapshots stay on, but their
+  units refuse to run while `/etc/maildivvy/upgrade-paused.json` is there.)
+
+  **Going on is the way out in most cases**: fix what failed, which the last lines and the
+  log it names show, and run the same installer again. It takes a new backup, finds the
+  migrations applied, runs the steps and starts everything. The installer records the first
+  run's stamp in `/etc/maildivvy/upgrade-held`: until an upgrade finishes, every later run
+  names that backup as the way back, since its own already holds the new migrations, and
+  the backup keeps it beside `maildivvy_backup_keep`.
+
+  When the release had no migration, nothing was stopped: the programs whose steps did not
+  run go on as they were, collection resumes, and the way back is printed all the same.
+
+  Or go back:
+  1. stop what runs, as the installer's lines say it
+     (`sudo systemctl disable --now maildivvy-admin postfix maildivvy-milter dovecot
+     maildivvy-index-guard`): it
+     may be the new release's, and is not to write to the restored database, after a restart
+     of the machine either. Step 3 enables again each that the old release has. The last one
+     is new in 0.6.0: left on, it would fail once a second from the next restart, for good.
+     If the upgrade had not installed it yet, `systemctl` says so and stops the others;
+  2. restore that run as [Restore](#restore) says, up to where it starts Dovecot and the
+     timers, which step 3 here does: the store from the copy that run made (from your own
+     copy of it when no store copy is set), then
      `sudo /opt/maildivvy/bin/maildivvy-backup --restore <stamp>`;
-  2. run the installer of the old release again, from its unpacked tarball. It finds its
-     own version installed, runs every step again, which starts collection and fan-out,
-     and removes `/etc/maildivvy/upgrade-paused.json` and `/etc/maildivvy/upgrade-held`.
-     For a machine from before 0.1.0, the way back is its own installation run from the
-     control machine, which does not know these two files: remove them, and the
-     `.held-<stamp>` copy, after it (the installer prints the command);
-  3. going back to a release that did not have a timer the new one added (0.2.1 has no
-     `maildivvy-snapshot.timer`), stop and disable that timer: the installer prints the
-     `systemctl disable --now` that does it.
+  3. run the installer of the old release again, from its unpacked tarball. The spam
+     scanner's image that release used is still on the machine, so nothing is downloaded
+     for it. It finds its
+     own version installed, runs every step again, which starts mail, collection and
+     fan-out, and removes `/etc/maildivvy/upgrade-paused.json` and `/etc/maildivvy/upgrade-held`.
+
+- **To stop an installer that runs**, press Ctrl-C once, or send it SIGTERM. It ends the
+  step that runs first, which can take two minutes when a package is being set up, and
+  only then starts again what it had stopped, as after a failure. A closed terminal does the
+  same, unless the run was started with `nohup`, which leaves it no terminal to ask on: use it
+  with `--secrets-on-stdin`. A second `maildivvy-install` started meanwhile is refused, and names the process
+  that runs.
+- **If the installer itself was killed** (a lost session outside `tmux`, a power cut), run it
+  again: it reads what the killed run stopped and whether the database was changed, and
+  goes on from there or starts the version you had first. Killed once it had stopped mail,
+  it leaves mail off until you do, after a restart of the machine too.
+- **If an installer of 0.5 or before was ever killed on this machine**, remove what it may
+  have left: `sudo rm -rf /root/.ansible/tmp`. Those releases kept each step in a file
+  there while it ran, readable by root alone, and the file of an interrupted step can hold
+  the break-glass password or the DNS credentials. This release writes none.
 
 Keep the unpacked tarball of the release you run until the next upgrade has passed: it is
 the way back.
@@ -639,9 +789,9 @@ the way back.
 A machine installed from a control machine is upgraded the same way: the control-machine
 run recorded its version ([the installation guide](installation.md#from-a-control-machine)).
 From then on, run the upgrade with `maildivvy-install`: a control-machine run of another
-version is refused, and so is any control-machine run of this release on a machine from
-before 0.1.0 (our database, no version file, no unfinished installation), which
-`maildivvy-install` alone upgrades, or one with neither record whose database does not answer.
+version is refused, and so is any control-machine run of this release on a machine with our
+database and neither a version file nor an unfinished installation (one from before 0.1.0),
+or with neither record and a database that does not answer.
 
 From 0.1.0 on, the initial schema never changes; every change to the database is a new
 migration, applied by the upgrade.
@@ -661,9 +811,9 @@ capabilities). An enforced delay shows as refused logins in the `collection` sub
 The POP3 fetcher keeps its list of the messages it has already collected under the host
 and the login it presents (the mailbox's login, or its address when that is empty). Under
 a host or login it has not seen, the list is empty, so the next fetch takes every message
-the provider holds and each reaches every person of the domain again; a list left under
-the old pair stays in the fetcher's state and is used again only if the mailbox goes back
-to that host and login.
+the provider holds and each reaches every person of the domain again. A list left under
+the old pair stays in the fetcher's state, and would be used again if the mailbox went
+back to that host and login.
 
 So once a POP3 mailbox has been collected, its servers form and its settings form ask,
 with no default, what a new host or login means, and refuse a save that changes either
@@ -676,11 +826,14 @@ without an answer:
 - **A mailbox to collect anew**: another provider, or one that numbers its messages
   afresh. The next fetch collects everything the provider holds, which is what a list
   that does not match would lead to anyway; carrying a list that matches by chance would
-  instead leave those messages uncollected, with nothing to say so.
+  instead leave those messages uncollected, with nothing to say so. If the mailbox was at
+  that host and login before, the list it left there is dropped first, and the fetch waits
+  until it is: `carry_uid_list` in the journal says how many identifiers were `dropped`.
 
 Disable the mailbox before such a change, and enable it after the new password is in:
-the carry then has nothing to wait for. If the carry fails, the request says why on the
-mailbox's page and in the journal, and the next fetch collects anew. The journal's
+the request then has nothing to wait for. If it fails, it says why on the mailbox's page
+and in the journal, and the next fetch goes by whatever list the new host and login have:
+none, which collects anew, or the one an earlier time there left. The journal's
 `set_provider_servers` and `set_pop3_login` rows record the answer as `uid_list`
 (`carry` or `anew`). Switching between POP3 and IMAP asks nothing: IMAP keeps no such
 list, and switching back to POP3 is described [below](#when-an-imap-mailbox-stops-with-mark).
@@ -700,15 +853,33 @@ warn, and the journal records it as `auto_skip_message`. Over IMAP that hour is 
 of runs that stopped on the message, and at least ten of them: a dropped connection over
 a message counts as its failure, so the time in which the provider was unreachable, the
 timer stopped or a backup paused collection is not counted, and the fetch screen's
-"minutes before the automatic skip" stand still through it; past the hour it names the
-runs still to come.
+"minutes before the automatic skip" stand still through it. For a POP3 mailbox the hour is
+the clock's from the first failure, and the ten runs are needed too. Past the hour the
+screen names the runs still to come. Over either protocol a message that is not whole when
+a run reaches its 15 minutes, or when its connection is lost, with nothing filed before
+it, is one the run stopped on: it is skipped after the hour and at
+least ten such runs. Until then the fetch screen reads *killed at the runner's timeout*,
+or for a lost connection *cannot reach the provider* (POP3) or *stuck on one message*
+(IMAP).
+
+### A message too large to collect
+
+A message over 50 MiB in a mailbox collected over IMAP, or over 256 MiB in one collected
+over POP3, is not downloaded. It stays at the provider and the messages after it are
+collected. Health warns of it for seven days and the mailbox's page says it for as long,
+with its size; the journal records it as `oversize_skip_message`. Maildivvy never deletes
+it at the provider, whatever the mailbox's deletion window: read it there, in the
+provider's own webmail, and delete it there when it is no longer needed. Over POP3 it can
+take an hour for health to name it, and while it stays the mailbox has one login more an
+hour.
 
 ### When an IMAP mailbox stops with `mark`
 
 A fetch of an IMAP mailbox that has no starting point it can trust collects nothing and
 records the cause `mark`. The fetch screen reads *stopped — no starting point that
 matches the provider's INBOX, so nothing is collected until the mailbox is disabled and
-enabled again*, and health's `collection` reads FAIL for the mailbox. It follows:
+enabled again*, and health's `collection` reads WARN for the mailbox, then FAIL once the next
+fetch ends the same way. It follows:
 
 - a new IMAP host or login saved while the mailbox was enabled: the starting point
   belonged to the old server and login, and the change cleared it;
@@ -737,6 +908,32 @@ collected, so its first fetch takes every message the provider offers that it ha
 taken before, mail already collected over IMAP included. Each is filed again and reaches
 every person of the domain a second time, which cannot be undone. The mailbox's form
 says so beside the protocol, and the page again when you save.
+
+### When a POP3 mailbox stops with `invalid reply to command UIDL`
+
+A POP3 server names each message by an identifier, which may hold printable ASCII
+characters alone. When one identifier in the provider's list breaks that rule, or the list
+is numbered wrongly, the POP3 client refuses the whole list, so nothing is collected from
+that mailbox at any fetch. The fetch screen shows the client's words, *invalid reply to
+command UIDL*, with what ends it, and health's `collection` reads WARN for the mailbox, then
+FAIL once the next fetch ends the same way. Nothing is lost: the mail waits at the provider,
+and nothing is deleted there meanwhile.
+
+It does not end by itself. Any one of these ends it:
+
+- the provider mends the identifier: the fault is the server's, so report it;
+- the message is moved out of the INBOX or deleted at the provider, in its own web mail
+  for example. If collection worked before, it is usually the first message that arrived
+  after the last fetch that did. Read it there first: it will not be collected;
+- the mailbox is collected over IMAP, which does not use these identifiers. Read
+  [A mailbox collected over IMAP](installation.md#a-mailbox-collected-over-imap) first:
+  disable the mailbox, choose **IMAP**, set the port and enable it again. Collection then
+  starts from where the INBOX stands at that moment, so the mail that was waiting comes in
+  only through a [snapshot](#a-snapshot-of-every-folder).
+
+A server that refuses the list altogether, or has none, is another case: the screen shows
+*command UIDL failed*, and nothing is collected until it answers again. A provider whose
+POP3 has no UIDL can be collected over IMAP only.
 
 ### A snapshot of every folder
 
@@ -784,8 +981,12 @@ location.
   (sent outside IMAP's own encoding of names, holding a line break or a NUL, or with `/`
   inside one part of it) is left out and named, and so is one whose directory name in the
   store would be longer than 255 bytes, which deeply nested names outside Latin letters
-  reach sooner: IMAP's encoding makes them about three times longer. A folder the
-  provider stops listing during the snapshot keeps what was copied of it.
+  reach sooner: IMAP's encoding makes them about three times longer. A folder
+  deleted at the provider during the snapshot is asked for in the same way, by seven
+  slices in a row, about an hour, and then keeps what was copied of it: the slice's
+  words name it as *gone at the provider during the snapshot*. A fault that hides a folder
+  for longer than that looks the same from here, so health warns of each such snapshot:
+  before you close the old account, check that you did delete each folder named so.
 - **Messages the provider refuses.** A message the provider will not send, whatever the
   code of its answer, or one it ends the session over (as Dovecot does for a message it
   cannot read), is passed and recorded in its folder's `refused` in the manifest, but
@@ -814,8 +1015,10 @@ location.
   later slice asks for the refused messages again, up to six times, about an hour: one
   sent then is copied, one deleted meanwhile is dropped from the list. The snapshot then
   ends *done* with the rest not copied: its badge reads *done, N not copied* and health
-  warns. A snapshot that left folders out reads *done, N folders left out*, and health
-  warns too. To try again, discard it and ask for another.
+  warns. A snapshot that left folders out reads *done, N folders left out*, one whose
+  folders disappeared at the provider *done, N folders gone at the provider*, and health
+  warns too. To try again, discard it and ask for another; health also stops warning once
+  it is discarded.
 - **Where.** `/srv/maildivvy/store/_snapshots/<id>/`, the mailbox's page shows which:
   a Maildir++ tree in `Maildir/`, with `manifest.json` beside it, owned by `vmail` with
   mode `0700`. The manifest names each folder as the provider does, with its attributes
@@ -837,7 +1040,8 @@ location.
   slice's words say which. A snapshot of a mailbox switched to POP3 is taken no further:
   it stays as it was, shown on the mailbox's page, until it is discarded. Health's
   `collection` warns for a snapshot failed, paused for longer than a day, or done
-  without messages the provider refused or folders it left out, and for one asked for or under way for longer
+  without messages the provider refused, folders it left out or folders gone there, and
+  for one asked for or under way for longer
   than 7 days since it began or was asked: no slice is taking it (its mailbox disabled,
   with no domain in front of it or switched to POP3, or `maildivvy-snapshot.timer`
   stopped).
@@ -856,8 +1060,8 @@ location.
   folder**.
 - **Backups.** A snapshot is in no dump. Your store copy carries it, since it copies the
   whole store ([what the store copy must do](#what-the-store-copy-must-do)). A backup and
-  an upgrade pause the slices with collection: they stop the snapshot's timer and wait
-  for a run of slices already going to end, up to about an hour, and never kill it.
+  an upgrade pause the slices with collection: no run of them starts, and one already
+  going is waited for, up to about an hour, and never killed.
 
 ## 7. Importing mail from a directory of message files
 
@@ -871,6 +1075,17 @@ mailbox's page, one request per person, in a folder of each year under `Archives
 
 ### Before you start
 
+- **How much is proved.** On a small test machine (two processors, 3.4 GB): an archive of
+  500,000 imported messages, given to people, searched and read by health, and one of a
+  million given to one mailbox, all of generated mail of about 3 KB a message; the
+  interface's lists and the nightly database dump at 14.5 million names in the database; a
+  public corpus of 10,751 real messages, old spam among them; and 5,000 messages with
+  attachments, 8.6 GB. Not measured: large archives in several domains at once, more than
+  about 1.5 million names in the store (a message counts once in the archive and once for
+  each person given it), and a large archive of mail with attachments. If yours is larger,
+  import into a test machine first. On the real one
+  go domain by domain, and after each read `maildivvy-health` and see how long the backup
+  takes.
 - **A domain for every address.** The import names a domain by its label and creates
   nothing: an address that is still collected has its domain already; one with no live
   feed gets a free domain, added in the administration interface, and is imported into
@@ -885,12 +1100,21 @@ mailbox's page, one request per person, in a folder of each year under `Archives
   files need it once. While `_imports` holds files, your store copy carries them like
   the rest of the store.
 - **Index size.** Measured with small messages: Dovecot's index takes about 400 bytes a
-  message, and the full-text index about 3.3 KB a message once a mailbox has been
+  message, and the full-text index about 4.7 KB a message once a mailbox has been
   searched. Size the index filesystem for every person's mailbox, since a top-up gives
-  each person a name for every message in range.
+  each person a name for every message in range. The full-text index follows the text, not
+  the attachments: about 1.6 bytes for each byte of text and HTML.
+- **A search that does not fit is stopped, and mail goes on.** 1 GiB of the index
+  filesystem, or a tenth of one smaller than 10 GiB, is kept free for mail. When an index
+  being built reaches it, the service `maildivvy-index-guard` removes that index, and
+  searches of that one folder fail from then on. Health's `search room` reads FAIL and names
+  the folder and the command that allows its search again: make room first, then run it,
+  and the next search builds the index. When the folder itself is deleted there is nothing
+  to run: the service removes a deleted folder's index, and that directory with it, within
+  two minutes.
 - **The first search is slow.** A search indexes what it searches: a person given
-  hundreds of thousands of messages waits minutes for their first search (12 minutes for
-  500,000 on a small test machine), and their client sees failed searches until then.
+  hundreds of thousands of messages waits minutes for their first search (6 to 12 minutes
+  for 500,000 on a small test machine), and their client sees failed searches until then.
   Health's `search` reading reads FAIL while the archive's index catches up.
 
 ### Running it
@@ -909,8 +1133,9 @@ runuser -u vmail -- /opt/maildivvy/bin/maildivvy-import sent --domain <label> \
   `path<TAB>sha256<TAB>size<TAB>received<TAB>flags`: the path relative to `--source`, the
   received moment in ISO-8601 with `Z` or an offset (empty: the message's Date, else the
   file's modification time), the flags in Maildir's letters `S`, `R`, `F`, `D` (empty:
-  none). A row whose hash or size is not the file's refuses that file. Without a manifest
-  every message is read, and marked read.
+  none). A row whose hash or size is not the file's refuses that file, and so does a path
+  that goes through a symlinked directory. Without a manifest every message is read, and
+  marked read.
 - **The received moment** of a message is permanent: it is the date its mail client
   sorts by, the date a top-up selects by, and part of its file's name. None is taken from
   the future. A message whose Date is more than a day after its file's modification
@@ -926,19 +1151,25 @@ runuser -u vmail -- /opt/maildivvy/bin/maildivvy-import sent --domain <label> \
   and subscribed for the person as the first message of its year is filed, so a client
   that shows subscribed folders alone shows it. The domain archive keeps its own folders:
   the history in its INBOX and the sent mail in `Sent/<person>`.
+- **A file starts with its first header.** One that starts with the `From ` line an mbox
+  puts before each message is refused, `no header section`: whatever splits an mbox must
+  leave that line out.
 - `--scan` asks ClamAV about each file: infected is refused, too large to scan is
-  imported and said so, ClamAV down stops the run. Imported mail is never given a spam
-  score.
+  imported and said so, ClamAV down stops the run. The community signatures name spam as
+  well as viruses, so some old spam is refused too: 6 % of a public corpus of real mail
+  and spam. Imported mail is never given a spam score. A scan is slow on large mail: 11 MB
+  a second on a small test machine, 100 GB in two and a half hours.
 - **The result** is `<source>.import-<UTC>.tsv` beside the source (`--result` names
   another), one line per file, its path, its SHA-256, `imported`, `duplicate` or
   `refused` and why, then the totals. Keep them: they are the runs' journal.
 - **Exit 0** is the source done; **75** stopped and resumable: another import of the
-  domain running, a backup's or an upgrade's pause, the free-space reserve, the fan-out
+  domain running, a backup's or an upgrade's pause, which waits for the file in hand and
+  no longer, the free-space reserve, the fan-out
   not recording the files within 30 minutes, ClamAV down under `--scan`, the store
   refusing a write, PostgreSQL restarted or its connection lost under the run ("the
-  database went away"), or a deletion of the domain or of a mailbox in it asked for. Run
-  the same command again: a file already in the store is never written twice, so a
-  wrapper may run it again for as long as it exits 75. **1** is bad arguments or a
+  database went away"), or a deletion of the domain or of a mailbox in it, or a transfer
+  of one, asked for. Run the same command again: a file already in the store is never
+  written twice, so a wrapper may run it again for as long as it exits 75. **1** is bad arguments or a
   fault, and what a run that cannot connect at its start exits with: look before running
   it again.
 - **Pace.** The import writes 2,000 files, then waits for the fan-out, which runs once a
@@ -946,7 +1177,17 @@ runuser -u vmail -- /opt/maildivvy/bin/maildivvy-import sent --domain <label> \
   archive goes on meanwhile.
 - **Duplicates.** A message whose Message-ID the archive holds already is a `duplicate`;
   so is a second file with the same Message-ID or the same bytes, and a sent message the
-  machine recorded when it was sent.
+  machine recorded when that person sent it.
+- **`# duplicate of this run`** in the totals is how many of the duplicates have the
+  Message-ID of another file of the same run and other bytes. Read it on a `--dry-run`
+  before the first import: later runs find the first file imported and gone from the
+  source, and count the rest as duplicates of the archive. Each one is a second copy of
+  one message, saved differently by another client, or a different message whose sender
+  reuses one Message-ID (a script, a monitoring system), which the import leaves out.
+  Their lines name the file they were taken for: open a few pairs. A duplicate is never
+  moved, so nothing is lost, and a second copy needs nothing. A different message goes in
+  only under a Message-ID of its own: change that header in the staged file, and its hash
+  and size in the manifest if there is one, then run the import again.
 
 ### Then the top-ups, and only then
 
@@ -960,13 +1201,16 @@ would give them imported mail fails, saying so: the mail server does not open a 
 person's mailbox to create the folders. Unblock them and ask again.
 
 A top-up is linked in batches of 10,000 messages, and each batch is kept as soon as it
-is done. After two minutes of them the top-up goes back in the queue, in its place, and
-the next run delivers everyone's new mail before it goes on. So while a top-up of any
-size is under way, new mail is late by about two minutes, never by the top-up's length,
-and a queue of many top-ups is worked off one after another while mail keeps arriving. A
-request asked after a top-up still waits for it. Meanwhile the journal shows the request
-the top-up asked for as `running` or `queued`, with the number of messages linked so
-far, and while a batch is under way `store/ledger` in health warns, naming the request.
+is done. After two minutes of them the top-up goes back in the queue, and the next run
+delivers everyone's new mail before it goes on. So while a top-up of any size is under
+way, new mail is late by about two minutes, never by the top-up's length,
+and a queue of many top-ups is worked off one after another while mail keeps arriving.
+Every other request goes before the top-ups: a deletion, a release or a new mailbox asked
+for meanwhile is done within a few minutes. `store/request queue` in health says which
+top-up is linking and how many messages so far, and warns only of a request not begun for
+over an hour, which in a long queue of top-ups is the next of them. Meanwhile the
+journal shows the request the top-up asked for as `running` or `queued`, with the number
+of messages linked so far, and while a batch is under way `store/ledger` in health warns, naming the request.
 
 - **Pace.** Measured on a small test machine (two processors, 3.4 GB, one disk): a
   top-up of 400,000 messages over an archive of 400,000 took 106 s, about 3,800 a
@@ -1004,6 +1248,11 @@ restarts or the fan-out is killed in the middle, nothing is taken back:
 
 Ask for the same top-up again, over the same range: it gives each of those messages its
 row, makes no name a second time, and `store/ledger` passes once it is `done`.
+
+**A message whose file you removed from the archive is skipped.** A top-up, and a new
+mailbox given a range, link everything else, and the result says "N skipped, whose file is
+not in the archive any more", with the numbers of the first ten messages. Nothing is wrong
+if you removed those files yourself. If you did not, look for them in a backup.
 
 Run every import first all the same: a top-up gives a person what had been imported and
 recorded when it ran.

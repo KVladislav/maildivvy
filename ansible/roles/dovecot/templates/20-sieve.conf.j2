@@ -14,6 +14,11 @@ sieve_global_extensions {
 }
 sieve_pipe_bin_dir = {{ maildivvy_dovecot_pipe_bin_dir }}
 
+# ⛔ The hook runs to its end. After the default 10 seconds Dovecot ends the program of any
+# message that does not fit a pipe at once, and a hook ended so records nothing and
+# writes no line health counts: the message is silently missing from the archive.
+sieve_pipe_exec_timeout = 0
+
 # The IMAP side: without imap_sieve a bound script is never invoked.
 # Added to the global list, which this boolean list extends.
 protocol imap {

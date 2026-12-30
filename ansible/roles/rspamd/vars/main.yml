@@ -14,6 +14,7 @@ maildivvy_rspamd_socket: /run/maildivvy/rspamd/rspamd.sock
 maildivvy_rspamd_tmpfiles: /etc/tmpfiles.d/maildivvy-rspamd.conf
 maildivvy_rspamd_project: maildivvy
 maildivvy_rspamd_container: maildivvy-rspamd-1   # <project>-<service>-<n>
+maildivvy_rspamd_network: maildivvy_default      # compose's own name for the project's network
 maildivvy_rspamd_log_tag: maildivvy-rspamd
 # The pin as health reads it: no secret, beside `certificate.json`, outside the
 # scanner's own directory, which only root enters.

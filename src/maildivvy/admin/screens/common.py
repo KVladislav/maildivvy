@@ -20,6 +20,7 @@ usable afterwards.
 """
 
 import json
+import re
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
@@ -27,12 +28,17 @@ from flask import g, redirect, request, url_for
 from markupsafe import Markup, escape
 
 from maildivvy.admin import journal, validate
-from maildivvy.fanout import requests as pipeline
+from maildivvy.fanout import deletions
 # how long the pipeline takes, read off the installed timer; the reading
 # lives in maildivvy.lib.timer, which health reads too
 from maildivvy.lib.timer import EVERY_MINUTES, EVERY_SECONDS, FETCH_TIMER, timer_period  # noqa: F401
 
 ARCHIVE = "archive"          # every domain's own mailbox, never a person
+
+
+def today():
+    """The day it is in UTC, as every moment and every range here is."""
+    return datetime.now(timezone.utc).date()
 
 
 def moment(value):
@@ -57,7 +63,8 @@ def moment(value):
 DONE = {
     # domains
     "domain_created": "Domain created.",
-    "archive_password_set": "Archive password replaced.",
+    "archive_password_set": "Archive password replaced. The sessions open under the old one "
+                            "end at the pipeline's next run.",
     "spam_saved": "Spam policy saved.",
     "spam_same": "Nothing changed: the spam policy is as it was.",
     "outbound_saved": "Outgoing mail setting saved.",
@@ -113,7 +120,7 @@ DONE = {
                                             "arrived since the last fetch comes in only "
                                             "through a snapshot."),
     # a new POP3 host or login on a mailbox that has been collected, and what the person
-    # said it means for the list of what was collected (`0101`)
+    # said it means for the list of what was collected
     "servers_saved_list_carry": ("Servers saved. The new host cleared the stored provider "
                                  "password; enter it again in Settings, below. The list of the "
                                  "messages already collected goes to the new host before the "
@@ -238,6 +245,63 @@ def checked(form, name):
     return form.get(name) is not None
 
 
+# --- a save onto a row another act may be changing or deleting -----------------------
+
+def lock(conn, table, row_id):
+    """Lock the row a save writes onto. ⛔ Every route that saves onto a row does this first
+    and reads the row after, by another statement: an act under way is waited for, and the
+    read is of what it left. So a row deleted meanwhile is a 404 before anything is written,
+    journaled or asked, and one that is there stays until the save commits.
+
+    Not FOR UPDATE: a row that only points at this one, a new message's or a mailbox's, does
+    not wait for a save.
+    """
+    with conn.cursor() as cursor:
+        cursor.execute(f"SELECT 1 FROM {table} WHERE id = %s FOR NO KEY UPDATE", (row_id,))
+
+
+def as_text(value):
+    """A stored value as a page carries it and a browser sends it back."""
+    if value is None or value is False:
+        return ""
+    return "yes" if value is True else re.sub(r"\r\n?", "\n", str(value))
+
+
+def changed_since(form, stored, read):
+    """What a save would undo of somebody else's, and the form with both changes:
+    the names of the fields whose stored value is neither the one the page showed
+    (`SHAPES.as_shown`) nor the one being saved, and every field as typed where the person
+    changed it, as stored where they did not. A form that does not say what it was shown
+    undoes nothing it knows of.
+
+    ⛔ `read` holds the save's own reader of each field whose value is stored in another
+    spelling than it may be typed in (a port `0995`, a fingerprint without its colons), by
+    name: what is compared is what the save would store. Compared as typed, a form sent
+    twice was refused by the person's own first save. A value its reader refuses is compared
+    as typed, and the save refuses it after."""
+    undone, both = [], {}
+    for name, value in stored.items():
+        shown, typed = form.get(f"was_{name}"), form.get(name)
+        if isinstance(value, bool):          # a box not ticked is not sent
+            typed = checked(form, name)
+        saved = typed
+        if typed is not None and name in read:
+            try:
+                saved = read[name](typed)
+            except validate.Refused:
+                pass
+        untouched = typed is None or shown is not None and as_text(saved) == as_text(shown)
+        both[name] = value if untouched else typed
+        if None not in (shown, typed) and as_text(value) not in (as_text(shown), as_text(saved)):
+            undone.append(name)
+    return undone, both
+
+
+CHANGED = ("{whose} was changed after you opened the page: {what}. Nothing was saved now. "
+           "What you changed is still in the form, and the rest is what is stored: look it over "
+           "and save again.")
+
+
 # --- the constraint a concurrent submission can still fire ----------------
 
 @contextmanager
@@ -309,7 +373,8 @@ VERBS = {
     "test_credential": "check the password",
     "activate_external_mailbox": "enable",
     "discard_snapshot": "discard the snapshot",
-    "carry_uid_list": "carry the list of collected messages",
+    "carry_uid_list": "carry or drop the list of collected messages",
+    "close_sessions": "end the open mail sessions",
 }
 
 # Enabling says what the pipeline does first, because the provider decides it, not us.
@@ -358,11 +423,16 @@ def newest_request(where):
     `where` names the request rows that belong to the row being listed, in terms of the
     outer query's own columns and no bound parameter of its own; it is written once per
     screen, so the four sub-selects cannot disagree about which request is the newest.
+
+    ⛔ A DELETION STILL TO BE DONE IS THE NEWEST, WHATEVER WAS ASKED AFTER IT: a new password
+    asks for the end of the open sessions, and the person about to be deleted read as active,
+    with every act offered.
     """
     columns = []
     for column in ("kind", "state", "created_at", "result"):
         columns.append(f"(SELECT r.{column} FROM request r WHERE {where} "
-                       f"ORDER BY r.id DESC LIMIT 1) AS newest_{column}")
+                       "ORDER BY starts_with(r.kind, 'delete_') AND r.state IN ('queued', 'running') "
+                       f"DESC, r.id DESC LIMIT 1) AS newest_{column}")
     return ",\n       ".join(columns)
 
 
@@ -397,7 +467,7 @@ def not_cleared(conn, label, account=None):
     the deleted mail at the same path. ⛔ The pipeline's own `STILL_LISTED`, never a second
     text, so the screen refuses exactly what the handler would fail.
     """
-    found = one(conn, pipeline.STILL_LISTED, {"label": label, "account": account})
+    found = one(conn, deletions.STILL_LISTED, {"label": label, "account": account})
     if found is None:
         return None
     what = f"the domain {label}" if account is None else f"{account}@{label}"
@@ -412,12 +482,14 @@ def not_cleared(conn, label, account=None):
 ONCE = 0x6D71   # 'mq'
 
 
-def ask_once(conn, kind, target, payload, identity, same=None):
+def ask_once(conn, kind, target, payload, identity, same=None, since=None):
     """Queue a request unless one of this kind and target is queued or running already;
     return the new id, or None when one was pending.
 
     `same` names payload keys that must also match for a pending request to count: one
-    mailbox may have two messages asked by id at once, but not the same one twice.
+    mailbox may have two messages asked by id at once, but not the same one twice. A pending
+    request asked before `since` does not count: what a later act has undone, the pipeline
+    refuses.
 
     ⛔ THE ROUTE LOOKS, NOT ONLY THE TEMPLATE. A row hides its button
     while its request waits; a double click or a replayed POST still arrives. The lock
@@ -430,9 +502,9 @@ def ask_once(conn, kind, target, payload, identity, same=None):
                        (ONCE, f"{kind} {target}"))
         cursor.execute("SELECT id FROM request WHERE kind = %s AND target = %s "
                        "AND state IN ('queued', 'running') AND payload @> %s::jsonb "
-                       "LIMIT 1",
+                       "AND created_at >= coalesce(%s, created_at) LIMIT 1",
                        (kind, target,
-                        json.dumps({key: payload[key] for key in same or ()}, default=str)))
+                        json.dumps({key: payload[key] for key in same or ()}, default=str), since))
         if cursor.fetchone():
             return None
     return ask(conn, kind, target, payload, identity)
@@ -468,6 +540,12 @@ SHAPES = """
 {%- macro csrf() -%}
 {%- set token = csrf_token() -%}
 {%- if token %}<input type="hidden" name="_csrf" value="{{ token }}">{% endif -%}
+{%- endmacro -%}
+
+{#- what a form's fields were when its page was read, for the save to see what somebody else
+    changed since -#}
+{%- macro as_shown(values) -%}
+{%- for name, value in values.items() %}<input type="hidden" name="was_{{ name }}" value="{{ value|as_text }}">{% endfor -%}
 {%- endmacro -%}
 
 {#- the way back, drawn beside "Cancel, nothing changes" and "Back to ..." -#}

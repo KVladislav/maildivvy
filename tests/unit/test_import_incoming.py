@@ -12,11 +12,13 @@ import os
 import stat
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 import eml_corpus
-from maildivvy.fanout import requests
+from maildivvy.backup import pause
+from maildivvy.fanout import handling, requests
 from maildivvy.fetch import locks
 from maildivvy.importer import run, source
 from maildivvy.lib import doveadm, store
@@ -36,8 +38,9 @@ class World:
         self.box = store.maildir(store.archive_home("alpha", self.root))
         for part in ("cur", "new", "tmp"):
             (self.box / part).mkdir(parents=True)
+        (tmp_path / "fetch").mkdir()
         self.paths = run.Paths(store_root=self.root, backup_paused=tmp_path / "paused.json",
-                               upgrade_paused=tmp_path / "upgrade-paused.json")
+                               upgrade_paused=tmp_path / "upgrade-paused.json", writers=tmp_path / "fetch")
         self.passes = True     # the pass records what the INBOX holds when it runs
         self.ticks = 0
         self.recorded = set()
@@ -77,14 +80,13 @@ class World:
         for name in self.names():
             if name in self.recorded or name in self.unrecordable:
                 continue
-            uid = self.dovecot[name]
             data = (self.box / "cur" / name).read_bytes()
             section = source.header_section(data[:4096])
             message_id = source.first_value(section, "message-id") or None
-            self.database.sql("INSERT INTO message (domain_id, archive_uid, archive_base, "
-                              "message_id_header, imported_at) VALUES (%s, %s, %s, %s, "
+            self.database.sql("INSERT INTO message (domain_id, archive_base, "
+                              "message_id_header, imported_at) VALUES (%s, %s, %s, "
                               "clock_timestamp())",
-                              (self.domain, uid, store.name_parts(name)[0], message_id))
+                              (self.domain, store.name_parts(name)[0], message_id))
             self.recorded.add(name)
         self.database.sql("INSERT INTO pass_cursor (domain_id, mailbox, last_uid) VALUES "
                           "(%s, 'INBOX', %s) ON CONFLICT (domain_id, mailbox) DO UPDATE SET "
@@ -169,8 +171,8 @@ def test_a_full_run_files_each_message_under_its_imported_name_and_says_so(world
         "empty.eml", "mbox.eml", "link.eml"}
     imported = [name for name, (status, _) in found.items() if status == source.IMPORTED]
     assert len(imported) == 6
-    assert totals(lines) == ["# total 11", "# imported 6", "# duplicate 2", "# refused 3",
-                             "# held before 0"]
+    assert totals(lines) == ["# total 11", "# imported 6", "# duplicate 2",
+                             "# duplicate of this run 1", "# refused 3", "# held before 0"]
     names = world.names()
     assert len(names) == 6
     by_hash = {hashlib.sha256(d).hexdigest(): (name, d) for name, d in data.items()}
@@ -477,6 +479,41 @@ def test_a_pause_recorded_before_a_file_stops_the_run_and_the_next_run_goes_on(
     assert code == run.EX_OK and len(world.names()) == 2
 
 
+def test_a_pause_waits_for_the_file_in_hand_and_no_other_goes_in_under_it(world, monkeypatch):
+    """No unit runs the import, so a pause did not wait for it: the dump could be taken
+    between a file's move into the store and its row, or a migration begin there."""
+    eml_corpus.corpus(world.source, n=3, refusals=False)
+    said, waits, ended, seen = [], threading.Event(), threading.Event(), []
+    real, pausing = run.put, []
+
+    def pauses():
+        idle = SimpleNamespace(busy_with=lambda unit: False)
+        with pause.paused(idle, lambda _seconds: time.sleep(0.01), lambda line: (said.append(line), waits.set()),
+                          world.paths.backup_paused, {"by": "backup"}, writers=world.paths.writers):
+            seen.append(world.names())
+            waits.set()
+            assert ended.wait(20)
+            seen.append(world.names())
+
+    def put_under_a_pause(*a, **k):
+        if not pausing:
+            pausing.append(threading.Thread(target=pauses))
+            pausing[0].start()
+            assert waits.wait(20)   # it waits for this file, or has gone on without it
+        return real(*a, **k)
+
+    monkeypatch.setattr(run, "put", put_under_a_pause)
+    try:
+        code, stopped, _ = world.go()
+    finally:
+        ended.set()
+        pausing[0].join()
+    assert code == run.EX_STOPPED and "a backup or a restore paused the machine" in stopped
+    assert [len(names) for names in seen] == [1, 1]
+    assert len(said) == 1 and f"process {os.getpid()}" in said[0]
+    assert world.go()[0] == run.EX_OK and len(world.names()) == 3   # the control: it goes on after it
+
+
 def test_a_pause_recorded_while_the_run_waits_for_the_pass_stops_it(world):
     eml_corpus.corpus(world.source, n=3, refusals=False)
     world.passes = False
@@ -512,15 +549,37 @@ def test_the_ledgers_rows_recorded_while_the_run_waits_deduplicate_the_next_slic
 
     def tick(seconds):
         world.tick()
-        # recorded once, however often the run waits: the ledger holds a UID once
-        world.database.sql("INSERT INTO message (domain_id, archive_uid, message_id_header) "
-                           "VALUES (%s, 9999, %s) ON CONFLICT DO NOTHING", (world.domain, later.message_id))
+        # recorded once, however often the run waits: the ledger holds a file once
+        world.database.sql("INSERT INTO message (domain_id, archive_base, message_id_header) "
+                           "VALUES (%s, 'live', %s) ON CONFLICT DO NOTHING", (world.domain, later.message_id))
 
     code, stopped, lines = world.go(sleep=tick)
     assert code == run.EX_OK
-    live = world.database.value("SELECT id FROM message WHERE archive_uid = 9999 ORDER BY id LIMIT 1")
+    live = world.database.value("SELECT id FROM message WHERE archive_base = 'live'")
     assert statuses(lines)["box1/0005.eml"] == (source.DUPLICATE, f"the Message-ID of message {live}")
     assert statuses(lines)["box0/0006.eml"][0] == source.IMPORTED   # the control: before it
+
+
+def test_an_import_stops_for_a_transfer_of_a_mailbox_in_its_domain(world):
+    eml_corpus.corpus(world.source, n=2, refusals=False)
+    world.database.sql("INSERT INTO account (login, password_hash) VALUES ('ivan', %s) "
+                       "ON CONFLICT DO NOTHING", ("{SHA512-CRYPT}$6$x$" + "x" * 86,))
+    world.database.sql("INSERT INTO mailbox (account_id, domain_id) SELECT id, %s FROM account "
+                       "WHERE login = 'ivan' ON CONFLICT DO NOTHING", (world.domain,))
+    mailbox = world.database.value("SELECT id FROM mailbox WHERE domain_id = %s LIMIT 1",
+                                   (world.domain,))
+
+    def ask(mailbox_id):
+        return world.database.value(
+            "INSERT INTO request (kind, target, payload, asked_by) VALUES ('transfer', "
+            "'ivan@alpha', %s, 'olga') RETURNING id",
+            (json.dumps({"mailbox_id": mailbox_id, "to_account_id": 1}),))
+
+    ask(mailbox + 1000)   # the control: a mailbox that is not this domain's stops nothing
+    asked = ask(mailbox)
+    code, lines = world.main(result_name="stopped.tsv")
+    assert code == run.EX_STOPPED and world.names() == []
+    assert f"request {asked} (transfer)" in lines[-1]
 
 
 def test_a_domain_deletion_waits_for_a_running_import_which_stops_for_it(world, tmp_path):
@@ -541,7 +600,7 @@ def test_a_domain_deletion_waits_for_a_running_import_which_stops_for_it(world, 
             assert locks.try_lock(cur, world.domain, locks.IMPORT)
         importer.commit()
         drained = []
-        context = requests.Context(store_root=world.root, index_root=tmp_path / "index")
+        context = handling.Context(store_root=world.root, index_root=tmp_path / "index")
         worker = threading.Thread(target=lambda: drained.append(requests.drain(drainer, context)))
         worker.start()
         for _ in range(100):
@@ -738,13 +797,14 @@ def test_a_statement_the_database_refuses_is_a_fault_of_ours_and_exits_1(world, 
 
     def deletion(cur, domain_id):
         calls.append(domain_id)
-        if len(calls) == 2:
+        if len(calls) == 3:   # the run's start, the first file, the second
             raise UndefinedColumn("column \"payload\" does not exist")
 
     monkeypatch.setattr(run, "deletion", deletion)
     code, lines = world.main()
     assert code == run.EX_FAULT and len(world.names()) == 1
-    assert lines[-1] == '# stopped a fault: UndefinedColumn: column "payload" does not exist'
+    assert lines[-1] == ("# stopped a fault: UndefinedColumn: refused by the database "
+                         "(SQLSTATE 42703)")
 
 
 def test_a_fault_of_ours_ends_the_run_with_1_and_keeps_what_it_finished(world, monkeypatch):
@@ -762,4 +822,4 @@ def test_a_fault_of_ours_ends_the_run_with_1_and_keeps_what_it_finished(world, m
     code, lines = world.main()
     assert code == run.EX_FAULT and len(world.names()) == 1
     assert lines[0].split("\t")[2] == source.IMPORTED
-    assert lines[-1] == "# stopped a fault: RuntimeError: a bug of ours"
+    assert lines[-1] == "# stopped a fault at box1/0001.eml: RuntimeError: a bug of ours"

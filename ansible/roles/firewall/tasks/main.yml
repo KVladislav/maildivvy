@@ -4,7 +4,8 @@
 # under a self-reverting timer that puts the rules in force before it back unless a new
 # SSH session, opened through the new rules, cancels it; on a local run,
 # a new SSH login from the administrator's stated address, or the explicit console-only
-# choice. A firewall already in place is only read back.
+# choice. A firewall already in place, in ufw's files and in the kernel, is only
+# read back.
 
 - name: Install ufw
   ansible.builtin.apt:
@@ -13,6 +14,21 @@
   environment:
     DEBIAN_FRONTEND: noninteractive
 
+# An earlier run whose timer is still armed never proved its rules, so what is in force now
+# is not what the timer should put back: the copy that run saved is kept, and its timer with
+# it, given its whole time again. ⛔ Restarted in one job, never stopped and armed anew: a run
+# killed between the two would leave rules nobody proved, and nothing to put them back. One
+# that has fired is not started again. ⛔ Before the rules are read, whatever they say: that run
+# may have put every one in place, and with nothing left to change its timer went on from
+# where it was and put the old rules back in the middle of this one.
+- name: Give a timer an earlier run left armed its whole time again, and read whether there is one
+  ansible.builtin.shell: |
+    systemctl try-restart {{ maildivvy_firewall_revert_unit }}.timer
+    systemctl is-active {{ maildivvy_firewall_revert_unit }}.timer
+  register: maildivvy_firewall_pending
+  changed_when: false
+  failed_when: false
+
 - name: Plan the rules from the settings, against ufw's own rule files
   maildivvy_ufw:
     admin_networks: "{{ maildivvy_admin_networks }}"
@@ -20,18 +36,32 @@
     published: "{{ maildivvy_publish_ports }}"
   register: maildivvy_ufw
 
-- name: Change the firewall under the self-reverting timer
-  when: not maildivvy_ufw.in_place
-  block:
-    # An earlier run whose timer is still armed never proved its rules, so what is in
-    # force now is not what the timer should put back: the copy that run saved is kept.
-    - name: Read whether an earlier run left its timer armed
-      ansible.builtin.command: systemctl is-active {{ maildivvy_firewall_revert_unit }}.timer
-      register: maildivvy_firewall_pending
-      changed_when: false
-      failed_when: false
+# ⛔ ufw writes its file and then loads the rule: a run killed in between leaves a rule the
+# kernel lacks, or still has, and with nothing to change in the files every later run failed
+# its read-back. Asked of the kernel and not of the timer, so a machine an earlier
+# release left so is healed too.
+- name: Read whether the kernel holds what the files say
+  maildivvy_chains:
+    chains: ["{{ item.chain }}"]
+    rules: "{{ item.rules }}"
+    ordered: false
+    family: "{{ item.family }}"
+  when: maildivvy_ufw.in_place
+  loop:
+    - {chain: ufw-user-input, family: 4, rules: "{{ maildivvy_ufw.kernel4 }}"}
+    - {chain: ufw6-user-input, family: 6, rules: "{{ maildivvy_ufw.kernel6 }}"}
+  loop_control:
+    label: "{{ item.chain }}"
+  register: maildivvy_firewall_loaded
+  failed_when: false
 
+- name: Change the firewall under the self-reverting timer
+  when: >-
+    not maildivvy_ufw.in_place
+    or maildivvy_firewall_loaded.results | map(attribute='differences', default=[]) | flatten | length > 0
+  block:
     - name: Clear a revert unit an earlier run left behind
+      when: maildivvy_firewall_pending.stdout != 'active'
       ansible.builtin.shell: |
         systemctl stop {{ maildivvy_firewall_revert_unit }}.timer {{ maildivvy_firewall_revert_unit }}.service
         systemctl reset-failed {{ maildivvy_firewall_revert_unit }}.timer {{ maildivvy_firewall_revert_unit }}.service
@@ -63,6 +93,18 @@
       loop_control:
         label: "{{ item.src }}"
 
+    # The files are not all that is in force: after a killed run the kernel may hold other
+    # input rules than they do, and those are what let the administrator in.
+    - name: Save the input rules the kernel itself holds, which the timer puts back last
+      ansible.builtin.shell: |
+        iptables-save -t filter | grep -E '^([*]filter|:ufw-user-input |-A ufw-user-input |COMMIT)' \
+            > {{ maildivvy_firewall_saved }}/in-force4.rules
+        ip6tables-save -t filter | grep -E '^([*]filter|:ufw6-user-input |-A ufw6-user-input |COMMIT)' \
+            > {{ maildivvy_firewall_saved }}/in-force6.rules
+        true
+      when: maildivvy_firewall_pending.stdout != 'active'
+      changed_when: false
+
     - name: Install what the timer runs
       ansible.builtin.copy:
         src: maildivvy-firewall-revert
@@ -72,6 +114,7 @@
         mode: "0755"
 
     - name: Arm the self-reverting timer before the first rule
+      when: maildivvy_firewall_pending.stdout != 'active'
       ansible.builtin.command:
         argv:
           - systemd-run
@@ -107,6 +150,14 @@
     - name: Enable ufw
       ansible.builtin.command: ufw --force enable
 
+    # What a killed run left in the files alone, no later `ufw` command loads: each loads its
+    # own rule. As the revert loads them, without stopping the firewall.
+    - name: Load the rule files whole, whatever a killed run left out of the kernel
+      ansible.builtin.shell: |
+        set -e
+        iptables-restore -w -n < /etc/ufw/user.rules
+        ip6tables-restore -w -n < /etc/ufw/user6.rules
+
 # The connection in use survives any rule set (conntrack), so it proves nothing: drop it,
 # and let the next task open a new one through the firewall. If it cannot, the play stops
 # here as unreachable and the timer puts the saved rules back.
@@ -141,14 +192,13 @@
       chose; SSH through the new rules is not proved
   when: maildivvy_firewall_confirmation == 'console' and maildivvy_firewall_timer.stdout == 'active'
 
-# ⛔ Never on a local connection's own session, which proves nothing: step 1 refuses that
-# run, and this refuses it again for a run that skipped step 1.
-- name: Cancel the self-reverting timer, only after the new session
-  ansible.builtin.command: systemctl stop {{ maildivvy_firewall_revert_unit }}.timer
-  when:
-    - maildivvy_firewall_timer.stdout == 'active'
-    - maildivvy_firewall_confirmation != 'new-session'
-      or ansible_connection | default('ssh') not in ['local', 'ansible.builtin.local']
+# ⛔ The timer is cancelled after the read-back below, so a run that fails there leaves it to
+# put the old rules back. Its time starts again here: it must not run out between a read-back
+# that passed and its cancelling, which would leave the old rules and a run that says ok.
+- name: Give the timer its whole time again for the read-back
+  ansible.builtin.command: systemctl try-restart {{ maildivvy_firewall_revert_unit }}.timer
+  changed_when: false
+  when: maildivvy_firewall_timer.stdout == 'active'
 
 # --- read back, from ufw.conf and the kernel, never `ufw status` ---
 
@@ -185,6 +235,15 @@
     rules: "{{ maildivvy_ufw.kernel6 }}"
     ordered: false
     family: 6
+
+# ⛔ Never on a local connection's own session, which proves nothing: step 1 refuses that
+# run, and this refuses it again for a run that skipped step 1.
+- name: Cancel the self-reverting timer, only after the new session and the read-back
+  ansible.builtin.command: systemctl stop {{ maildivvy_firewall_revert_unit }}.timer
+  when:
+    - maildivvy_firewall_timer.stdout == 'active'
+    - maildivvy_firewall_confirmation != 'new-session'
+      or ansible_connection | default('ssh') not in ['local', 'ansible.builtin.local']
 
 - name: No revert timer is left armed
   ansible.builtin.command: systemctl is-active {{ maildivvy_firewall_revert_unit }}.timer

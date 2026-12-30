@@ -24,18 +24,19 @@ flows and a WARN does not need a person now. The readings are `screens/health.py
 """
 
 from maildivvy.admin import app
-from maildivvy.admin.screens import common, fetch, health
+from maildivvy.admin.screens import common, external, fetch, health
 
-# ⚠️ One row of an external mailbox's own columns per worry: a refused credential is the
+# ⚠️ One row of an external mailbox's own per worry: a refused credential is the
 # fetch status OR the check status, because a password can be refused by either.
 WORRIES = """
-SELECT e.id, e.address, e.address_canonical, e.state, e.frozen_since,
-       e.last_fetch_status, e.last_test_status, e.last_skip_at, e.last_skip_uidl,
+SELECT e.id, e.address, e.address_canonical, e.state, run.frozen_since,
+       run.last_fetch_status, run.last_test_status, run.last_skip_at, run.last_skip_uidl,
        e.delete_window_days, e.keep_at_provider, d.label
   FROM external_mailbox e
+  JOIN external_mailbox_run run ON run.external_mailbox_id = e.id
   LEFT JOIN domain d ON d.external_mailbox_id = e.id
- WHERE e.last_fetch_status = 'auth_failed' OR e.last_test_status = 'auth_failed'
-    OR e.frozen_since IS NOT NULL
+ WHERE run.last_fetch_status = 'auth_failed' OR run.last_test_status = 'auth_failed'
+    OR run.frozen_since IS NOT NULL
  ORDER BY e.address
 """
 
@@ -56,10 +57,9 @@ SELECT count(*)                                            AS boxes,
                            OR last_test_status = 'auth_failed') AS refused,
        count(*) FILTER (WHERE frozen_since IS NOT NULL)    AS frozen,
        max(last_fetch_at)                                  AS last_run,
-       (SELECT count(*) FROM request r
-         WHERE r.kind = 'activate_external_mailbox'
-           AND r.state IN ('queued', 'running'))           AS enabling
-  FROM external_mailbox
+       (SELECT count(*) FROM external_mailbox e
+         WHERE EXISTS (SELECT 1 FROM request r WHERE """ + external.ENABLING + """)) AS enabling
+  FROM external_mailbox JOIN external_mailbox_run ON external_mailbox_id = id
 """
 
 DOMAINS = ("SELECT count(*) AS domains, "

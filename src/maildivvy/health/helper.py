@@ -14,8 +14,9 @@
 - **system**, as root: the firewall's rules (`0640 root`) and the kernel's ruleset, the
   container runtime, fail2ban's socket, the outbound queue (showq sits behind Postfix's
   `public/`, `postdrop`'s, and `postqueue`'s set-group-id is gone under
-  `NoNewPrivileges`), and the milter's socket in Postfix's queue
-  (`2750 maildivvy-milter:postfix`).
+  `NoNewPrivileges`), the milter's socket in Postfix's queue
+  (`2750 maildivvy-milter:postfix`), and the locks of the backup, among its runs (`0700
+  root`), and of the installer, which say whether anyone is behind a pause.
 
 ⛔ AN UNPRIVILEGED PROBE READS A PRIVILEGED PLACE AS EMPTY. A glob
 over a `0700` directory stays literal and a bare `test -S` cannot cross a socket
@@ -35,26 +36,29 @@ message's content: the search reads a word out of a message to look for it and d
 hand the word back.
 """
 
-import contextlib
 import email
 import email.policy
 import grp
+import itertools
 import json
 import os
+import random
 import re
 import shutil
-import signal
 import socket
 import stat
 import subprocess
 import sys
-import threading
 import time
+import unicodedata
 from html.parser import HTMLParser
 from pathlib import Path
 
+from maildivvy.health import probe
 from maildivvy.health.probe import Unreadable
 from maildivvy.health.settings import STORE_SOCKET, SYSTEM_SOCKET
+from maildivvy.lib import flocks
+from maildivvy.lib.bound import OWN_WORK, Overran, deadline, memory
 
 SOCKETS = {"store": STORE_SOCKET, "system": SYSTEM_SOCKET}
 # ⛔ A SLOW READING IS ITS OWN UNKNOWN, NEVER A REPORT LOST. A five-minute run is
@@ -75,15 +79,26 @@ REQUEST_LIMIT = 16384
 MILTER_SOCKET = Path("/var/spool/postfix/maildivvy/milter.sock")
 RSPAMD_CONTAINER = "maildivvy-rspamd-1"   # <project>-<service>-<n>
 UFW = Path("/etc/ufw")
-SEARCH_CANDIDATES = 20
+# who holds a pause: backup/run.py's BACKUPS / LOCK, and installer/cli.py's LOCK
+LOCKS = {"backup": Path("/var/backups/maildivvy/.lock"), "upgrade": Path("/run/maildivvy-install.lock")}
+# ⛔ ANY SENDER CAN PUT A LETTER AMONG THE NEWEST, so no letter alone decides the search
+# reading: of each archive the newest letters and as many again and more from anywhere in it,
+# in turn; and an archive's index is broken only when no letter asked for proves it.
+SEARCH_NEWEST, SEARCH_ANYWHERE = 5, 10
+SEARCH_CANDIDATES = 60   # letters read in all, over every archive
+SEARCH_ASKED = 6         # letters of one archive its index is asked for, two searches each
+SEARCH_ASKING = 60       # seconds: no further letter is asked for after them
+# What one letter may take: a parse takes many times the letter's size, and hours of
+# processor time for one made to
+LETTER_BYTES, LETTER_MEMORY, LETTER_SECONDS = 512 * 1024, 128 * 1024 * 1024, 2
 # A word as Dovecot's index holds it (`20-fts.conf`: the generic tokenizer's `simple`
-# algorithm): every ASCII character but a letter, a digit, `_` and `'` ends a word, so one
-# touching any of those, or a character beyond ASCII, is part of a longer one. A word here
-# stands between spaces or plain punctuation, a full stop only at a sentence's end. Six
-# letters or more is also longer than any of Dovecot's English stopwords, which a search
-# drops from its query.
-WORD = re.compile(r"(?<![^\s,;:!?()\[\]\"<>])[a-z]{6,24}(?=[\s,;:!?()\[\]\"<>]|\.(?:\s|$)|$)",
-                  re.ASCII | re.IGNORECASE)
+# algorithm): white space and most punctuation end a word, while a digit, `_`, `'` and any
+# other character beyond ASCII are part of it. A word here is letters alone and stands
+# between spaces or plain punctuation, a full stop only at a sentence's end. Six letters or
+# more is also longer than any of Dovecot's English stopwords, which a search drops from
+# its query.
+WORD = re.compile(r"(?<![^\s,;:!?()\[\]\"<>])[^\W\d_]{6,24}(?=[\s,;:!?()\[\]\"<>]|\.(?:\s|$)|$)")
+TOKEN_BYTES = 30   # the tokenizer cuts a longer word (`language_tokenizer_generic_token_maxlen`)
 
 
 # --- the client: maildivvy-health asking ---------------------------------------------------
@@ -128,32 +143,6 @@ def ask(name, readings, path=None, timeout=None, given=None):
 
 
 # --- the helper: one connection, one answer -----------------------------------------------------
-
-
-class Overran(BaseException):
-    """A reading past its deadline. Not an Exception: a reading's own `except Exception`
-    must not take it for one of its errors and go on."""
-
-
-@contextlib.contextmanager
-def deadline(seconds):
-    """Raise Overran in the reading once `seconds` have passed. A child it runs through
-    `subprocess.run` is killed as the exception passes. Only the main thread receives
-    signals: elsewhere (a test serving from a thread) the reading is not bounded."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-
-    def overran(*_):
-        raise Overran()
-
-    previous = signal.signal(signal.SIGALRM, overran)
-    signal.setitimer(signal.ITIMER_REAL, max(seconds, 0.001))
-    try:
-        yield
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
 
 
 def serve(name, readers, stdin=None, stdout=None):
@@ -203,9 +192,25 @@ def run(argv, timeout=120):
 # --- store readings, as vmail -------------------------------------------------------------------
 
 
-def pipeline_connection():
+# ⛔ A READING'S DEADLINE REACHES THE QUERY IT WAITS ON. The driver comes back to Python only
+# with the server's answer, so the deadline's signal waited with it, and a query behind a
+# restore's or a migration's lock held the reading to its unit's own bound. The store helper
+# waits for the server in Python, where the signal is raised (`wait_in_python`); and the
+# server gives up a lock after LOCK_WAIT and a statement after the reading's own bound, so
+# none is left running for a reader that has gone.
+TIMEOUTS = {"lock_timeout": "10s"}
+
+
+def wait_in_python():
+    """⚠️ It is the whole process's, and the driver has no COPY then: for the helper, which
+    is a process of its own for one answer."""
+    from psycopg2 import extensions, extras
+    extensions.set_wait_callback(extras.wait_select)
+
+
+def pipeline_connection(bound=DEADLINE):
     from maildivvy.lib import db
-    conn = db.connect("pipeline")
+    conn = db.connect("pipeline", settings={**TIMEOUTS, "statement_timeout": f"{bound}s"})
     conn.set_session(readonly=True, autocommit=True)
     return conn
 
@@ -277,8 +282,9 @@ def confirm(conn, label, findings):
 def read_ledger_pass(root=None):
     """The daily pass, per domain: the ledger's own check over every name, the
     delivery rows it held the store to, the archive's messages by how many names
-    they have, and those at or below the pass's cursors that no row
-    holds, from the one listing of the archive the check takes.
+    they have and how many a mailbox holds as a file of its own, and
+    those at or below the pass's cursors that no row holds, from the one
+    listing of the archive the check takes.
 
     A domain whose names with no row a linking request may still be committing is read
     again until it ends or CONFIRM_WAIT is spent; then its reading says `linking` and
@@ -287,7 +293,7 @@ def read_ledger_pass(root=None):
     from maildivvy.lib import store
 
     root = root or store.STORE_ROOT
-    conn = pipeline_connection()
+    conn = pipeline_connection(DEADLINES["ledger_pass"])
     domains, pending = {}, {}
     try:
         with conn.cursor() as cur:
@@ -309,16 +315,18 @@ def read_ledger_pass(root=None):
             listing = ledger.archive_listing(label, root)   # ⛔ after the rows, never before
             inodes = ledger.archive_inodes(label, bases, root, listing=listing)
             under = ledger.under_cursor(label, listing, bases, cursors)
-            del listing, bases   # the archive's size each: what is held from here is its inodes
-            findings = []
+            archived = {base for files in listing.values() for base in files if base in bases}
+            del listing, bases   # the archive's size each: held from here, its inodes and names
+            findings, copied = [], set()
             for mailbox_id, account in mailboxes:
                 # this mailbox's rows, read before its names as the domain's were
                 with conn.cursor() as cur:
                     cur.execute(ROWS_OF_MAILBOX, (mailbox_id,))
                     held = {message_id for (message_id,) in cur}
                 findings += ledger.unaccounted_in(inodes, mailbox_id, account, held.__contains__,
-                                                  label, root)
+                                                  label, root, archived, copied)
                 del held
+            del archived
             several = one = 0
             for folder in ledger.FOLDERS:
                 box = store.maildir(store.archive_home(label, root), folder)
@@ -340,6 +348,7 @@ def read_ledger_pass(root=None):
             domains[label] = {"deliveries": deliveries, "mailboxes": len(mailboxes),
                               "findings": [f.public() for f in findings],   # no path
                               "several_names": several, "one_name": one,
+                              "copied": len(copied),
                               "under_cursor": under.read,
                               "unrecorded": [u._asdict() for u in under.unrecorded],
                               "renumbered": under.renumbered}
@@ -401,8 +410,8 @@ class HtmlText(HTMLParser):
 
 
 def search_word(message):
-    """A word of the message's text and an inner part of it no word of the message begins
-    with, or None.
+    """A word of the message's text, as written there, and an inner part of it no word of
+    the message begins with, or None.
 
     ⛔ THE WORD IS ONE THE INDEX HOLDS. Dovecot indexes a letter's text decoded: its parts
     out of base64 and quoted-printable, in their charsets, an HTML part as text. A word of
@@ -411,20 +420,26 @@ def search_word(message):
     newest letter was HTML. So the word comes from the inline text/plain and text/html
     parts as decoded, and a letter with a text part Python cannot decode is skipped.
 
-    The part must not begin any word of the letter, decoded or raw: the index answers a
+    ⛔ AND ONE THE INDEX FOLDS AS THE SEARCH DOES. It is asked for as the letter writes it,
+    so Dovecot folds its case both times; a word with a letter that decomposes (`й`, `é`) is
+    passed over. doveadm hands back a byte that is no UTF-8 as U+FFFD, so in a letter with
+    one, written in another charset with no transfer encoding, only an ASCII word is as sent.
+
+    The part must not begin any word of the letter's headers or text: the index answers a
     search by prefix, and with the word's stem as well, so the part's first three letters
-    begin none of them.
+    begin none of them. What only the raw letter holds, an attachment in base64, is in no
+    index.
     """
     parsed = email.message_from_bytes(message.encode("utf-8", "surrogateescape"),
                                       policy=email.policy.default)
-    texts, held = [], [message]
+    whole = "\ufffd" not in message
+    texts, held = [], []
     for part in parsed.walk():
+        held += [f"{name}: {value}" for name, value in part.raw_items()]
+        held += [part.preamble or "", part.epilogue or ""]
         if part.get_content_maintype() != "text":
             continue
-        try:
-            content = part.get_content()
-        except (LookupError, UnicodeError, ValueError):
-            return None
+        content = part.get_content()
         held.append(content)
         if part.get_content_disposition() == "attachment":
             continue
@@ -435,46 +450,122 @@ def search_word(message):
             html.feed(content)
             html.close()
             texts.append(" ".join(html.chunks))
-    starts = {token[:3] for token in re.findall(r"[a-z0-9]{3,}", " ".join(held).lower())}
-    for word in sorted({m.group().lower() for text in texts for m in WORD.finditer(text)}):
+    starts = {token[:3] for token in re.findall(r"[^\W_]{3,}", " ".join(held).lower())}
+    for word in sorted({m.group() for text in texts for m in WORD.finditer(text)}):
+        if not (word.isalpha() and (word.isascii() or whole) and len(word.encode()) <= TOKEN_BYTES
+                and unicodedata.normalize("NFD", word) == word):
+            continue
         part = word[1:-1]
-        if part[:3] not in starts:
+        if part.lower()[:3] not in starts:
             return word, part
     return None
 
 
-def read_search():
-    """A word a message holds found by the index, and a part of it not."""
-    from maildivvy.lib import doveadm, store
+def letter_word(message):
+    """`search_word` of one letter, or None for a letter that gives none whatever it is made
+    of: the reading is not a letter's to stop, nor its sender's."""
+    try:
+        with deadline(LETTER_SECONDS, OWN_WORK), memory(LETTER_MEMORY):
+            return search_word(message)
+    except (Overran, Exception):  # noqa: BLE001 - what a stranger's letter raises is any of them
+        return None
 
+
+def search_archives():
+    """`(domain's label, its archive's INBOX as far as the pass has read it)`, the archive
+    with the highest UID first."""
     conn = pipeline_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT d.label, m.archive_uid FROM message m JOIN domain d ON d.id = m.domain_id"
-                        " WHERE m.state = 'delivered' AND m.archive_uid IS NOT NULL"
-                        " ORDER BY m.id DESC LIMIT %s", (SEARCH_CANDIDATES,))
-            candidates = cur.fetchall()
+            cur.execute("SELECT d.label, c.last_uid FROM pass_cursor c JOIN domain d ON d.id = c.domain_id"
+                        " WHERE c.mailbox = 'INBOX' AND c.last_uid > 0 ORDER BY c.last_uid DESC, d.label")
+            return [(label, int(last)) for label, last in cur.fetchall()]
     finally:
         conn.close()
-    for label, uid in candidates:
+
+
+def search_letters(login, last):
+    """The UIDs an archive's index is tried on, with each one's size: the newest and those
+    from anywhere below them, in turn."""
+    from maildivvy.lib import doveadm
+
+    older = range(1, max(1, last - SEARCH_NEWEST + 1))
+    picked = random.sample(older, min(SEARCH_ANYWHERE, len(older)))
+    newest = range(last, len(older), -1)
+    uids = [uid for pair in itertools.zip_longest(newest, picked) for uid in pair if uid is not None]
+    # ⛔ never `size.physical`, which has the archive's whole uidlist written again (`pass_.LISTING`)
+    records = doveadm.fetch(login, "INBOX", ["uid", "size.virtual"], "uid", ",".join(map(str, sorted(uids))))
+    sizes = {int(record["uid"]): int(record["size.virtual"]) for record in records}
+    return [(uid, sizes[uid]) for uid in uids if uid in sizes]
+
+
+def search_answers(login, uid, word, part):
+    """Whether the archive's search finds a letter by its word, and by the word's part."""
+    from maildivvy.lib import doveadm
+
+    def found(text):
+        return any(int(r.get("uid", 0)) == uid
+                   for r in doveadm.run(("search",), login, "mailbox", "INBOX", "body", text))
+    try:
+        return {"whole": found(word), "part": found(part)}
+    except doveadm.DoveadmError as err:
+        return {"error": str(err)}
+
+
+def proved(answer):
+    return bool(answer.get("whole")) and not answer.get("part")
+
+
+def read_search():
+    """A word a message holds found by the index, and a part of it not: of the
+    first archive with a letter to ask for, the first that proves its index, or else the last
+    one asked for. `read`: the letters read for a word, over every archive."""
+    from maildivvy.lib import doveadm, store, textindex
+
+    read, unopened, off = 0, None, 0
+    taken = set(textindex.blocked(store.INDEX_ROOT))
+    for label, last in search_archives():
+        if store.INDEX_ROOT / "idx" / label / store.ARCHIVE / ".INBOX" / textindex.NAME in taken:
+            off += 1   # the guard's directory answers it, and `search room` names it
+            continue
         login = f"{store.ARCHIVE}@{label}"
         try:
-            records = doveadm.fetch(login, "INBOX", ["text"], "uid", str(int(uid)))
-        except doveadm.DoveadmError:
-            continue   # a message the archive no longer holds: the next candidate
-        chosen = search_word(records[0].get("text", "")) if records else None
-        if chosen is None:
-            continue
-        word, part = chosen
-        try:
-            whole = doveadm.run(("search",), login, "mailbox", "INBOX", "body", word)
-            partial = doveadm.run(("search",), login, "mailbox", "INBOX", "body", part)
+            letters = search_letters(login, last)
         except doveadm.DoveadmError as err:
-            return {"domain": label, "uid": int(uid), "error": str(err)}
-        return {"domain": label, "uid": int(uid),
-                "whole": any(int(r.get("uid", 0)) == int(uid) for r in whole),
-                "part": any(int(r.get("uid", 0)) == int(uid) for r in partial)}
-    return {"domain": None}
+            unopened = err   # the next one, unless no other says anything either
+            continue
+        asked, answer, began = 0, None, None
+        for uid, size in letters:
+            if read >= SEARCH_CANDIDATES or asked >= SEARCH_ASKED or (
+                    began is not None and time.monotonic() - began > SEARCH_ASKING):
+                break
+            read += 1
+            if size > LETTER_BYTES:
+                continue
+            try:
+                records = doveadm.fetch(login, "INBOX", ["text"], "uid", str(uid))
+            except doveadm.DoveadmError:
+                continue   # a message the archive no longer holds: the next one
+            chosen = letter_word(records[0].get("text", "")) if records else None
+            if chosen is None:
+                continue
+            began = time.monotonic() if began is None else began
+            asked += 1
+            answer = {"domain": label, "uid": uid, **search_answers(login, uid, *chosen)}
+            if proved(answer):
+                break
+        if answer is not None:
+            return {**answer, "asked": asked}
+    if unopened is not None and not read:
+        raise unopened
+    return {"domain": None, "read": read, **({"off": off} if off else {})}
+
+
+def read_blocked():
+    """The folders whose search is off: the guard removed their index to keep room for mail."""
+    from maildivvy.lib import store, textindex
+
+    return [str(path) for path in textindex.blocked(store.INDEX_ROOT)]
 
 
 def window_mark(given):
@@ -608,7 +699,7 @@ def read_directories():
 
 STORE_READERS = {"ledger": read_ledger, "ledger_pass": read_ledger_pass,
                  "fetch_state": read_fetch_state, "search": read_search,
-                 "directories": read_directories}
+                 "directories": read_directories, "blocked": read_blocked}
 # The readings that take an argument (`given`).
 TAKES = {"ledger"}
 
@@ -716,15 +807,24 @@ def read_fail2ban():
 
 
 def read_queue():
-    """The outbound queue as `postqueue -j` lists it, one JSON line per message."""
+    """The outbound queue as `postqueue -j` lists it, one JSON line per message, a relay's
+    refusal quoted in it."""
     done = run(["postqueue", "-j"], timeout=60)
     if done.returncode != 0:
         raise RuntimeError(f"postqueue -j exited {done.returncode}: {done.stderr.strip()[:200]}")
-    return {"lines": [line for line in done.stdout.splitlines() if line.strip()]}
+    return {"lines": [line for line in probe.lines(done.stdout) if line.strip()]}
+
+
+def read_pause_locks():
+    """Whether a backup or a restore runs, and whether an installer does, a step left by a
+    killed one included: each holds its lock to its end, and the kernel drops a killed one's.
+    The locks are read and never asked for: each is taken without waiting (`flocks.holders`)."""
+    return {holder: bool(flocks.holders(lock)) for holder, lock in LOCKS.items()}
 
 
 SYSTEM_READERS = {"milter": read_milter, "containers": read_containers, "rspamd": read_rspamd,
-                  "firewall": read_firewall, "fail2ban": read_fail2ban, "queue": read_queue}
+                  "firewall": read_firewall, "fail2ban": read_fail2ban, "queue": read_queue,
+                  "pause_locks": read_pause_locks}
 READERS = {"store": STORE_READERS, "system": SYSTEM_READERS}
 
 
@@ -733,4 +833,6 @@ def main(argv=None):
     if len(argv) != 1 or argv[0] not in READERS:
         sys.stderr.write(f"usage: maildivvy-health-helper {{{'|'.join(READERS)}}}\n")
         return 64
+    if argv[0] == "store":
+        wait_in_python()
     return serve(argv[0], READERS[argv[0]])

@@ -28,18 +28,42 @@ cannot hand back the bytes it was given, everything it writes afterwards is its
 rendering of the message rather than the message. Everything that could refuse is asked
 before anything is written, so no half-marked message is ever produced, and each of the
 nine declines is named in the mark-detail header with the bytes exactly as they arrived.
+A leaf whose base64 does not decode whole (malformed, or a mailing list's footer appended
+to it) is a defect like the parse's own: the library hands back the undecoded text, and
+under the notice a reader saw that in the message's place.
+
+⛔ THE LIBRARY'S PARSE IS BOUNDED (`PARSE_BOUND`). Its header parser is quadratic: one
+`Content-Type` of 30,000 semicolons took 24 s and ten times as many take the better part
+of an hour, in which the fetch kills the filter and asks for the same message again at
+every run after. A message it has not read in time is one it could not parse.
+
+⛔ AND SO IS ITS MEMORY (`PARSE_MEMORY`). A parse takes 8 to 12 times an ordinary
+message, 36 times one of empty lines and 372 times one of parts of one letter, so no size
+of the message bounds it: 2 MiB of such parts took 744 MiB. A message it cannot read in the
+memory allowed is one it could not parse either.
 """
 
 import base64
 import codecs
 import email
+import email.errors
 import email.policy
+import io
 import math
 import quopri
+import re
 
 from maildivvy.deliver import report
+from maildivvy.lib import bound
 # The fields the pass reads back are named once, in the module it reads them through.
-from maildivvy.lib.headers import NONE, REASON_HEADER, SPAM_MARK_HEADER, SPAM_SCORE_HEADER, WITHHELD_HEADER
+from maildivvy.lib.headers import (
+    NONE,
+    REASON_HEADER,
+    SPAM_MARK_HEADER,
+    SPAM_SCORE_HEADER,
+    WITHHELD_HEADER,
+    name_of,
+)
 
 SCAN_HEADER = "X-Maildivvy-Scan"
 SCAN_DETAIL_HEADER = "X-Maildivvy-Scan-Detail"
@@ -62,6 +86,18 @@ PROTECTED_TYPES = ("multipart/signed", "multipart/encrypted", "application/pkcs7
 # The transfer encodings this program knows how to put bytes back into.
 KNOWN_ENCODINGS = ("", "7bit", "8bit", "binary", "base64", "quoted-printable")
 
+# The one defect decoding a leaf finds that loses none of it: base64 without its padding
+WHOLE_ALL_THE_SAME = email.errors.InvalidBase64PaddingDefect
+
+# Seconds of processor time the library may spend on one message (`mark_body`, and the
+# filter's reading of a withheld one for its report).
+PARSE_BOUND = 30
+
+# Bytes of memory it may take for it, above what the process holds already: enough for an
+# ordinary message of 25 MiB (10 times its size, measured 2026-12-23), and a sixth of what
+# a 4 GiB machine has left beside ClamAV.
+PARSE_MEMORY = 256 * 1024 * 1024
+
 PARSE_FAILED = "parse-failed"
 ROUND_TRIP_UNEQUAL = "round-trip-unequal"
 DEFECTS = "defects"
@@ -71,6 +107,9 @@ UNKNOWN_CHARSET = "unknown-charset"
 NOT_ENCODABLE = "notice-not-encodable"
 NO_TEXT_LEAF = "no-text-leaf"
 SERIALISE_FAILED = "serialise-failed"
+
+# The first blank line: the two line ends around it, or the one the message begins with
+HEADER_END = re.compile(rb"\r?\n\r?\n|\A\r?\n")
 
 # A charset name is at most 40 characters (the IANA registry); a longer one is the
 # sender's text, and the detail is a header line of ours, so it is not copied in.
@@ -115,7 +154,7 @@ def insert_headers(raw, headers):
     block does not lean on that: such a message gets one more header, read by nothing,
     for its first line to continue. Its bytes are kept as they came.
     """
-    eol = line_ending(split_header_block(raw)[0]).decode("ascii")
+    eol = line_ending(raw).decode("ascii")
     if raw[:1] in (b" ", b"\t"):
         headers = [*headers, (LEADING_FOLD_HEADER, "the message's first line continues this")]
     block = "".join(f"{name}: {report.one_line(value)}{eol}" for name, value in headers)
@@ -128,18 +167,20 @@ def split_header_block(raw):
     ⛔ The separator is whichever blank line comes first, not whichever spelling this
     program prefers. A message with `\\n` endings holds no `\\r\\n\\r\\n` anywhere, and
     looking only for the CRLF form would hand the whole message back as a header block
-    and put the Subject surgery inside somebody's body.
+    and put the Subject surgery inside somebody's body. The two line ends
+    around it may differ, and a message may begin with it: it then has no header at all.
     """
-    found = [(raw.find(sep), sep) for sep in (b"\r\n\r\n", b"\n\n")]
-    found = [(pos, sep) for pos, sep in found if pos != -1]
+    found = HEADER_END.search(raw)
     if not found:
         return raw, b"", b""
-    pos, sep = min(found)
-    return raw[:pos], sep, raw[pos + len(sep):]
+    return raw[:found.start()], found.group(), raw[found.end():]
 
 
-def line_ending(header_block):
-    return b"\r\n" if b"\r\n" in header_block else b"\n"
+def line_ending(raw):
+    """The message's own line end: a CR LF anywhere in its headers or around the blank line
+    after them, which are all there is of it in a message of one header or none."""
+    head, sep, _ = split_header_block(raw)
+    return b"\r\n" if b"\r\n" in head + sep else b"\n"
 
 
 # --- the spam decision ----------------------------------------------------------------------------
@@ -161,23 +202,31 @@ def is_spam(score, threshold):
 
 
 def mark_subject(raw, prefix):
-    """Splice `prefix` into the first Subject of the header block, textually."""
-    head, sep, rest = split_header_block(raw)
-    eol = line_ending(head)
-    out, done = [], False
-    for line in head.splitlines(keepends=True):
-        if not done and line[:8].lower() == b"subject:":
-            value = line[8:]
-            line = (b"Subject: " + prefix + value[1:] if value.startswith(b" ")
-                    else b"Subject:" + prefix + value)
-            done = True
-        out.append(line)
-    if not done:
+    """Splice `prefix` into the first Subject of the header block, textually.
+
+    ⛔ The header's lines are never kept: joining a list of them takes 136 bytes a
+    line, 68 times a header of lines of one letter."""
+    head, sep = split_header_block(raw)[:2]
+    at, taken = 0, 0
+    for line in io.BytesIO(head):  # ⛔ a line ends at its LF, never at a bare CR (`name_of`)
+        if name_of(line) == b"subject":
+            value = line.partition(b":")[2]
+            new = (b"Subject: " + prefix + value[1:] if value.startswith(b" ")
+                   else b"Subject:" + prefix + value)
+            taken = len(line)
+            break
+        at += len(line)
+    else:
         # No Subject at all: the message gains one rather than the mark being dropped,
         # because the prefix is the half of the mark a reader sees first.
+        # Never after a blank line of our own making, where it would be the body's.
         new = b"Subject: " + prefix.rstrip()
-        out = [*out, eol + new] if out else [new]
-    return b"".join(out) + sep + rest
+        if head and not head.endswith(b"\n"):
+            new = line_ending(raw) + new
+        elif head or sep:
+            new += line_ending(raw)
+    whole = memoryview(raw)
+    return b"".join((whole[:at], new, whole[at + taken:]))
 
 
 # --- the body notice ------------------------------------------------------------------------------
@@ -185,7 +234,7 @@ def mark_subject(raw, prefix):
 
 def mark_spam(raw, score, threshold):
     """Both marks. Returns (bytes, detail); `detail` names the notice's decline, or None."""
-    eol = line_ending(split_header_block(raw)[0]).decode("ascii")
+    eol = line_ending(raw).decode("ascii")
     marked = mark_subject(raw, report.SPAM_SUBJECT_PREFIX.encode("ascii"))
     notice = report.spam_notice(score, threshold).replace("\n", eol)
     notice_html = report.spam_notice(score, threshold, html=True).replace("\n", eol)
@@ -199,12 +248,20 @@ def mark_body(raw, notice_text, notice_html):
     every decline the bytes come back exactly as they arrived and the Subject mark,
     written before this ran, stands alone.
     """
-    head, _, _ = split_header_block(raw)
+    try:
+        with bound.deadline(PARSE_BOUND, bound.OWN_WORK), bound.memory(PARSE_MEMORY):
+            return noticed(raw, notice_text, notice_html)
+    except bound.Overran as err:
+        return raw, f"{PARSE_FAILED}: {err}"
+
+
+def noticed(raw, notice_text, notice_html):
+    """`mark_body`'s work, which its bound may end at any point: nothing of it is kept then."""
     # ⚠️ `refold_source="none"` is not decoration: under the default the library re-folds
     # every header line over 78 characters and re-encodes its encoded words, which is a
     # rewrite of lines this program has no business touching - and on real mail, where a
     # DKIM-Signature or a Received line is always over 78, that is the usual case.
-    policy = email.policy.default.clone(linesep=line_ending(head).decode("ascii"),
+    policy = email.policy.default.clone(linesep=line_ending(raw).decode("ascii"),
                                         refold_source="none")
 
     # ⛔ The round trip runs before any write.
@@ -244,15 +301,18 @@ def mark_body(raw, notice_text, notice_html):
             return raw, f"{UNKNOWN_CHARSET}: {charset}"
         except (UnicodeEncodeError, ValueError):
             return raw, f"{NOT_ENCODABLE}: {charset}"
-        leaves.append((part, encoding, encoded))
+        body = part.get_payload(decode=True) or b""
+        if not all(isinstance(defect, WHOLE_ALL_THE_SAME) for defect in part.defects):
+            return raw, DEFECTS
+        leaves.append((part, encoding, encoded + body))
 
     if not leaves:
         # ⛔ A decline says so rather than claiming success: silence here is
         # indistinguishable from a notice nobody can see.
         return raw, NO_TEXT_LEAF
 
-    for part, encoding, encoded in leaves:
-        set_payload(part, encoded + (part.get_payload(decode=True) or b""), encoding)
+    for part, encoding, data in leaves:
+        set_payload(part, data, encoding)
     try:
         return message.as_bytes(), None
     except Exception as err:  # noqa: BLE001 - any write fault at all

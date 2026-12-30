@@ -6,12 +6,15 @@ failure's message and the recap.
 """
 
 import contextlib
+import ctypes
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from maildivvy.installer import settings
@@ -21,6 +24,10 @@ LOG_DIR = Path("/var/log/maildivvy")
 RUN_DIR = Path("/run")   # a tmpfs: the secrets file never reaches a disk
 # what the run keeps of the installer's environment (kept_environment), with LC_*
 KEPT = ("PATH", "HOME", "LANG", "LANGUAGE", "TERM", "TZ")
+# Seconds a run told to stop gives what its step still runs to end by itself: a package being
+# set up, which dpkg does in a session no signal reaches, and which killed there would
+# leave every later apt-get refusing until `dpkg --configure -a`
+STOP_WAIT = 120
 PROXIES = ("http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
 
 TASK = re.compile(r"^(?:TASK|RUNNING HANDLER) \[(?:(?P<role>[^\]:]+) : )?(?P<name>.*)\] \**$")
@@ -36,15 +43,17 @@ def site_steps(text):
     """[(role, "N: title")] for each step of site.yml, in its order."""
     import yaml   # python3-yaml comes with ansible-core, installed after the checks
 
-    play = yaml.safe_load(text)[0]
-    return [(task["ansible.builtin.import_role"]["name"], task["name"]) for task in play["tasks"]]
+    [steps] = yaml.safe_load(text)[0]["tasks"]
+    return [(task["ansible.builtin.import_role"]["name"], task["name"]) for task in steps["block"]
+            if "ansible.builtin.import_role" in task]
 
 
-def playbook_argv(root, values_path, preflight_only=False):
-    """site.yml on this machine with the run's values file; nothing secret in it."""
+def playbook_argv(root, values_path, tags=()):
+    """site.yml on this machine with the run's values file, or only its steps of `tags`;
+    nothing secret in it."""
     root = Path(root)
     return [ANSIBLE_PLAYBOOK, "-i", str(root / "ansible" / "local.yml"), "-e", f"@{values_path}",
-            *(["--tags", "preflight"] if preflight_only else []), str(root / "ansible" / "site.yml")]
+            *(["--tags", ",".join(tags)] if tags else []), str(root / "ansible" / "site.yml")]
 
 
 def kept_environment(base):
@@ -61,7 +70,8 @@ def environment(root, base):
 def run_values(values, secrets, insecure, *, paused=False, base=None):
     """What the play is given: the settings, the secrets, and the run's own values: that
     maildivvy-install runs it, the test certificate flag and the upgrade's pause when they
-    apply, and the proxies of this environment (sudo drops them before a module sees them)."""
+    apply (cli.run_install adds its stop to the runs made in it), and the proxies of this
+    environment (sudo drops them before a module sees them)."""
     proxies = {k: v for k, v in (base or {}).items() if k in PROXIES and v}
     return {**values, **secrets, settings.INSTALLER_RUN: True,
             **({settings.TEST_CERTIFICATE: True} if insecure else {}),
@@ -169,23 +179,74 @@ class Screen:
             self.block = None
 
 
-def run_playbook(argv, env, log, screen, started=None):
+def _running():
+    """{pid: its parent's} of every process below this one that has not ended."""
+    parents = {}
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        with contextlib.suppress(OSError):   # ended meanwhile
+            state, parent = stat.read_text(errors="replace").rpartition(")")[2].split()[:2]
+            if state not in "ZX":
+                parents[int(stat.parent.name)] = int(parent)
+    below, found = {os.getpid()}, {}
+    while more := {pid: parent for pid, parent in parents.items() if parent in below and pid not in found}:
+        found.update(more)
+        below.update(more)
+    return found
+
+
+def _end(others, say):
+    """End what the play still runs, and return once none of it does. `others` ran before it."""
+    def left():
+        return {pid: parent for pid, parent in _running().items() if pid not in others}
+
+    def tell(pids, signum):
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signum)
+
+    say(f"ending the step that runs now, at most {STOP_WAIT:g} s")
+    # ansible-playbook, which passes it on to its task; or that task's own worker, ansible-playbook gone
+    tell([pid for pid, parent in left().items() if parent == os.getpid()], signal.SIGTERM)
+    deadline = time.monotonic() + STOP_WAIT
+    while still := left():
+        if time.monotonic() > deadline:
+            tell(still, signal.SIGKILL)
+        time.sleep(0.1)
+
+
+def run_playbook(argv, env, log, screen, started=None, held=()):
     """Run the play; every line to `log`, each to `screen`; returns the exit code.
 
-    `started` is called once the play has begun, when ansible has read its extra vars.
-    """
-    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, text=True, env=env, bufsize=1)
-    for raw in process.stdout:
-        log.write(raw)
-        log.flush()
-        line = raw.rstrip("\n")
-        if started and line.startswith("PLAY ["):
-            started()
-            started = None
-        screen.feed(line)
-    screen.close()
-    return process.wait()
+    `started` is called once the play has begun, when ansible has read its extra vars. The
+    file descriptors `held` stay open for as long as the play runs, whatever becomes of
+    this process.
+
+    ⛔ NOTHING OF THE PLAY OUTLIVES THIS CALL. Told to stop, or with ansible-playbook
+    killed, it returns only once the step's processes have ended: what called it then
+    starts collection and mail again, and a step still running would work under them.
+    ansible gives every task a session of its own, so neither a signal to its process
+    group nor a hangup reaches one; as a subreaper this process is given every orphan
+    below it and can wait for them all. The play has a session of its own as well, so a
+    Ctrl-C or a hangup reaches the installer alone, and ends the play in this one way."""
+    ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)   # PR_SET_CHILD_SUBREAPER
+    others, process = _running(), None
+    try:
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True, env=env, bufsize=1,
+                                   start_new_session=True, pass_fds=held)
+        for raw in process.stdout:
+            log.write(raw)
+            log.flush()
+            line = raw.rstrip("\n")
+            if started and line.startswith("PLAY ["):
+                started()
+                started = None
+            screen.feed(line)
+        screen.close()
+        return process.wait()
+    finally:
+        if process is None or process.returncode is None or process.returncode < 0:
+            _end(others, screen.write)
 
 
 def remaining(values, log_path):

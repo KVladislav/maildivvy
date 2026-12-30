@@ -26,7 +26,7 @@ import pytest
 import imap
 import pop3
 import smtp
-from stubserver import make_certificate, read_log, write_control
+from stubserver import make_certificate, read_log, settled_length, write_control
 
 STUBS = Path(__file__).resolve().parents[1] / "stubs"
 DISTRIBUTION_PYTHON = "/usr/bin/python3"
@@ -169,6 +169,15 @@ def test_pop3_list_size_is_the_octets_sent(provider, certificate):
     assert sizes == {"1": str(len(b"Subject: one\r\n\r\nfirst\r\n")),
                      "2": str(len(b"Subject: two\r\n\r\n.leading dot\r\nsecond\r\n")),
                      "3": str(len(b"Subject: three\r\n\r\nthird\r\n"))}
+    client.quit()
+
+
+def test_pop3_list_says_the_size_a_test_scripts_and_retr_sends_the_message_as_it_is(provider, certificate):
+    rescript(provider, sizes={"m2": 60_000_000})
+    client = logged_in(provider, certificate)
+    assert [line.split()[1] for line in client.list()[1]][1] == b"60000000"
+    assert client.list(2).split()[-1] == b"60000000"
+    assert client.retr(2)[2] < 100
     client.quit()
 
 
@@ -613,6 +622,22 @@ def test_smtp_records_auth_envelope_and_data(relay, certificate):
     recorded = [r["command"] for r in read_log(relay.log_path) if "command" in r]
     assert recorded[:3] == ["EHLO", "STARTTLS", "EHLO"]
     assert {"AUTH", "MAIL", "RCPT", "DATA", "QUIT"} <= set(recorded)
+
+
+def test_smtp_records_the_server_name_the_client_asked_for(relay, certificate):
+    context = client_context(certificate)
+    context.check_hostname = False
+    for implicit in (False, True):
+        write_control(relay.control_file, accounts=ACCOUNTS, implicit_tls=implicit)
+        for name in ("relay.test", None):
+            sock = socket.create_connection(("127.0.0.1", relay.port), timeout=5)
+            if not implicit:
+                sock.recv(1024)
+                sock.sendall(b"STARTTLS\r\n")
+                sock.recv(1024)
+            context.wrap_socket(sock, server_hostname=name).close()
+    assert settled_length(relay.log_path)
+    assert [r["sni"] for r in events(relay, "tls")] == ["relay.test", None] * 2
 
 
 def test_smtp_auth_login_names_the_account_that_sent(relay, certificate):

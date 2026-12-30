@@ -10,25 +10,28 @@ rewrites the file on its next run and a disagreement is a message delivered twic
 and 1.4.21 wrote the identifier alone, and a POP3 identifier may itself hold spaces
 (`pop3.c:1059-1063`). `split()[0]` reads `has` out of `has a space 1757000000`, and the
 runner then believes a message it has already seen is new. `uidls.c:313` splits with
-`strrchr`, and this is that rule.
+`strrchr`, and this is that rule. ⛔ And a line ends at `\\n` alone, as `fgets` reads it:
+`splitlines` also ends one at a form feed, a NEL and seven more characters an identifier
+may hold, and wrote it back as two.
 
 ⛔ A FILE WITH NO HEADER LINE IS VALID: mpop that has retrieved nothing
 writes the comment block and nothing else, which is exactly the mailbox stopped on its
 very first message. The header is then written from the host and login the runner
 rendered, never guessed. A missing file is an error.
 
-⛔ THE FILE HOLDS ONE LIST PER HOST AND LOGIN (`0101`). mpop picks the list whose header
+⛔ THE FILE HOLDS ONE LIST PER HOST AND LOGIN. mpop picks the list whose header
 names the host and login it was given, starts an empty one when none does, and writes
 every list that is not empty back (`mpop.c:868-875`, `uidls.c:430-450`): after a new host
 or login the old list stays in the file for good. A skip goes into the list of the host
 and login the runner rendered, and every other list is written back as it was. A new
 server for the same mailbox carries the old list to the new host and login (`carry`), on
 the person's word alone: a different mailbox whose identifiers happened to match would
-have those messages never delivered.
+have those messages never delivered. One to collect anew at a host and login it had
+before loses the list it left there (`drop`), which mpop would skip those messages by.
 
-⛔ ONLY THE UIDL BLOCK OF A LISTING IS READ. LIST's answer has the same
-`<-- n value` shape and comes first, so grepping the whole conversation mixes sizes in
-with identifiers.
+⛔ EACH BLOCK OF A LISTING IS READ BY ITS OWN COMMAND. LIST's answer has the
+same `<-- n value` shape as UIDL's and comes first, so grepping the whole conversation mixes
+sizes in with identifiers.
 """
 
 import contextlib
@@ -37,10 +40,20 @@ import re
 import time
 from pathlib import Path
 
-LISTING_LINE = re.compile(r"^<-- (\d+) (\S.*)$")
+from maildivvy.lib.files import replace_whole
+
+# The file's bytes as text and back, whatever charset a provider's identifiers are in
+AS_TEXT = {"encoding": "utf-8", "errors": "surrogateescape"}
+# More than one space before the identifier is a server's own, and mpop takes none of them
+# into its file (1.4.23, measured): a line read with one alone held no identifier.
+LISTING_LINE = re.compile(r"^<-- (\d+) +(\S.*)$")
 UIDL_COMMAND = "--> UIDL"
+LIST_COMMAND = "--> LIST"
 END_OF_BLOCK = "<-- ."
 NEVER = float("inf")   # no first sighting written: as late as any
+# The most identifiers put back into one list (`put_back`), the latest first: a mailbox kept
+# at the provider has no window that would end them. 100,000 are about 6 MB.
+KEPT_MOST = 100_000
 
 
 class StateError(Exception):
@@ -57,20 +70,11 @@ def identifier_of(line):
     return identifier if space else line
 
 
-def known_identifiers(path):
-    """Every identifier the file holds: neither a comment nor the header."""
-    path = Path(path)
-    if not path.exists():
-        return set()
-    return {identifier_of(line) for line in path.read_text().splitlines()
-            if line and not line.startswith("#") and not line.startswith(" ")}
-
-
-def parse_listing(text):
+def parse_listing(text, command=UIDL_COMMAND):
     """The (number, identifier) pairs of the UIDL block, and nothing outside it."""
     pairs, inside = [], False
-    for line in text.splitlines():
-        if line.startswith(UIDL_COMMAND):
+    for line in text.split("\n"):
+        if line.startswith(command):
             pairs, inside = [], True
             continue
         if not inside:
@@ -84,10 +88,16 @@ def parse_listing(text):
     return pairs
 
 
+def parse_sizes(text):
+    """{number: bytes} of the LIST block, and nothing outside it."""
+    return {number: int(size) for number, size in parse_listing(text, LIST_COMMAND)
+            if size.isdecimal()}
+
+
 def choose_stuck(pairs, known, number):
     """(identifier, None) or (None, complaint): the message the mailbox is stuck on.
 
-    It is the first offered identifier the state file does not hold. When mpop named a
+    It is the first offered identifier not in `known`. When mpop named a
     message number, the identifier must sit at that number: a message deleted at the
     provider between the failing run and the listing shifts the numbering, and a healthy
     neighbour's identifier would be skipped instead.
@@ -125,7 +135,7 @@ def read_lists(path):
     """(comments, lists) of a state file: its comment block, then `[host, user, lines]`
     for each list in the file's order, `lines` its identifier lines as written."""
     comments, lists = [], []
-    for line in Path(path).read_text().splitlines():
+    for line in Path(path).read_bytes().decode(**AS_TEXT).split("\n"):
         if not line:
             continue
         if line.startswith(" "):
@@ -142,6 +152,25 @@ def read_lists(path):
     return comments, lists
 
 
+def known(state, host, user):
+    """The identifiers mpop holds as retrieved from this host and login; no file, none.
+
+    ⛔ Never another list's: a new server under which the mailbox is collected anew may
+    offer the identifiers of the old one, and a message known only there is still to be
+    collected. Counted as known, it is passed over for the next in the listing, a healthy
+    message, which the skip would then lose.
+    """
+    return {identifier_of(line) for line in lines_of(state, host, user)}
+
+
+def lines_of(state, host, user):
+    """The list of this host and login as its lines; no file or no such list, none."""
+    path = path_of(state)
+    if not path.exists():
+        return []
+    return [line for found in read_lists(path)[1] if found[:2] == [host, user] for line in found[2]]
+
+
 def write_lists(state, path, comments, lists):
     """The file again, each list not empty under its own header, its lines sorted by
     IDENTIFIER, which is how mpop's own qsort will rewrite them."""
@@ -150,7 +179,7 @@ def write_lists(state, path, comments, lists):
         if entries:
             lines.append(f" {len(entries)} {host} {user}")
             lines.extend(sorted(entries, key=identifier_of))
-    _replace(state, path, lines)
+    replace_whole(path, "\n".join(lines) + "\n", mode=0o600, **AS_TEXT)
 
 
 def first_seen(line):
@@ -169,10 +198,10 @@ def record_skip(state, identifier, host, user, now=None):
     put a value in mpop's state that is not a first-sighting time.
 
     It goes into the list of the host and login the runner rendered, which is the one
-    mpop reads, and a file with no such list gains one (`0101`).
+    mpop reads, and a file with no such list gains one.
 
     The write is atomic: a 0600 temporary file in the same directory, fsynced, then
-    renamed over the real one. Returns False when the list already held
+    renamed over the real one, and the rename fsynced with the directory. Returns False when the list already held
     the identifier.
     """
     path = path_of(state)
@@ -191,9 +220,42 @@ def record_skip(state, identifier, host, user, now=None):
     return True
 
 
+def put_back(state, before, host, user, window, now=None):
+    """Put back what mpop forgot in a run: the lines of `before`, the list as the run found
+    it, whose identifier the list no longer holds. Returns how many.
+
+    ⛔ MPOP KEEPS ONLY WHAT THE SESSION OFFERED. It writes its list anew from the
+    session's own, so one that offered an empty mailbox, or a part of it, left the rest
+    unknown, and the first whole session after it filed all of that again, for everybody.
+
+    One whose `window` in days has passed since its first sighting is not put back: mpop has
+    just deleted that message, and POP3 lets a provider give its identifier to another. A
+    `window` of None, a mailbox kept at the provider, ends none by age; `KEPT_MOST` bounds
+    both. A line with no time gets this moment, as mpop gives it.
+    """
+    now = int(time.time() if now is None else now)
+    held = known(state, host, user)
+    gone = [(seen, line) for seen, line in
+            ((first_seen(line), line) for line in before if identifier_of(line) not in held)
+            if seen is None or window is None or now - seen < window * 86400]
+    if not gone:
+        return 0
+    gone.sort(key=lambda each: NEVER if each[0] is None else each[0], reverse=True)
+    back = [line if seen is not None else f"{line} {now}" for seen, line in gone[:KEPT_MOST]]
+    path = path_of(state)
+    comments, lists = read_lists(path)
+    mine = next((found for found in lists if found[:2] == [host, user]), None)
+    if mine is None:
+        lists.append([host, user, back])
+    else:
+        mine[2].extend(back)
+    write_lists(state, path, comments, lists)
+    return len(back)
+
+
 def carry(state, before, after):
     """Move the list of `before`'s host and login to `after`'s, both `(host, user)`, and
-    return how many identifiers the list of `after` holds from it (`0101`).
+    return how many identifiers the list of `after` holds from it.
 
     An identifier both lists hold keeps its earlier first sighting, which is when mpop's
     deletion window started for it. Nothing to carry, a missing file included, is 0 and
@@ -222,16 +284,16 @@ def carry(state, before, after):
     return len(old[2])
 
 
-def _replace(state, path, lines):
-    temporary = Path(state) / f"uidls.tmp.{os.getpid()}"
-    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(handle, "w") as out:
-            out.write("\n".join(lines) + "\n")
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        with contextlib.suppress(FileNotFoundError):
-            temporary.unlink()
-        raise
+def drop(state, pair):
+    """Remove the list of `pair`, `(host, user)`, and return how many identifiers it held:
+    what mpop then collects there is everything offered. No such list, a missing
+    file included, is 0 and writes nothing."""
+    path = path_of(state)
+    if not path.exists():
+        return 0
+    comments, lists = read_lists(path)
+    kept = [found for found in lists if tuple(found[:2]) != tuple(pair)]
+    if len(kept) == len(lists):
+        return 0
+    write_lists(state, path, comments, kept)
+    return sum(len(found[2]) for found in lists if found not in kept)

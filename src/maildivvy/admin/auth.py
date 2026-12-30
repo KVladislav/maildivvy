@@ -14,7 +14,7 @@ reads one line of at most 256 bytes, so a password carrying a newline or longer 
 that could only be checked truncated - and a check that cannot be made whole is a
 refusal, never an acceptance.
 
-**The session is a row, not a stamped cookie**. The source's
+**The session is a row, not a stamped cookie**. The predecessor's
 signed, server-stateless cookie could not be revoked, so signing out only deleted the
 browser's copy. Here the cookie carries an opaque token and nothing else;
 the table keeps a hash of it, and sign-out removes the row, which makes every copy of
@@ -24,7 +24,9 @@ well, so a forged or edited value is refused before the database is asked anythi
 Every request re-reads the account behind an ordinary session, in the same statement
 that touches it, so blocking an administrator, revoking the flag or deleting the
 account ends their open sessions at the next request; a break-glass session is
-deliberately not re-read.
+deliberately not re-read. The schema removes the rows with the
+change (`account_change_ends_its_sessions`), so letting the person in again brings no old
+session back, nor a copied cookie.
 """
 
 import hashlib
@@ -67,6 +69,10 @@ REFUSAL = "That login and password were not accepted."
 SIGN_IN = "Please sign in."
 THROTTLED = ("Too many sign-in attempts for that login from here. Wait a few minutes and "
              "try again.")
+# ⛔ said for ANY login once an address has its fill of failing ones: an administrator's past
+# its limit is then refused with its right password too, and is not told so apart (`throttle`)
+CROWDED = (REFUSAL + " Many different logins have failed from here in the last minutes, and one "
+           "that failed several times is refused for a while even with the right password.")
 
 
 @dataclass(frozen=True)
@@ -183,6 +189,12 @@ def mac(secret, use, text):
     return hmac.new(secret, (use + text).encode(), hashlib.sha256).hexdigest()
 
 
+def same(ours, presented):
+    """Whether what a request presented is ours, in constant time. Compared as bytes:
+    `compare_digest` raises on a `str` outside ASCII, and a cookie or a field can hold one."""
+    return hmac.compare_digest(ours.encode(), presented.encode())
+
+
 def csrf_token(secret, session_token):
     """A per-session form token, bound to the session's own token by the machine's secret.
 
@@ -203,7 +215,7 @@ def unsign(secret, value):
     if not isinstance(value, str) or value.count(".") != 1:
         return None
     token, mac = value.split(".")
-    if not token or not hmac.compare_digest(sign(secret, token), value):
+    if not token or not same(sign(secret, token), value):
         return None
     return token
 
@@ -219,13 +231,17 @@ def break_glass_hash(conn):
 
 def is_administrators_login(conn, login):
     """True for a login an administrator signs in with: the break-glass one, or an
-    account's that carries the flag. What the throttle keeps a count for past an
-    address's cap of logins (`throttle.MAX_LOGINS`)."""
+    account's that carries the flag. What the throttle keeps a count for, untold, past an
+    address's cap of logins (`throttle.SignIns`)."""
     if login == BREAK_GLASS_LOGIN:
         return True
     with conn.cursor() as cursor:
         cursor.execute("SELECT 1 FROM account WHERE login = %s AND is_admin", (login,))
         return cursor.fetchone() is not None
+
+
+ACCOUNT = ("SELECT id, login, password_hash, is_admin, state, password_set_at > now() FROM account "
+           "WHERE login = %s FOR SHARE")
 
 
 def authenticate(conn, typed, password):
@@ -243,15 +259,20 @@ def authenticate(conn, typed, password):
         return None
     # ⛔ FOR SHARE: a password change not yet committed holds the row, so this sign-in
     # waits for it and reads the new hash, rather than opening a session with the old
-    # password that the change, committing after it, would not end
+    # password that the change, committing after it, would not end. ⛔ Having waited, it reads
+    # again in a new transaction: a session is as old as its own, and one older than the
+    # password it was opened with is ended at its first page
     with conn.cursor() as cursor:
-        cursor.execute("SELECT id, login, password_hash, is_admin, state FROM account "
-                       "WHERE login = %s FOR SHARE", (login,))
+        cursor.execute(ACCOUNT, (login,))
         row = cursor.fetchone()
+        if row is not None and row[-1]:
+            conn.rollback()
+            cursor.execute(ACCOUNT, (login,))
+            row = cursor.fetchone()
     if row is None:
         verify_password(password, NOBODY)     # the same work for a login that is not there
         return None
-    account_id, found, stored, is_admin, state = row
+    account_id, found, stored, is_admin, state, _ = row
     if not verify_password(password, stored):
         return None
     if not is_admin or state != "active":
@@ -275,8 +296,10 @@ def open_session(conn, identity):
 # is valid only while it was created at or after its account's `password_set_at`, so a
 # password change ends every session of that account (and no other's) at the next request.
 # A break-glass session is valid only while it was created at or after `break_glass.set_at`,
-# so rotating the break-glass password ends its sessions too - and it still reads no account
-# row, so it works when the accounts table is unusable.
+# so rotating the break-glass password ends its sessions too - and no account's row decides
+# it, so it works on the day no administrator can sign in. ⚠️ The
+# statement names the table all the same, as the sidebar's counts do on every page: without
+# `account` itself break-glass opens nothing.
 READ = """
 UPDATE session s SET last_seen_at = now()
  WHERE s.token_hash = %s
@@ -295,9 +318,9 @@ def read_session(conn, token):
     """The identity behind a token, or None; the row's last-seen time moves in the same read.
 
     One statement: the session's two bounds and the account's own two columns.
-    A break-glass session skips the account read entirely, because the case
-    it exists for is the accounts table being unusable. A database error
-    here is left to raise: failing closed is the point.
+    No account's row decides a break-glass session, because the case it exists
+    for is that none of them lets anybody in. A database error here is left
+    to raise: failing closed is the point.
     """
     if not token:
         return None

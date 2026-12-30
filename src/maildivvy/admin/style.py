@@ -242,6 +242,29 @@ select.mid{max-width:260px}
 form.narrow > .box + .box{margin-top:20px}
 /* the sign-in card has no host line under its heading, so the form keeps that room */
 .card > h1 + *{margin-top:14px}
+/* a cell that wraps keeps room for a few words: it can break anywhere, so beside a longer one,
+   or in a narrow window, it was drawn a letter wide. The table scrolls in its box instead */
+td.wrap{min-width:20ch}
+/* a long word with no space (a path, a provider's answer, a person's note) breaks where its line
+   ends: its box cut the end off, or the page became as wide as the word */
+main{overflow-wrap:break-word}
+.list li > div,.flash > div{min-width:0}
+.row-sub.state-bad,.row-sub.wrap{overflow-wrap:anywhere;min-width:20ch}
+.box-head .badge{height:auto;min-height:22px;padding-block:1px;white-space:normal;overflow-wrap:anywhere}
+/* the top bar fits its window: a long login ends in an ellipsis, and on a phone the health badge
+   keeps its state and drops the report's age, by the design's own `.session span` */
+.topbar,.session{gap:12px}
+.session,.session form,.session > span{min-width:0}
+.session .badge{display:block;line-height:20px;flex-shrink:0}
+.session > span,.session .btn{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.session .btn{display:block;max-width:100%}
+/* on a phone the bar gives its room to the login, and a dangerous act's button stands under its
+   sentence, where it is seen whole */
+@media (max-width:600px){
+  .topbar{padding:0 12px}
+  .topbar,.session{gap:6px}
+  .zone-row{flex-direction:column;gap:12px}
+}
 /* Health's check tables: one badge column, the same width in every subsystem's box */
 .checks td.state{width:120px}
 /* in one column the sidebar's row is as tall as its links, not stretched to the viewport */

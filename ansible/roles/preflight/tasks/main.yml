@@ -173,11 +173,15 @@
     vtype: select
     value: Local only
 
+# The package lists are read anew on every run, never accepted for being recent: a package
+# a security update replaced since is gone from the archive (404), for every later step's
+# install too. Not once an upgrade has stopped mail: a mirror that is down must not keep it
+# off, and the run before the stop read them. No `cache_valid_time` beside this: set, it
+# reads them by itself.
 - name: Install the base packages non-interactively
   ansible.builtin.apt:
     name: "{{ maildivvy_base_packages }}"
-    update_cache: true
-    cache_valid_time: 3600
+    update_cache: "{{ not maildivvy_mail_stopped | default(false) }}"
     lock_timeout: 600
   environment:
     DEBIAN_FRONTEND: noninteractive
@@ -194,6 +198,36 @@
     lock_timeout: 600
   environment:
     DEBIAN_FRONTEND: noninteractive
+
+# A package that a release adds to a later step is fetched here, by an upgrade before it
+# stops mail: a mirror that is down must not end it with mail off. Nothing is asked of the
+# mirror when the machine has them all, and nothing it has is upgraded. Not mpop's compiler:
+# its step, which an upgrade runs before the stop too, installs it for a new build alone and
+# removes it again.
+- name: Download what a later step installs and the machine lacks, while mail still works
+  when:
+    - maildivvy_collection_paused | default(false)
+    - not maildivvy_mail_stopped | default(false)
+  vars:
+    later:
+      - ufw
+      - postgresql
+      - postfix
+      - fail2ban
+      - nftables
+      - "{{ maildivvy_program_packages }}"
+      - "{{ maildivvy_dovecot_packages }}"
+      - "{{ maildivvy_postfix_packages }}"
+      - "{{ maildivvy_clamav_packages }}"
+      - "{{ maildivvy_docker_packages }}"
+      - "{{ maildivvy_milter_packages }}"
+      - "{{ maildivvy_interface_packages }}"
+  ansible.builtin.command:
+    argv: "{{ ['apt-get', '-q', '-y', '-o', 'DPkg::Lock::Timeout=600', 'install', '--download-only', '--no-upgrade',
+      '--no-install-recommends'] + later | flatten }}"
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  changed_when: false
 
 # --- read back ----------------------------------------------------------------
 

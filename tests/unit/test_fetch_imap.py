@@ -13,6 +13,7 @@ import shutil
 import socket
 import ssl
 import time
+import tracemalloc
 
 import pytest
 
@@ -162,6 +163,63 @@ def test_a_literal_over_the_cap_is_never_read_and_ends_the_session_as_the_messag
     assert (refused.value.uid, refused.value.ended) == (4, True)
     assert "over the 40-byte cap" in str(refused.value)
     assert "LOGOUT" not in [c for c, _ in commands(provider)]
+
+
+NAMES = "\r\n* ".join('LIST () "/" {20}\r\n' + letter * 20 for letter in "abc")
+FLAGS = "\r\n* ".join(["2 FETCH (UID 2 FLAGS ())"] * 20)
+
+
+@pytest.mark.parametrize("bound, limit, text, said", [
+    ("literal_max", 40, NAMES, "20 bytes after 40 in the same answer, over the 40-byte cap"),
+    ("lines_max", 200, FLAGS, "over 200 bytes of lines"),
+], ids=["literals", "lines"])
+def test_an_answer_over_its_bound_in_small_pieces_ends_the_session_too(
+        provider, certificate, monkeypatch, bound, limit, text, said):
+    """Each literal was held to the cap and their number to nothing: 200 of 1 MiB in one
+    answer took the client from 30 to 256 MB."""
+    monkeypatch.setenv("SSL_CERT_FILE", str(certificate.ca))
+    rescript(provider, faults=[{"command": "LIST", "action": "says", "text": text},
+                               {"command": "UID FETCH", "action": "says", "text": text}])
+    with opened(provider) as session:
+        monkeypatch.setattr(imap._ReadOnly, bound, limit)
+        with pytest.raises(imap.ServerError, match=said):
+            session.folders()
+        monkeypatch.undo()
+    monkeypatch.setenv("SSL_CERT_FILE", str(certificate.ca))
+    with opened(provider) as session:
+        monkeypatch.setattr(imap._ReadOnly, bound, limit)
+        with pytest.raises(imap.MessageRefused, match=said) as refused:
+            session.fetch(2)
+    assert refused.value.ended
+    assert "LOGOUT" not in [c for c, _ in commands(provider)]
+
+
+def test_each_answer_is_counted_from_nothing(provider, trusted, monkeypatch):
+    monkeypatch.setattr(imap._ReadOnly, "literal_max", len(b"Subject: 1\r\n\r\nmessage 1\r\n"))
+    monkeypatch.setattr(imap._ReadOnly, "lines_max", 400)
+    with opened(provider) as session:
+        for uid in (1, 2, 3) * 5:
+            assert session.fetch(uid).uid == uid
+
+
+def test_a_session_holds_no_more_than_its_last_answer(provider, trusted):
+    """⛔ Each answer is within its bounds and carries a response nothing reads: imaplib keeps
+    those for the whole session, and 31 such answers were over the fetch unit's memory."""
+    junk = "x" * 1000
+    rescript(provider, faults=[{"command": "UID FETCH", "action": "says", "text":
+                                f"XJUNK {{{len(junk)}}}\r\n{junk}\r\n"
+                                "* 2 FETCH (UID 2 FLAGS () BODY[] {3}\r\nabc)"}])
+    with opened(provider) as session:
+        for _ in range(20):
+            assert session.fetch(2).data == b"abc"
+        held = session._client.untagged_responses
+        assert sum(len(part) for said in held.values() for item in said if item
+                   for part in (item if isinstance(item, tuple) else (item,))) < 2 * len(junk)
+
+
+def test_a_whole_windows_uids_fit_the_bound_on_lines():
+    """The longest answer a healthy server gives: every UID of a window, at its longest."""
+    assert imap.SEARCH_WINDOW * len(f" {imap.MAX_UID}") * 4 < imap.LINES_MAX
 
 
 def test_examine_gives_the_uidvalidity_and_the_next_uid(provider, trusted):
@@ -338,6 +396,30 @@ def test_a_fetch_answer_is_read_whatever_way_the_server_sends_the_body(data, rea
     assert imap.message_of(5, data) == read
 
 
+@pytest.mark.parametrize("head, end", [
+    # imaplib's own pattern for the flags went back over the answer for each one: 11 s of CPU
+    # for these 200 KiB, over an hour at LINES_MAX, and the deadline is looked at in a read
+    (b"1 (UID 5 " + b"FLAGS (" * 30_000 + b" BODY[] {3}", b" x"),
+    (b"1 (UID 5 " + b'INTERNALDATE "' * 15_000 + b" BODY[] {3}", b" x"),
+], ids=["flags", "date"])
+def test_no_answer_holds_its_reading_for_longer_than_a_moment(head, end):
+    began = time.process_time()
+    assert imap.message_of(5, [(head, b"abc"), end]).data == b"abc"
+    assert time.process_time() - began < 1
+
+
+def test_a_long_quoted_body_is_read_in_a_few_times_its_size():
+    """A repeat the pattern could go back on kept 130 bytes for each byte of the body: one
+    answer within LINES_MAX was over the memory the snapshot's unit may hold."""
+    body = b"x" * 1_000_000
+    tracemalloc.start()
+    try:
+        assert imap.message_of(5, [b'1 (UID 5 BODY[] "' + body + b'")']).data == body
+        assert tracemalloc.get_traced_memory()[1] < 10 * len(body)
+    finally:
+        tracemalloc.stop()
+
+
 @pytest.mark.parametrize("data", [
     [b"1 (UID 5 FLAGS () BODY[] NIL)"],
     [b"1 (UID 5 FLAGS (\\Seen))"],
@@ -435,6 +517,32 @@ def test_a_server_that_does_not_answer_the_connection_is_unreachable():
         port = probe.getsockname()[1]
     with pytest.raises(imap.Unreachable, match=f"{HOST}:{port}"):
         imap.connect(HOST, port, None, time.monotonic() + 5)
+
+
+# what a server may open a session with, and imaplib raises neither an OSError nor its own error
+ODD_GREETINGS = {
+    "a literal over the cap": [{"command": "GREETING", "action": "says", "text": "OK {99999999}"}],
+    # read from the greeting or asked for, by Python's version (`commands`)
+    "an 8-bit capability": [
+        {"command": "GREETING", "action": "says", "text": "OK [CAPABILITY IMAP4rev1 \xe9] ready"},
+        {"command": "CAPABILITY", "action": "says", "text": "CAPABILITY IMAP4rev1 \xe9"}],
+}
+
+
+@pytest.mark.parametrize("faults", ODD_GREETINGS.values(), ids=ODD_GREETINGS)
+def test_a_greeting_the_client_cannot_read_is_no_usable_connection(provider, trusted, faults):
+    rescript(provider, faults=faults)
+    with pytest.raises(imap.Unreachable, match=f"{HOST}:{provider.port}: "):
+        connect(provider)
+    assert commands(provider) == []
+
+
+def test_an_answer_to_the_logout_that_cannot_be_read_changes_nothing_of_what_was_read(
+        provider, trusted):
+    rescript(provider, faults=[{"command": "LOGOUT", "action": "says", "text": "BYE {99999999}"}])
+    with opened(provider) as session:
+        assert session.fetch(1).data.startswith(b"Subject: 1")
+    assert commands(provider)[-1][0] == "LOGOUT"
 
 
 # --- the login ----------------------------------------------------------------------------------

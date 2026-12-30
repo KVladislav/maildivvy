@@ -19,6 +19,14 @@ from admin_stand_in import setting_row
 TYPED = "a-long-enough-password"
 
 
+def ended_for(database, action):
+    """The ends of open mail sessions queued by one act, through its journal rows, as
+    (target, payload, who asked)."""
+    return database.sql("SELECT r.target, r.payload, r.asked_by FROM audit a JOIN request r "
+                        "ON r.id = a.request_id WHERE a.action = %s AND r.kind = "
+                        "'close_sessions' ORDER BY a.id", (action,))
+
+
 def stored(database, login):
     return database.value("SELECT password_hash FROM account WHERE login = %s", (login,))
 
@@ -63,7 +71,7 @@ def test_both_fields_empty_generates_a_password_shown_once_in_the_posts_own_answ
 
 @pytest.mark.parametrize("form", [
     {"login": "olga", "password": TYPED, "password2": TYPED},        # taken
-    {"login": "Olga", "password": TYPED, "password2": TYPED},        # taken, folded (0095)
+    {"login": "Olga", "password": TYPED, "password2": TYPED},        # taken, folded
     {"login": "archive", "password": TYPED, "password2": TYPED},     # reserved
     {"login": "break-glass", "password": TYPED, "password2": TYPED},
     {"login": "anna", "password": TYPED, "password2": TYPED + "!"},
@@ -92,6 +100,9 @@ def test_a_persons_password_is_set_on_their_page_and_ends_their_sessions(browser
     assert verifies(stored(database, "olga"), TYPED)
     assert journal_rows(database, "set_password") == [
         (ADMIN, "set_password", "olga", {"password_set": True, "password_generated": False})]
+    # the refused form queued nothing; the saved one ends the mail sessions open under the
+    # old password, and its journal row names the request that does
+    assert ended_for(database, "set_password") == [("olga", {"account_id": ids["olga"]}, ADMIN)]
     # the saved sentence stands inside the password row, not above the page
     landed = main_of(browser.get(answer.headers["Location"]))
     assert landed.count("Password set.") == 1
@@ -126,13 +137,39 @@ def test_the_last_active_administrator_cannot_lose_the_flag_or_be_blocked(
 def test_a_person_is_blocked_and_unblocked_and_there_is_no_third_state(browser, ids,
                                                                        database):
     path = f"/people/{ids['olga']}"
+    assert "ends the mail\nsessions they have open at the pipeline's next run" in \
+        main_of(browser.get(path))
     assert redirected(browser.post(f"{path}/state", {"state": "blocked"}), path, "state_set")
+    asked = [("olga", {"account_id": ids["olga"]}, ADMIN)]
+    assert ended_for(database, "set_account_state") == asked
+    # until the pipeline did it the page says so, and the list still offers the person
+    assert "asked to end the open mail sessions" in main_of(browser.get(path))
+    row = main_of(browser.get("/people")).split("<code>olga</code>", 1)[1].split("</tr>", 1)[0]
+    assert "blocked" in row and "asked to end the open mail sessions" in row and ">Open</a>" in row
     assert redirected(browser.post(f"{path}/state", {"state": "active"}), path, "state_set")
+    assert ended_for(database, "set_account_state") == asked, "unblocking ends no session"
     assert [row[3] for row in journal_rows(database, "set_account_state")] == [
         {"before": "active", "after": "blocked"}, {"before": "blocked", "after": "active"}]
     answer = browser.post(f"{path}/state", {"state": "sleepy"})
     assert answer.status_code == 400 and "&#39;sleepy&#39; is neither" in main_of(answer)
     assert len(journal_rows(database, "set_account_state")) == 2
+
+
+def test_a_new_person_does_not_read_the_history_of_a_deleted_one_with_the_same_login(
+        browser, ids, database):
+    """The journal names a person by the login alone, and keeps it after the person."""
+    for path, form in (("admin", {"is_admin": "yes"}), ("state", {"state": "blocked"})):
+        assert browser.post(f"/people/{ids['ivan']}/{path}", form).status_code == 303
+    page = " ".join(text(browser.get(f"/people/{ids['ivan']}")).split())
+    assert "Administrator since" in page and "blocked</span> since" in page   # the control
+    database.sql("DELETE FROM account WHERE id = %s", (ids["ivan"],))
+    again = add_person(database, "ivan", is_admin=True)
+    page = main_of(browser.get(f"/people/{again}"))
+    assert "Administrator" in page and " since " not in page
+    assert " since " not in main_of(browser.get("/people"))
+    # what is done to the new one is theirs
+    assert browser.post(f"/people/{again}/state", {"state": "blocked"}).status_code == 303
+    assert "blocked</span> since" in " ".join(main_of(browser.get(f"/people/{again}")).split())
 
 
 def test_a_comment_is_saved_from_the_page_it_was_sent_from_and_never_journaled(
@@ -245,7 +282,7 @@ def test_the_people_list_is_one_table_with_the_flag_a_lock_badge_beside_the_logi
     ivan = html.split("<code>ivan</code>", 1)[1].split("</tr>", 1)[0]
     assert "administrator" not in ivan
     assert '<td class="state"><span class="badge ok">active</span></td>' in ivan
-    assert '<td class="num">1</td>' in ivan and "<td>covers sales</td>" in ivan
+    assert '<td class="num">1</td>' in ivan and '<td class="wrap">covers sales</td>' in ivan
     acts = ivan.split('<td class="acts">', 1)[1]
     assert re.findall(r'<a class="([^"]+)"[^>]*>([^<]+)</a>', acts) == [
         ("btn btn-sm", "Open"), ("btn btn-sm btn-link", "Journal")]
@@ -489,7 +526,7 @@ def test_the_machines_own_name_is_read_from_the_installation_and_never_spelt_her
 def test_the_refusals_say_what_they_refuse_and_why():
     said = accounts.LAST_ADMIN.format(login="ivan", act="Blocking them")
     assert "ivan is the last active administrator" in said
-    assert "Break-glass is for the day the accounts table is unusable" in said
+    assert "Break-glass is for the day no administrator can sign in" in said
     assert "Nobody deletes their own account" in accounts.NOT_YOURSELF
 
 

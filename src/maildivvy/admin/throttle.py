@@ -20,23 +20,22 @@ than the window.
 """
 
 import collections
+import math
 import threading
 import time
+from typing import NamedTuple
 
 # The chosen limits (recorded as a decision line in the progress log). A brute-force
 # attempt from one address against one login is slowed to a crawl; a person who mistypes
 # a password a few times is not touched.
 WINDOW_SECONDS = 15 * 60
 MAX_FAILURES = 10
-# ⛔ How many logins one address may have failing at once: past it, a login it has no
-# count for yet gets one only if it is an administrator's (`exists`), and any other is
-# checked without being kept. Without it one address could flood the store until its own
-# count on one login is pushed out.
-# ⛔ THE CAP BOUNDS THE STORE, NOT THE PEOPLE. It once turned such a login away outright,
-# so a hundred made-up logins from the office's NAT answered every administrator's right
-# password with 429 for as long as they kept coming. An administrator's login is now
-# turned away only by its own failures; a login nobody signs in with is still checked
-# (one refusal for every no, the same work), it can never succeed, and it is not kept.
+# How many logins one address may have failing at once: past it, a login it has no count for
+# yet is checked without being kept. Without it one address could flood the store until its
+# own count on one login is pushed out.
+# ⛔ THE CAP BOUNDS THE STORE, NOT THE PEOPLE. It once turned such a login away outright, so a
+# hundred made-up logins from the office's NAT answered every administrator's right password
+# with 429 for as long as they kept coming.
 MAX_LOGINS = 100
 # The most (address, login) pairs kept at once, a backstop for many addresses: every key
 # is swept once its window has passed, and past this the oldest goes first.
@@ -60,41 +59,38 @@ class Throttle:
     def __len__(self):
         return len(self._failures)
 
-    def attempt(self, address, login, exists=None):
-        """Count an attempt BEFORE its password is checked; False when it is turned away.
+    def attempt(self, address, login):
+        """Count an attempt BEFORE its password is checked: True to check it, False to turn it
+        away, None to check it uncounted, the address holding its cap of other logins.
 
         ⛔ Counting first is what makes the limit hold under concurrency: requests that
         are all in flight at once cannot each pass the check before any is recorded. A
         right password clears the count again (`record_success`).
-
-        `exists(login)` is asked only once the address holds its cap of logins and this
-        one has no count yet: True keeps a count for it past the cap, anything else lets
-        the attempt through uncounted, since that login cannot sign in. It is called
-        outside the lock, because it may ask the database.
         """
         key = (address or "", login or "")
-        known = None
-        while True:
-            now = self.clock()
-            with self._lock:
-                self._sweep(now)
-                if key in self._failures:
-                    recent = [t for t in self._failures.pop(key) if now - t < self.window]
-                elif self._per_address[key[0]] < self.logins or known:
-                    recent = []
-                    self._per_address[key[0]] += 1
-                elif known is not None or exists is None:
-                    # past the cap, a login nobody signs in with: through, and not kept
-                    return known is not None
-                else:
-                    recent = None
-                if recent is not None:
-                    # moved to the back even when turned away, so a key under attack is
-                    # never the oldest one
-                    self._failures[key] = (recent + [now] if len(recent) < self.limit
-                                           else recent)
-                    return len(recent) < self.limit
-            known = bool(exists(key[1]))
+        now = self.clock()
+        with self._lock:
+            self._sweep(now)
+            if key in self._failures:
+                recent = self._recent(self._failures.pop(key), now)
+            elif self._per_address[key[0]] < self.logins:
+                recent = []
+                self._per_address[key[0]] += 1
+            else:
+                return None
+            # moved to the back even when turned away, so a key under attack is never the
+            # oldest one
+            self._failures[key] = recent + [now] if len(recent) < self.limit else recent
+            return len(recent) < self.limit
+
+    def spent(self, address, login):
+        """Whether the next attempt would be turned away, counting nothing."""
+        with self._lock:
+            times = self._failures.get((address or "", login or ""), [])
+            return len(self._recent(times, self.clock())) >= self.limit
+
+    def _recent(self, times, now):
+        return [t for t in times if now - t < self.window]
 
     def _sweep(self, now):
         while self._failures:
@@ -113,3 +109,43 @@ class Throttle:
         """A right password clears the count, so only a run of failures ever throttles."""
         with self._lock:
             self._drop((address or "", login or ""))
+
+
+class Verdict(NamedTuple):
+    away: bool       # turned away, and told so (429)
+    heard: bool      # False: refused whatever the password, in the words of a wrong one
+    crowded: bool    # the address holds its cap of logins, which any login's answer may say
+
+
+class SignIns:
+    """The sign-in's throttle: what is counted for every login, and what is told of it.
+
+    ⛔ WHAT IT TELLS MUST NOT SAY WHO IS AN ADMINISTRATOR. Past an address's cap
+    of logins only an administrator's can still be guessed at, so only theirs is counted
+    there. Counted in the one store, it answered 429 from the 11th try while any other login
+    never did. So the store every login shares never asks whose it is, and the administrators'
+    count past the cap is a second one that is never told: past its limit the password is not
+    heard, and the answer is a wrong password's, after the same work.
+    """
+
+    def __init__(self, logins=MAX_LOGINS, **bounds):
+        self._told = Throttle(logins=logins, **bounds)
+        # no cap of logins: it holds the administrators' alone
+        self._untold = Throttle(logins=math.inf, **bounds)
+
+    def __len__(self):
+        return len(self._told) + len(self._untold)
+
+    def attempt(self, address, login, is_administrators):
+        """The `Verdict` on an attempt, made and counted before its password is checked.
+        `is_administrators(login)` is asked only past the cap, and then for every login."""
+        counted = self._told.attempt(address, login)
+        if counted is None and is_administrators(login):
+            heard = self._untold.attempt(address, login)
+        else:
+            heard = not self._untold.spent(address, login)
+        return Verdict(away=counted is False, heard=heard, crowded=counted is None)
+
+    def record_success(self, address, login):
+        self._told.record_success(address, login)
+        self._untold.record_success(address, login)

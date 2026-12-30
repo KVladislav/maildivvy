@@ -6,6 +6,12 @@
 Description=Maildivvy: read the store and the fetch state for health
 Documentation=file://{{ maildivvy_opt }}/lib/maildivvy/health/helper.py
 After=postgresql.service dovecot.service
+# Not without the mail disks: it would read an empty store and report every message
+# lost. Its readings are then UNKNOWN, and `host` names the mount.
+RequiresMountsFor={{ maildivvy_store }} {{ maildivvy_index }}
+# A failed one is unloaded as a finished one is: every connection has a unit of its own, and
+# systemd would keep each until somebody resets it. The journal keeps the failure.
+CollectMode=inactive-or-failed
 
 [Service]
 Type=oneshot

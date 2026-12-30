@@ -5,7 +5,7 @@ milter and discards a hand-bound instance, so a suite driving the class tests th
 harness as much as the logic. This is the logic, and `tests/unit/test_milter_decision.py`
 drives it directly.
 
-⛔ IT FAILS CLOSED IN FIVE DIRECTIONS, and each is a refusal rather than a guess:
+⛔ IT FAILS CLOSED IN SIX DIRECTIONS, and each is a refusal rather than a guess:
 
     a mismatched From          550 5.7.1, naming the address found and the one required
     no From, or several        550 - a guess would be worse
@@ -13,6 +13,9 @@ drives it directly.
     a login in a domain with no external mailbox   550 - the same answer, because the
                                view excludes both and the program cannot forget either
     an unreachable database    451 4.3.0 - temporary, because it is
+    a password set since the connection began    421 4.7.0 - Postfix asks for the
+                               password at AUTH alone and ends a session on no other
+                               answer; the client signs in again, with the new one
 
 ⛔ A MISMATCH IS REJECTED, NEVER REWRITTEN. A rewrite leaves a
 misconfigured client working wrongly for ever, records nothing about somebody trying it
@@ -38,10 +41,13 @@ failed on while it still answers is a permanent refusal whatever that setting sa
 """
 
 import email.utils
+import re
+import sys
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
-from maildivvy.lib import scan
+from maildivvy.lib import db, headers, scan
 
 SOURCE = Path(__file__).resolve()
 
@@ -54,7 +60,7 @@ SEND, REFUSE = "send", "refuse"
 
 # The one view this program may read, and the whole of its database access.
 VIEW = "milter_sender"
-QUERY = f"SELECT sender, outbound_unscanned FROM {VIEW} WHERE login = %s"
+QUERY = f"SELECT sender, outbound_unscanned, password_set_at FROM {VIEW} WHERE login = %s"
 
 
 class LookupUnavailable(Exception):
@@ -63,10 +69,12 @@ class LookupUnavailable(Exception):
 
 @dataclass(frozen=True)
 class Sender:
-    """One row of `milter_sender`: the address a login may send as, and its domain's setting."""
+    """One row of `milter_sender`: the address a login may send as, its domain's setting, and
+    when the person's password was set."""
 
     address: str
     outbound_unscanned: str
+    password_set_at: datetime
 
 
 @dataclass(frozen=True)
@@ -97,9 +105,15 @@ def refusal(code, dsn, text):
     ordinary input - a psycopg connection error is two lines, and `%` is a legal
     character in an address - so the words are flattened here, once, where every
     refusal is made.
+
+    ⛔ AND ONLY PRINTABLE ASCII LEAVES IT. A byte that is no UTF-8 raises there too, to the
+    same end, and any other outside ASCII reached the client raw, which an SMTP answer may
+    not carry: each is written `\\xe9`, by its value.
     """
     flat = " ".join(str(text).split())
-    # ⚠️ cut BEFORE escaping, each `%` counted as the two it becomes: a cut through an
+    flat = flat.encode("utf-8", "surrogateescape").decode("latin-1")
+    flat = re.sub(r"[^ -~]", lambda byte: f"\\x{ord(byte[0]):02x}", flat)
+    # ⚠️ cut BEFORE a `%` is doubled, each counted as the two it becomes: a cut through an
     # escaped `%%` leaves one `%`, which the library refuses as above.
     if len(flat) + flat.count("%") > REPLY_LIMIT:
         kept, size = [], len("...")
@@ -118,8 +132,9 @@ def parsed_address(value):
     return email.utils.parseaddr(value or "")[1].strip()
 
 
-def decide(login, from_headers, lookup):
-    """The sender binding. `lookup(login)` answers a Sender, None, or LookupUnavailable."""
+def decide(login, from_headers, lookup, began):
+    """The sender binding. `lookup(login)` answers a Sender, None, or LookupUnavailable;
+    `began` is when the client connected, so before it gave a password."""
     if not login:
         return refusal("550", "5.7.1", "no authenticated login on this connection")
 
@@ -127,6 +142,10 @@ def decide(login, from_headers, lookup):
         return refusal("550", "5.7.1",
                        "a message must carry exactly one From header; this one carries "
                        f"{len(from_headers)}")
+
+    if len(from_headers[0] or "") > headers.SENDER_READ:
+        # ⛔ Refused, never cut: a cut one could bind another address than its readers see
+        return refusal("550", "5.7.1", "the From header is too long to read")
 
     claimed = parsed_address(from_headers[0])
     # ⚠️ `parseaddr` answers a NON-EMPTY string for something that is not an address:
@@ -138,15 +157,19 @@ def decide(login, from_headers, lookup):
 
     try:
         allowed = lookup(login)
-    except LookupUnavailable as err:
+    except LookupUnavailable:
         # ⛔ 451, not 550: the message may be perfectly legitimate, we cannot tell right
         # now, and a permanent refusal would bounce it for ever.
-        return refusal("451", "4.3.0", f"cannot reach the sender directory: {err}")
+        return refusal("451", "4.3.0", "cannot reach the sender directory, try again later")
 
     if allowed is None:
         # An unknown login and a login in a domain with no external mailbox arrive here
         # as the SAME answer: the view excludes both.
         return refusal("550", "5.7.1", f"{login} may not send as any address")
+
+    if allowed.password_set_at > began:
+        return refusal("421", "4.7.0", f"the password of {login} has changed since this connection "
+                                       "signed in; sign in again")
 
     # ⛔ ASCII first, then the case: `str.lower()` folds the Kelvin sign
     # (U+212A) into an ASCII `k`, so a From that is not the address would match it once
@@ -189,30 +212,33 @@ def sender_lookup(conf_path, connect=None):
     """A `lookup` backed by `milter_sender`, which is this role's one grant.
 
     A connection per lookup, closed again whatever happened, and every connect or query
-    exception mapped to the temporary refusal.
+    exception mapped to the temporary refusal. What the driver said names the server and the
+    role, so it goes to the journal and never to the client.
     """
     if connect is None:
-        from maildivvy.lib import db
-
         def connect():
             return db.connect_at(conf_path)
+
+    def unavailable(err):
+        sys.stderr.write(f"maildivvy-milter: cannot reach the sender directory: {db.said(err)}\n")
+        return LookupUnavailable()
 
     def lookup(login):
         try:
             conn = connect()
         except Exception as err:  # noqa: BLE001 - the driver's errors are not a closed list
-            raise LookupUnavailable(str(err)) from None
+            raise unavailable(err) from None
         try:
             with conn.cursor() as cur:
                 cur.execute(QUERY, (login,))
                 row = cur.fetchone()
         except Exception as err:  # noqa: BLE001 - the driver's errors are not a closed list
-            raise LookupUnavailable(str(err)) from None
+            raise unavailable(err) from None
         finally:
             try:
                 conn.close()
             except Exception:  # noqa: BLE001 - closing a broken connection may fail too
                 pass
-        return Sender(row[0], row[1]) if row else None
+        return Sender(*row) if row else None
 
     return lookup

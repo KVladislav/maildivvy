@@ -28,6 +28,7 @@ DUMP = "database.dump"
 STATE = "fetch.tar"
 MANIFEST = "manifest.json"
 PAIRED = "store-copied"   # written into a run once its store copy exited 0
+AHEAD = datetime.timedelta(hours=1)   # a run dated further from now was taken with the clock wrong
 ARCNAME = "fetch"   # the state directory's name inside the archive, whatever it is called
 
 _TABLE = re.compile(r"^\d+; \d+ \d+ TABLE public (\S+) ")
@@ -54,26 +55,40 @@ def partial_name(stamp):
 
 
 def complete_runs(names):
-    """The names that are runs, oldest first. A partial, the lock and anything else are not."""
+    """The names that are runs, by name. A partial, the lock and anything else are not."""
     return sorted(name for name in names if STAMP.fullmatch(name))
 
 
-def beyond_keep(names, keep, held=None):
+def dated_ahead(run, now):
+    """Whether the run is named by a moment still to come: taken while the clock was wrong."""
+    return run > stamp_of(now + AHEAD)
+
+
+def oldest_first(names, now):
+    """The runs in the order they are kept and chosen by.
+
+    ⛔ A RUN DATED AHEAD IS THE OLDEST. Its name says nothing of when it was taken, and by name it
+    was the newest until the clock caught up: kept in place of a real one, and named as the
+    run to restore from. It goes first, and is still restored by its name."""
+    return sorted(complete_runs(names), key=lambda run: (not dated_ahead(run, now), run))
+
+
+def beyond_keep(names, keep, now, held=None):
     """The runs to remove so that the newest `keep` stay: by count, never by age.
 
     `held` is the run a failed upgrade names as its way back: the only one taken
     before its migrations, so it is kept beside the count, never counted or removed."""
     if keep < 1:
         raise ValueError(f"keep {keep}: at least the newest run is kept")
-    runs = [run for run in complete_runs(names) if run != held]
+    runs = [run for run in oldest_first(names, now) if run != held]
     return runs[:-keep] if len(runs) > keep else []
 
 
-def newest_paired(root):
+def newest_paired(root, now):
     """The newest run under `root` whose store copy succeeded, or None. The backup keeps it
     beside the count, so nights of a failing store copy never remove the last dump
     that has a store to be restored with."""
-    paired = [run for run in complete_runs(os.listdir(root)) if (Path(root) / run / PAIRED).is_file()]
+    paired = [run for run in oldest_first(os.listdir(root), now) if (Path(root) / run / PAIRED).is_file()]
     return paired[-1] if paired else None
 
 
@@ -161,6 +176,29 @@ def _digest(path):
         for block in iter(lambda: handle.read(1 << 16), b""):
             sha.update(block)
     return sha.hexdigest()
+
+
+def digests(run):
+    """The SHA-256 of a run's two halves, by file name, for its manifest."""
+    return {name: _digest(Path(run) / name) for name in (DUMP, STATE)}
+
+
+def damage(run, manifest):
+    """The files of a run that are not the ones its manifest was written beside; [] is a whole
+    run. ⛔ `tarfile` takes an archive cut inside a member's header for a whole one with fewer
+    members, so nothing read from a damaged state archive tells it from a good one: a copy
+    of a run that came back short was restored with part of the state. A run of 0.5.0 or
+    older has no digests; the count of the state's entries is held against its archive, and
+    `pg_restore` refuses a dump cut short before anything commits."""
+    run = Path(run)
+    if "sha256" in manifest:
+        found = digests(run)
+        return [f"{name} is not the file this run wrote"
+                for name in sorted(found) if manifest["sha256"].get(name) != found[name]]
+    held, written = len(tar_entries(run / STATE)), manifest.get("state_entries")
+    if held != written:
+        return [f"{STATE} holds {held} entries and the run wrote {written}"]
+    return []
 
 
 def state_entries(root):

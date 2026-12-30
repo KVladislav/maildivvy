@@ -6,6 +6,28 @@
 # kernel's DOCKER-USER is then compared with the file rule by rule, and a chain still
 # missing or different fails the step: the block fails open when it is lost.
 
+# Read before anything is changed, and here as well as in step 11: an upgrade runs this step
+# while mail still works, and step 11 once it has stopped it. A first install has no
+# network yet, which step 11 then reads.
+- name: The scanner's network, if there is one, is inside the range the block matches
+  maildivvy_container_network:
+    network: "{{ maildivvy_rspamd_network }}"
+    pool: "{{ maildivvy_container_pool }}"
+    required: false
+
+# As step 3, and before the file is read as there: an earlier run whose timer is still armed
+# never proved its edit, so the copy that run made is kept, and its timer with it, given its
+# whole time again. ⛔ Restarted in one job, never stopped and armed anew: a run killed between
+# the two would leave a block nobody proved, and nothing to put the file back. One that has
+# fired is not started again.
+- name: Give a timer an earlier run left armed its whole time again, and read whether there is one
+  ansible.builtin.shell: |
+    systemctl try-restart {{ maildivvy_docker_block_revert_unit }}.timer
+    systemctl is-active {{ maildivvy_docker_block_revert_unit }}.timer
+  register: maildivvy_docker_block_pending
+  changed_when: false
+  failed_when: false
+
 - name: Would the block change after.rules? (read with privilege)
   ansible.builtin.blockinfile:
     path: "{{ maildivvy_after_rules }}"
@@ -18,6 +40,7 @@
   when: maildivvy_docker_block_check is changed
   block:
     - name: Keep a pre-change copy of after.rules
+      when: maildivvy_docker_block_pending.stdout != 'active'
       ansible.builtin.copy:
         src: "{{ maildivvy_after_rules }}"
         dest: "{{ maildivvy_after_rules_copy }}"
@@ -25,6 +48,7 @@
         mode: preserve
 
     - name: Clear a revert unit an earlier run left behind
+      when: maildivvy_docker_block_pending.stdout != 'active'
       ansible.builtin.shell: |
         systemctl stop {{ maildivvy_docker_block_revert_unit }}.timer {{ maildivvy_docker_block_revert_unit }}.service
         systemctl reset-failed {{ maildivvy_docker_block_revert_unit }}.timer {{ maildivvy_docker_block_revert_unit }}.service
@@ -32,6 +56,7 @@
       changed_when: false
 
     - name: Arm the self-revert that restores the copy, before editing
+      when: maildivvy_docker_block_pending.stdout != 'active'
       ansible.builtin.command:
         argv:
           - systemd-run
@@ -60,10 +85,14 @@
 # runtime's FORWARD jump holds it, so once the runtime's own chains exist that jump
 # comes back too, first in FORWARD, where the runtime puts it. Only chains the file
 # declares are touched, never INPUT, so this needs no timer and no new session.
-- name: Load the block again if the kernel lost its chains
+# Under an earlier run's timer they are loaded whatever they hold: that run may have been
+# killed between its edit and its load, and the old chains would fail every run that finds
+# its timer armed, each giving it its whole time again.
+- name: Load the block again if the kernel lost its chains, or an earlier run left them unproved
   ansible.builtin.shell: |
     set -eo pipefail
-    if iptables -w -S DOCKER-USER >/dev/null 2>&1 && iptables -w -S maildivvy-docker-deny >/dev/null 2>&1; then
+    if [ '{{ maildivvy_docker_block_pending.stdout }}' != active ] \
+        && iptables -w -S DOCKER-USER >/dev/null 2>&1 && iptables -w -S maildivvy-docker-deny >/dev/null 2>&1; then
         exit 0
     fi
     {{ maildivvy_docker_block_load }}
@@ -89,7 +118,9 @@
 
 - name: Close the SSH connection in use
   ansible.builtin.meta: reset_connection
-  when: maildivvy_docker_block_check is changed and maildivvy_firewall_confirmation == 'new-session'
+  when:
+    - maildivvy_docker_block_check is changed or maildivvy_docker_block_pending.stdout == 'active'
+    - maildivvy_firewall_confirmation == 'new-session'
 
 - name: Open a new session after the load
   ansible.builtin.ping:
@@ -136,3 +167,9 @@
       - maildivvy_after_rules_stat.stat.mode == '0640'
       - maildivvy_after_rules_stat.stat.pw_name == 'root' and maildivvy_after_rules_stat.stat.gr_name == 'root'
     quiet: true
+
+- name: No revert timer is left armed
+  ansible.builtin.command: systemctl is-active {{ maildivvy_docker_block_revert_unit }}.timer
+  register: maildivvy_docker_block_timer_after
+  changed_when: false
+  failed_when: maildivvy_docker_block_timer_after.stdout == 'active'

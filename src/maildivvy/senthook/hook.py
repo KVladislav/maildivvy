@@ -33,13 +33,15 @@ hour are asked for, and the one whose bytes are the bytes this program was hande
 appended message. Nothing is guessed: a
 lookup that finds no file records nothing.
 
-⛔ THE "ALREADY RECORDED" CHECK MATCHES ONLY ROWS WITH NO ARCHIVE NUMBER. The provider's feed serves relayed mail back, and the pass records that copy under
-the same Message-ID WITH an archive UID. A check by (domain,
-Message-ID) alone would read the feed's copy as this message and leave the sender's own
-mail with no name under `Sent/`, in exactly the window where the feed's copy arrives
-first. A message with no Message-ID has no such key at all: what keeps its second run
-from writing a second row is the name this program itself made, which is checked before
-anything else is done.
+⛔ THE "ALREADY RECORDED" CHECK MATCHES ONLY THIS PERSON'S ROWS WHOSE STATE IS `sent`. A row of the same Message-ID that another person sent is their copy: read as
+this one, it left the message with no name in the archive and no row, and a line that is
+no failure to count. The provider's feed serves relayed mail back, and the pass records
+that copy under the same Message-ID as an incoming message. A
+check by (domain, Message-ID) alone would read the feed's copy as this message and leave
+the sender's own mail with no name under `Sent/`, in exactly the window where the feed's
+copy arrives first. A message with no Message-ID has no such key at all: what keeps its
+second run from writing a second row is the name this program itself made, which is
+checked before anything else is done.
 
 ⛔ THE LEDGER'S RULES ARE THE PASS'S OWN FUNCTIONS. The sender, the date and the
 unfolding of a header are `lib/headers.py`'s, the archive's name is made by
@@ -50,9 +52,8 @@ about one message. The hook imports none of the pass itself, and so nothing of t
 delivery filter or the scanners' client with it.
 """
 
-import email
+import io
 import os
-import re
 import sys
 from pathlib import Path
 from typing import NamedTuple
@@ -72,27 +73,29 @@ STORE_ROOT = store.STORE_ROOT
 # a busy Sent from being read in full.
 RECENT = "1h"
 CANDIDATES = 50
+# The longest Message-ID looked up, in bytes: Linux takes no argument over 128 KiB.
+LOOKED_UP_MOST = 64 * 1024
 FIELDS = ("uid", "storageid", "size.virtual")  # size.virtual is the CRLF size, stdin's own
-
-HEADER_END = re.compile(rb"\r?\n\r?\n")
 
 DOMAIN_ID = "SELECT id FROM domain WHERE label = %s"
 MAILBOX_ID = """
     SELECT m.id FROM mailbox m JOIN account a ON a.id = m.account_id
      WHERE a.login = %s AND m.domain_id = %s
 """
-# ⛔ `archive_uid IS NULL`: the feed's copy of this same sending is not this message.
+# ⛔ `state = 'sent'`: the feed's copy of this same sending is not this message.
+# The delivery row: nor is what another person sent.
 RECORDED = """
-    SELECT id FROM message
-     WHERE domain_id = %s AND message_id_header = %s AND archive_uid IS NULL
-     ORDER BY id LIMIT 1
+    SELECT m.id FROM message m JOIN delivery d ON d.message_id = m.id
+     WHERE m.domain_id = %s AND m.message_id_header = %s AND m.state = 'sent'
+       AND d.mailbox_id = %s
+     ORDER BY m.id LIMIT 1
 """
-# No archive UID: an outgoing message has no name in the archive's INBOX, so the bulk
-# selectors, which require one, never pick it up.
+# `sent`: an outgoing message has no name in the archive's INBOX, so the bulk selectors,
+# which take a received message's states, never pick it up.
 RECORD = """
-    INSERT INTO message (domain_id, message_id_header, archive_uid, state, message_date,
-                         sender, subject, is_spam)
-    VALUES (%s, %s, NULL, 'delivered', %s, %s, %s, false) RETURNING id
+    INSERT INTO message (domain_id, message_id_header, state, message_date, sender, subject,
+                         is_spam)
+    VALUES (%s, %s, 'sent', %s, %s, %s, false) RETURNING id
 """
 
 
@@ -139,18 +142,22 @@ def archive_folder(account):
 def read_message(raw):
     """The header block's first occurrence of each name the ledger keeps.
 
-    Only the header block is parsed, and it is decoded with replacement: a header that
-    is not UTF-8 is a message to record, not a message to lose, and the
-    body is never decoded at all.
+    ⛔ READ AS DOVECOT READS IT, by `headers.values`, never by the `email` package, which
+    ends a line at a bare CR and the whole block at a line with no colon: the Message-ID it
+    then read was not the one Dovecot holds, and the message got no name in the archive. A
+    header that is not UTF-8 is a message to record, not a message to lose, and
+    the body is never decoded at all.
+
+    ⛔ AND AS FAR AS THE PASS READS IT, counted in the bytes the file holds: a header one of the
+    two reads and the other does not is one message with two Message-IDs.
     """
-    end = HEADER_END.search(raw)
-    head = raw[:end.start()] if end else raw
-    parsed = email.message_from_string(head.decode("utf-8", "replace"))
+    head = normalise(raw[:2 * headers.READ_AT_MOST])[:headers.READ_AT_MOST]
+    read = headers.values(headers.lines_of(io.BytesIO(head)), ("message-id", "subject", "from", "date"))
     return Outgoing(
-        message_id=headers.first_occurrence(parsed.get("Message-ID")) or None,
-        subject=headers.first_occurrence(parsed.get("Subject")) or None,
-        sender=headers.sender_of(parsed.get("From")),
-        date=headers.date_of(parsed.get("Date")),
+        message_id=headers.first_occurrence(read["message-id"]) or None,
+        subject=headers.subject_of(read["subject"]),
+        sender=headers.sender_of(read["from"]),
+        date=headers.date_of(read["date"]),
     )
 
 
@@ -178,11 +185,11 @@ def newest(records, raw):
     """The record of the appended message: the newest UID, among those of its size.
 
     doveadm's `size.virtual` is the size of the form this program is handed, so a
-    candidate of another size is another message. Where nothing carries a size, the
-    newest answer is the append that has just happened.
+    candidate of another size is another message, and none of its size is none: the search
+    matches any Message-ID that holds the text it is given. Where nothing carries a size,
+    the newest answer is the append that has just happened.
     """
-    sized = [r for r in records if str(r.get("size.virtual", "")) == str(len(raw))]
-    pool = sized or list(records)
+    pool = [r for r in records if str(r.get("size.virtual") or len(raw)) == str(len(raw))]
     return max(pool, key=lambda r: int(r["uid"])) if pool else None
 
 
@@ -202,13 +209,19 @@ def source_of(login, domain, account, raw, message_id, root=None):
     With a Message-ID, that header is what is looked up. Without one, the messages saved
     in the last hour are the candidates and the appended message is the one whose bytes
     are the bytes on stdin.
+
+    ⛔ So is one whose Message-ID Dovecot's search does not find: it compares the header
+    decoded, and an encoded word, a NUL, a bare CR or a cut-off character in it matches no
+    spelling of ours (measured on 2.4.2). The client sent the message all the same. And so
+    is one over `LOOKED_UP_MOST`, which no argument of a command can hold.
     """
     root = STORE_ROOT if root is None else root
-    if message_id:
+    chosen = None
+    too_long = bool(message_id) and len(os.fsencode(message_id)) > LOOKED_UP_MOST
+    if message_id and not too_long:
         records = doveadm.fetch(login, ONLY_MAILBOX, FIELDS, "header", "message-id", message_id)
         chosen = newest(records, raw)
-        if chosen is None:
-            raise Refused(f"no file in {login}'s {ONLY_MAILBOX} for Message-ID {message_id}")
+    if chosen is not None:
         path = _resolve(domain, account, chosen, root)
         if path is None:
             raise Refused(f"storage id {chosen['storageid']!r} of {login}'s {ONLY_MAILBOX} "
@@ -221,8 +234,10 @@ def source_of(login, domain, account, raw, message_id, root=None):
         path = _resolve(domain, account, record_, root)
         if path is not None and same_message(raw, path):
             return path
+    looked_up = ("a Message-ID too long to look up" if too_long
+                 else f"Message-ID {message_id} finds none" if message_id else "no Message-ID to look up")
     raise Refused(f"no message saved in {login}'s {ONLY_MAILBOX} in the last {RECENT} holds "
-                  f"the {len(raw)} bytes this hook was handed (no Message-ID to look up)")
+                  f"the {len(raw)} bytes this hook was handed ({looked_up})")
 
 
 def archive_folders(domain, account, root):
@@ -276,10 +291,10 @@ def record(conn, domain, account, folder, outgoing, source, root):
 
         stored = messageid.stored(outgoing.message_id)
         if stored:
-            cur.execute(RECORDED, (domain_id, stored))
+            cur.execute(RECORDED, (domain_id, stored, mailbox_id))
             found = cur.fetchone()
             if found is not None:
-                return None  # already recorded, by this hook; nothing to add
+                return None  # already recorded, as this person's; nothing to add
 
         cur.execute(RECORD, (domain_id, stored, outgoing.date, outgoing.sender, outgoing.subject))
         message_id = cur.fetchone()[0]
@@ -317,6 +332,18 @@ def perform(argv, raw, environ, root):
         log(f"{login}: {folder} holds this message already ({Path(named).name}); nothing to add")
         return
 
+    try:
+        enter(login, domain, account, folder, outgoing, source, root)
+    except Refused:
+        raise
+    except Exception as err:
+        # the message by its file: never by its sender and subject, which the database's text holds
+        raise Refused(f"{login}: {ONLY_MAILBOX}'s {store.base_name(source)} is not recorded: "
+                      f"{db.said(err)}") from err
+
+
+def enter(login, domain, account, folder, outgoing, source, root):
+    """Record the message on a connection of its own; what was not committed goes with it."""
     conn = db.connect(CONSUMER)
     try:
         message_id = record(conn, domain, account, folder, outgoing, source, root)
@@ -326,9 +353,6 @@ def perform(argv, raw, environ, root):
         else:
             log(f"{login}: named {outgoing.message_id or 'a message with no Message-ID'} "
                 f"in {store.ARCHIVE}@{domain}'s {folder}")
-    except BaseException:
-        conn.rollback()
-        raise
     finally:
         conn.close()
 
@@ -336,13 +360,13 @@ def perform(argv, raw, environ, root):
 def main(argv=None, raw=None, environ=None, root=None):
     """⛔ Returns 0 whatever happens. The stdin is read before anything else."""
     argv = list(sys.argv[1:] if argv is None else argv)
-    if raw is None:
-        raw = sys.stdin.buffer.read()
     environ = os.environ if environ is None else environ
     try:
+        if raw is None:
+            raw = sys.stdin.buffer.read()
         perform(argv, raw, environ, STORE_ROOT if root is None else root)
     except (Refused, config.ConfigError, doveadm.DoveadmError) as err:
         failed(str(err))
     except Exception as err:  # noqa: BLE001 - nothing whatever fails the client's APPEND
-        failed(f"{type(err).__name__}: {err}")
+        failed(db.said(err))
     return 0

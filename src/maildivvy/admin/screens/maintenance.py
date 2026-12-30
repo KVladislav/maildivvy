@@ -5,7 +5,7 @@ hangs off a fetch-screen row and the archive listing off a domain; those live wi
 own screens.
 
 ⛔ **THE NUMBER THE SCREEN STATES IS COUNTED BY THE PIPELINE'S OWN SELECTOR**, imported
-from `fanout/requests.py` rather than written a second time.
+from `fanout/linking.py` rather than written a second time.
 Measured on the predecessor: with the range's end bound left to each caller, the
 screen counted to the last second of the day and the request delivered to midnight, so
 every single-day range stated a number and delivered nothing. One text, one bound, both
@@ -16,24 +16,22 @@ range with blank fields quietly became most of the archive without the warning t
 of it" carries. "All of it" is still a wide EXPLICIT pair, so its size is knowable before
 it runs.
 
-⛔ **DELIVERING BY ID REFUSES AN ID OUTSIDE THE MAILBOX'S DOMAIN**. The source journaled and queued any number typed, and only the pipeline could fail
+⛔ **DELIVERING BY ID REFUSES AN ID OUTSIDE THE MAILBOX'S DOMAIN**. The predecessor journaled and queued any number typed, and only the pipeline could fail
 it. Here the row is read first, and a message of another domain never becomes a request.
 """
-
-from datetime import date
 
 from flask import g, request
 
 from maildivvy.admin import app, validate
 from maildivvy.admin.screens import common, mailboxes
-from maildivvy.fanout import requests as pipeline
+from maildivvy.fanout import linking
 
 record = common.record
 
 # "All of it" is a wide pair and never an absent one: both ends are plain
 # calendar days, so what it will deliver has a number before it runs.
 WIDE_SINCE = "0001-01-01"
-WIDE_UNTIL = pipeline.WIDE_UNTIL
+WIDE_UNTIL = linking.WIDE_UNTIL
 
 NOT_A_NUMBER = "A message id is a number; the archive listing shows them."
 WRONG_DOMAIN = ("Message {message_id} is not a message of {label}, which is the domain "
@@ -41,6 +39,8 @@ WRONG_DOMAIN = ("Message {message_id} is not a message of {label}, which is the 
                 "messages.")
 NO_MESSAGE = ("There is no message {message_id}. The archive listing shows the ids of "
               "this domain's messages.")
+SENT = ("Message {message_id} was sent from {label}, not received: it is in its sender's Sent "
+        "folder.")
 # A release is the only way a withheld message reaches anybody
 WITHHELD = ("Message {message_id} is withheld. Only a release gives a withheld message to "
             "anybody, and a release gives it to everybody who receives in the domain.")
@@ -103,7 +103,7 @@ given, and &mdash; unless the domain lets spam reach people &mdash; that are not
 
 def default_range(today=None):
     """From the first of the previous month, to today: the range the form opens with."""
-    today = today or date.today()
+    today = today or common.today()
     first = today.replace(day=1)
     previous = (first.replace(year=first.year - 1, month=12) if first.month == 1
                 else first.replace(month=first.month - 1))
@@ -113,7 +113,7 @@ def default_range(today=None):
 def count(conn, box, since, until):
     """How many a top-up over this range would deliver, by the pipeline's own count."""
     with conn.cursor() as cursor:
-        return pipeline.count_for(cursor, box["id"], box["domain_id"], since, until)
+        return linking.count_for(cursor, box["id"], box["domain_id"], since, until)
 
 
 def typed_range(values):
@@ -186,6 +186,8 @@ def register(app_):
             # and a failed request rather than a sentence
             return card(conn, box, WRONG_DOMAIN.format(message_id=message_id,
                                                        label=box["label"]), typed)
+        if found["state"] == "sent":
+            return card(conn, box, SENT.format(message_id=message_id, label=box["label"]), typed)
         if found["state"] == "withheld":
             return card(conn, box, WITHHELD.format(message_id=message_id), typed)
         asked = common.ask_once(conn, "deliver_one", box["address"],

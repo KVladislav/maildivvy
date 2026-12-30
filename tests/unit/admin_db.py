@@ -18,6 +18,7 @@ import json
 import re
 import threading
 import time
+from html.parser import HTMLParser
 
 import pytest
 
@@ -46,6 +47,30 @@ def main_of(answer):
     """The page's `main`, where a screen's own words are, without the shell around it."""
     html = text(answer)
     return html.split("<main>", 1)[1].split("</main>", 1)[0] if "<main>" in html else html
+
+
+class Fields(HTMLParser):
+    """What a browser would send of the form that posts to `action`, untouched."""
+
+    def __init__(self, page, action):
+        super().__init__()
+        self.action, self.inside, self.sent = action, False, {}
+        self.feed(page)
+
+    def handle_starttag(self, tag, attributes):
+        attributes = dict(attributes)
+        if tag == "form":
+            self.inside = attributes.get("action") == self.action
+        if tag == "input" and self.inside and (attributes.get("type") not in ("radio", "checkbox")
+                                               or "checked" in attributes):
+            self.sent[attributes["name"]] = attributes.get("value", "")
+
+
+def opened_form(browser, path, action):
+    """The fields of the form posting to `action` on the page at `path`, as it was opened."""
+    fields = Fields(text(browser.get(path)), action).sent
+    assert fields, "the control: the page has the form"
+    return fields
 
 
 class Browser:
@@ -112,16 +137,18 @@ def scene(database):
     ids["ivan"] = add_person(database, "ivan")
     ids["office_external"] = sql(
         "INSERT INTO external_mailbox (address, address_canonical, pop3_host, smtp_host, "
-        "credential, state, last_fetch_at, last_fetch_status) VALUES "
-        "('office@example.org', 'office@example.org', 'pop.example.org', "
-        "'smtp.example.org', 'provider-secret', 'deactivated', now() - interval '1 hour', 'ok') "
-        "RETURNING id")
+        "credential, state) VALUES ('office@example.org', 'office@example.org', "
+        "'pop.example.org', 'smtp.example.org', 'provider-secret', 'deactivated') RETURNING id")
+    database.left(ids["office_external"], "last_fetch_at = now() - interval '1 hour', "
+                                          "last_fetch_status = 'ok'")
     ids["free_external"] = sql(
         "INSERT INTO external_mailbox (address, address_canonical, pop3_host, smtp_host, "
-        "state, last_fetch_status, last_fetch_cause, last_fetch_detail, frozen_since) "
-        "VALUES ('Shop@Example.org', 'shop@example.org', 'pop.example.org', "
-        "'smtp.example.org', 'active', 'error', 'stuck_message', 'a message <b>stuck</b>', "
-        "now() - interval '2 days') RETURNING id")
+        "state) VALUES ('Shop@Example.org', 'shop@example.org', 'pop.example.org', "
+        "'smtp.example.org', 'active') RETURNING id")
+    database.left(ids["free_external"],
+                  "last_fetch_status = 'error', last_fetch_cause = 'stuck_message', "
+                  "last_fetch_detail = 'a message <b>stuck</b>', "
+                  "frozen_since = now() - interval '2 days'")
     ids["sales"] = sql("INSERT INTO domain (label, archive_password_hash) VALUES "
                        "('sales', %s) RETURNING id", (hashed("an-archive-password"),))
     ids["office"] = sql("INSERT INTO domain (label, archive_password_hash, external_mailbox_id) "
@@ -132,12 +159,12 @@ def scene(database):
     ids["petr_sales"] = sql("INSERT INTO mailbox (account_id, domain_id) VALUES (%s, %s) "
                             "RETURNING id", (ids["petr"], ids["sales"]))
     ids["delivered"] = sql(
-        "INSERT INTO message (domain_id, message_id_header, archive_uid, sender, subject, "
-        "message_date) VALUES (%s, '<one@example.org>', 1, 'anna@example.org', "
+        "INSERT INTO message (domain_id, message_id_header, archive_base, sender, subject, "
+        "message_date) VALUES (%s, '<one@example.org>', 'one', 'anna@example.org', "
         "'Quarterly figures', '2026-11-02 09:15+00') RETURNING id", (ids["sales"],))
     ids["withheld"] = sql(
-        "INSERT INTO message (domain_id, message_id_header, archive_uid, state, withheld_id, "
-        "sender, subject, is_spam, spam_score) VALUES (%s, '<two@example.org>', 2, "
+        "INSERT INTO message (domain_id, message_id_header, archive_base, state, withheld_id, "
+        "sender, subject, is_spam, spam_score) VALUES (%s, '<two@example.org>', 'two', "
         "'withheld', 'w-2', 'spam@example.net', 'You <i>won</i>', true, 12.5) RETURNING id",
         (ids["sales"],))
     database.sql("INSERT INTO delivery (message_id, mailbox_id, state, linked_at) "
@@ -211,7 +238,7 @@ def made_once(cluster, tmp_path_factory):
 def app_db(made_once, database, tmp_path):
     """The application on this test's database, with a throttle and health files of its
     own. A test that adds routes makes its own with `make_app`."""
-    made_once.config.update(MAILDIVVY_ETC=database.etc, MAILDIVVY_THROTTLE=throttle.Throttle(),
+    made_once.config.update(MAILDIVVY_ETC=database.etc, MAILDIVVY_THROTTLE=throttle.SignIns(),
                             MAILDIVVY_HEALTH_REPORT=tmp_path / "health.json",
                             MAILDIVVY_HEALTH_CONF=tmp_path / "health.conf",
                             MAILDIVVY_HEALTH_TIMER=tmp_path / "health.timer")

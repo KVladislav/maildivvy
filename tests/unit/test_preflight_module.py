@@ -36,7 +36,11 @@ def test_an_empty_value_counts_as_missing():
 @pytest.mark.parametrize("name, value", [
     ("hostname", "Mail_01"),
     ("hostname", "mail.example.test"),
+    ("hostname", "mail\n"),
     ("cert_name", "mail"),
+    ("cert_name", "mail.example.test\n"),
+    ("acme_email", "admin@example.test\n"),
+    ("store_disk", "/dev/xvdb\n"),
     ("cert_name", "-mail.example.test"),
     ("vmail_uid", 0),
     ("vmail_uid", 1000),
@@ -55,6 +59,14 @@ def test_an_empty_value_counts_as_missing():
 def test_a_malformed_setting_is_refused(name, value):
     errors = setting_errors({**GOOD, name: value})
     assert len(errors) == 1 and errors[0].startswith(f"malformed {name}:"), errors
+
+
+def test_an_administrator_network_listed_twice_is_refused_by_name():
+    """The firewall keeps one rule for both, and step 3 then failed saying that a rule
+    appears more often than it was written, which names no setting."""
+    twice = setting_errors({**GOOD, "admin_networks": ["203.0.113.7", "192.0.2.0/24", "203.0.113.7/32"]})
+    assert len(twice) == 1 and twice[0].startswith("ambiguous admin_networks: 203.0.113.7/32 is listed"), twice
+    assert setting_errors({**GOOD, "admin_networks": ["203.0.113.7", "192.0.2.0/24"]}) == []
 
 
 def test_numbers_may_arrive_as_strings():

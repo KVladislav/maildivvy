@@ -1,0 +1,40 @@
+Maildivvy's change to mpop 1.4.23, applied before it is built (roles/mpop).
+
+Asked for new messages only, mpop takes a server that refuses UIDL, or does not name it
+in CAPA, for one where every message is new: it retrieves the whole mailbox, and then
+ends by a signal on the list of identifiers it does not have, without saving its state.
+The next run does it again. With this change it always asks for the identifiers when
+`only_new` is on, and a refusal ends the session before any message is asked for.
+
+`mpop --version` says "Patched for Maildivvy: 1" below the version: that line is how the
+role knows a binary built without it. A change to this file raises the number.
+
+--- a/src/mpop.c
++++ b/src/mpop.c
+@@ -877,7 +877,7 @@
+     /* retrieve the UIDs */
+     if (session->total_number > 0)
+     {
+-        if ((session->cap.flags & POP3_CAP_CAPA)
++        if (!acc->only_new && (session->cap.flags & POP3_CAP_CAPA)
+                 && !(session->cap.flags & POP3_CAP_UIDL))
+         {
+             /* the POP3 server does not support UIDL */
+@@ -885,7 +885,8 @@
+         else if ((e = pop3_uidl(session, uidl->uids, uidl->n, acc->only_new,
+                         &mpop_retrmail_abort, errmsg, errstr)) != POP3_EOK)
+         {
+-            if (e != POP3_EUNAVAIL)
++            /* Maildivvy: with no UIDs every message would be a new one */
++            if (e != POP3_EUNAVAIL || acc->only_new)
+             {
+                 mpop_endsession(session, 0);
+                 return pop3_exitcode(e);
+@@ -2328,6 +2329,7 @@
+     if (print_version)
+     {
+         printf(_("%s version %s\n"), PACKAGE_NAME, VERSION);
++        printf("Patched for Maildivvy: 1\n");
+         printf(_("Platform: %s\n"), PLATFORM);
+         /* TLS/SSL support */
+         printf(_("TLS/SSL library: %s\n"),

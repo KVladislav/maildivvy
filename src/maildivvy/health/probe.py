@@ -19,18 +19,30 @@ class Unreadable(Exception):
     """A reading that could not be taken. The message says what was asked and why."""
 
 
+def lines(text):
+    """`text`'s lines, ended by a newline and by nothing else.
+
+    ⛔ NEVER `splitlines()` ON A LOG OR A QUEUE. It also ends a line at U+2028 and U+0085,
+    which a sender may put in a Message-ID and a relay in its refusal: what follows then
+    reads as a line of its own, wholly a stranger's."""
+    found = text.split("\n")
+    return found if found[-1] else found[:-1]
+
+
 def command(argv, timeout=TIMEOUT, input=None, check=False):
-    """Run `argv` (never through a shell) and return the finished process.
+    """Run `argv` (never through a shell) and return the finished process, its output
+    as text with no line ending translated: a carriage return stays one (`lines`).
 
     ⛔ The exit code is read from the process itself, never through a pipe.
     """
     try:
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, input=input,
-                              errors="replace")
+        done = subprocess.run(argv, capture_output=True, timeout=timeout,
+                              input=None if input is None else input.encode())
     except FileNotFoundError:
         raise Unreadable(f"{argv[0]} is not installed") from None
     except (OSError, subprocess.SubprocessError) as err:
         raise Unreadable(f"{' '.join(argv[:3])}: {err}") from None
+    done.stdout, done.stderr = (said.decode("utf-8", "replace") for said in (done.stdout, done.stderr))
     if check and done.returncode != 0:
         said = (done.stderr or done.stdout).strip().splitlines()
         raise Unreadable(f"{' '.join(argv[:3])} exited {done.returncode}"
@@ -88,16 +100,16 @@ def timestamp(value):
     return moment.astimezone()  # the machine's own zone, as systemd printed it
 
 
-def journal(since, *match, until=None):
+def journal(since, *match, until=None, output="cat"):
     """The journal's messages since `since`, for the given `FIELD=value` matches or `-u`
-    units, as a list of strings.
+    units, as a list of strings; `output` is journalctl's own, for a reader of whole lines.
 
     ⛔ THE WINDOW IS WRITTEN OUT AS AN EPOCH, never as a clock time:
     `--since '23:36'` is resolved against today, so after midnight the window lies in the
     future and the answer is `-- No entries --` with exit 0 - exactly what a quiet,
     healthy machine looks like. A caller pairs every must-be-empty window with a control.
     """
-    argv = ["journalctl", "--no-pager", "--quiet", "-o", "cat",
+    argv = ["journalctl", "--no-pager", "--quiet", "-o", output,
             f"--since=@{int(since.timestamp())}"]
     if until is not None:
         argv.append(f"--until=@{int(until.timestamp())}")
@@ -105,7 +117,7 @@ def journal(since, *match, until=None):
     done = command(argv, timeout=120)
     if done.returncode != 0:
         raise Unreadable(f"journalctl exited {done.returncode}: {done.stderr.strip()[:200]}")
-    return done.stdout.splitlines()
+    return lines(done.stdout)
 
 
 def finished_start_job(lines):
@@ -132,7 +144,7 @@ def last_start_job(unit, entries=20):
                     f"UNIT={unit}", "JOB_TYPE=start"], timeout=120)
     if done.returncode != 0:
         raise Unreadable(f"journalctl exited {done.returncode}: {done.stderr.strip()[:200]}")
-    return finished_start_job([line for line in done.stdout.splitlines() if line.strip()])
+    return finished_start_job([line for line in lines(done.stdout) if line.strip()])
 
 
 def tls_context(cafile):

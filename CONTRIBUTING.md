@@ -26,10 +26,10 @@ then closed with a note naming the release that carries it, and the changelog li
   `ruff check` first, with the rules in `pyproject.toml`; a finding is fixed, or marked in
   place with `# noqa: <rule>` and the reason.
 - A change to the database is a new migration in `schema/`, never an edit of
-  `0001_initial.sql`. An upgrade applies it while the previous release's programs still
-  run, so it only adds: a drop, a rename, a retyped column, a new constraint an old writer
-  can break waits for the release after the one that stopped using what it removes, and
-  says why in a `-- previous release:` comment. The applier refuses one that does not.
+  `0001_initial.sql`. An upgrade applies it with every program that reads the database
+  stopped, so it may drop or rename what the previous release used. A column is dropped
+  with `RESTRICT`, in a file whose `-- rollback:` comment says how it comes back. A change
+  to a grant changes `src/maildivvy/lib/check_grants.sql` in the same commit.
 - Keep a pull request to one change. Say what it fixes or adds and why.
 - Changes to the installation roles should still pass `make lint`: `ansible-lint`, with
   the exceptions `.ansible-lint-ignore` lists and says why, and

@@ -4,8 +4,8 @@
     sudo ./maildivvy-install --secrets-on-stdin < <secrets file>
 
 It checks the machine and the release before anything changes, and reads which version
-is installed: it installs, re-proves the same version, upgrades (step 1's checks, a backup, then
-the new migrations and every step) or refuses (upgrade.py). It then installs ansible-core
+is installed: it installs, re-proves the same version, upgrades (step 1's checks, a backup, then,
+with mail stopped, the new migrations and every step) or refuses (upgrade.py). It then installs ansible-core
 from Ubuntu, takes the settings from /etc/maildivvy/install.yml or asks for them (and
 writes the file), asks for the secrets, runs the installation steps on this machine,
 records the version and ends with what is left to do. The whole output is logged under
@@ -13,7 +13,9 @@ records the version and ends with what is left to do. The whole output is logged
 """
 
 import argparse
+import contextlib
 import datetime
+import fcntl
 import json
 import os
 import signal
@@ -27,8 +29,11 @@ from pathlib import Path
 from maildivvy.backup.archive import stamp_of
 from maildivvy.installer import FAILED, REFUSED, Refusal, checks, manifest, prompts, run, settings, shown, upgrade
 
+import maildivvy_hold   # ansible/library: maildivvy-install puts it on the path
+
 APT_TRIES = 3        # a fresh machine's own apt run (cloud-init, the daily timers) may hold its locks
 APT_WAIT = 30
+LOCK = maildivvy_hold.LOCK   # held for as long as an installer, its step or a control machine's run goes
 
 
 def parse(argv):
@@ -44,7 +49,48 @@ def parse(argv):
 
 
 def say(text):
-    print(text, flush=True)
+    """A line on the screen. A hangup leaves none to say it on, and what unwinds then, the
+    programs an upgrade starts again among it, must not end at a line it cannot print."""
+    try:
+        print(text, flush=True)
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def only_one():
+    """The lock that one installer at a time holds, as an open descriptor; a Refusal naming the
+    process that has it. Two would each take the other's records for a killed run's, and
+    start mail under its migrations. The play's own processes hold it too (run.run_playbook):
+    an installer that was killed outright leaves its step running."""
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refusal(maildivvy_hold.refusal(os.read(fd, 400).decode())) from None
+        os.ftruncate(fd, 0)
+        os.write(fd, f"process {os.getpid()}, begun {datetime.datetime.now(datetime.UTC):%Y-%m-%d %H:%M} UTC\n".encode())
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def upgrades_held(write, log):
+    """Ubuntu's own upgrades held for the block, under the lock: one that fired in it would
+    restart PostgreSQL beneath a step, or with mail stopped. A run killed in the block has
+    them given back by the hold itself (maildivvy_hold)."""
+    try:
+        timers = maildivvy_hold.hold_for_the_installer(say=write)
+    except maildivvy_hold.Unheld as err:
+        raise upgrade.Failed(str(err)) from None
+    log.write(f"held until this run ends: {', '.join(timers) or 'none of the timers of Ubuntu upgrades ran'}\n")
+    try:
+        yield
+    finally:
+        for timer in maildivvy_hold.release(timers):
+            write(f"{timer} did not start again, so Ubuntu's own upgrades do not run: sudo systemctl start {timer}")
 
 
 def read_os_release():
@@ -138,7 +184,7 @@ def load_or_ask(args, stdin, console, write):
     return values, secrets
 
 
-def run_install(root, args, values, secrets, log, log_path, write, plan):
+def run_install(root, args, values, secrets, log, log_path, write, plan, lock):
     """The steps on this machine, as the plan says; 0 when every step passed, else FAILED."""
     if values.get("maildivvy_firewall_confirmation") == "ssh-login":
         write(f"Steps 3 and 4 wait, when they change the firewall, for a NEW SSH login from "
@@ -149,11 +195,11 @@ def run_install(root, args, values, secrets, log, log_path, write, plan):
     given = run.run_values(values, secrets, args.insecure_test_certificate, paused=plan.action == "upgrade",
                            base=os.environ)
 
-    def steps(preflight_only=False):
+    def steps(tags=(), mail_stopped=False):
         screen = run.Screen(run.site_steps((Path(root) / "ansible" / "site.yml").read_text()), write)
-        with run.values_file(given) as path:
-            return run.run_playbook(run.playbook_argv(root, path, preflight_only), run.environment(root, os.environ),
-                                    log, screen, started=lambda: path.unlink(missing_ok=True))
+        with run.values_file({**given, **({settings.MAIL_STOPPED: True} if mail_stopped else {})}) as path:
+            return run.run_playbook(run.playbook_argv(root, path, tags), run.environment(root, os.environ),
+                                    log, screen, started=lambda: path.unlink(missing_ok=True), held=(lock,))
 
     if finish(plan, root, steps, write, log, store_copy=bool(values.get("maildivvy_backup_store_copy"))) != 0:
         write(f"The full log: {log_path}")
@@ -179,24 +225,32 @@ def finish(plan, root, steps, write, log, store_copy=True, systemd=None):
     return 0
 
 
+STOPS = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
+
+
 class Stopped(BaseException):
-    """A hangup or a SIGTERM: the run unwinds through every `finally`, the upgrade's pause
-    among them, instead of ending where it stands. A BaseException, so no handler
-    of a failure takes it for one and prints a way back."""
+    """Ctrl-C, a hangup or a SIGTERM: the run unwinds through every `finally`, the upgrade's
+    pause among them, instead of ending where it stands. A BaseException, so no
+    handler of a failure takes it for one and prints a way back."""
 
 
 def _stopped(signum, frame):
+    # one is enough: a second would end what the first one unwinds, mail being started again
+    for told in STOPS:
+        signal.signal(told, signal.SIG_IGN)
     raise Stopped(f"told to stop (signal {signum})")
 
 
 def stop_on_signals():
     """⛔ SIGHUP'S DEFAULT ENDS THE PROCESS WITHOUT ITS `finally`. An SSH session that dropped
-    outside tmux left an upgrade's timers stopped and its record for good, read by health
-    as a pause no run would end. Unwound, the pause resumes them unless the upgrade's
-    migrations hold them (installer/upgrade.py). Ctrl-C is Python's KeyboardInterrupt
-    already."""
-    for signum in (signal.SIGHUP, signal.SIGTERM):
-        signal.signal(signum, _stopped)
+    outside tmux left an upgrade's record for good, read by health as a pause no run would
+    end. Unwound, the pause ends unless the upgrade's migrations hold it
+    (installer/upgrade.py). Ctrl-C with them: Python's own handler lets
+    a second one end what the first unwinds. One ignored from the start stays so: `nohup`
+    asks for a run that outlives its session by exactly that."""
+    for signum in STOPS:
+        if signal.getsignal(signum) != signal.SIG_IGN:
+            signal.signal(signum, _stopped)
 
 
 def main(argv, root, write=say):
@@ -204,22 +258,29 @@ def main(argv, root, write=say):
     root = Path(root)
     problems = checks.machine_problems(read_os_release(), os.geteuid()) + manifest.problems(root)
     if not problems:
-        try:   # read-only: the version files and the database's schema_version
-            release = upgrade.release_version(root)
-            plan = upgrade.decide(upgrade.installed(release), release)
+        try:
+            with only_one() as lock:
+                # read-only: the version files and the database's schema_version
+                release = upgrade.release_version(root)
+                plan = upgrade.decide(upgrade.installed(release), release)
+                return carry_out(plan, root, args, write, lock)
         except Refusal as refusal:
             problems = str(refusal).splitlines()
-    if problems:
-        for problem in problems:
-            write(f"refused: {problem}")
-        write("nothing was changed")
-        return REFUSED
+    for problem in problems:
+        write(f"refused: {problem}")
+    write("nothing was changed")
+    return REFUSED
+
+
+def carry_out(plan, root, args, write, lock):
+    """What was decided, with its log, its settings and its secrets; the exit code."""
     log_path, log = prepare_log()
-    with log:
+    with log, contextlib.ExitStack() as until_it_ends:
         log.write(f"maildivvy-install from {root}, {datetime.datetime.now(datetime.UTC).isoformat()}\n")
         write(f"the full log: {log_path}")
         write(plan.says())
         try:
+            until_it_ends.enter_context(upgrades_held(write, log))
             install_ansible(log, write)
         except upgrade.Failed as failure:
             write(f"failed: {failure}")
@@ -234,14 +295,11 @@ def main(argv, root, write=say):
             return REFUSED
         stop_on_signals()
         try:
-            return run_install(root, args, values, secrets, log, log_path, write, plan)
+            return run_install(root, args, values, secrets, log, log_path, write, plan, lock)
         except Stopped as stop:
             log.write(f"{stop}\n{traceback.format_exc()}")
             log.flush()
-            try:   # a hangup leaves no terminal to say it on
-                write(f"stopped: {stop}. The full log: {log_path}")
-            except OSError:
-                pass
+            write(f"stopped: {stop}. The full log: {log_path}")
             return FAILED
         except Exception as failure:   # noqa: BLE001 - said on the screen, the traceback in the log
             log.write(traceback.format_exc())

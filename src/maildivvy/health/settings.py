@@ -13,6 +13,11 @@ CONF = Path("/etc/maildivvy/health.conf")
 STATE_DIR = Path("/var/lib/maildivvy/health")
 REPORT = STATE_DIR / "health.json"
 UPSTREAM = STATE_DIR / "upstream.json"
+# What the spam scanner's last start said of its configuration, once it is over
+# (`scanners.configuration_log`).
+SCANNER_START = STATE_DIR / "scanner-start.json"
+# The mailboxes whose last fetch failed at the last kept run, by id (`data.failing`).
+FETCH_FAILURES = STATE_DIR / "fetch-failures.json"
 # The ledger's five-minute window: where the last scan began and what it carried; and the
 # daily pass's last result. Health's own, and nobody else's: a carried finding
 # names an inode.
@@ -47,10 +52,14 @@ class Settings:
     # memory available to programs (the antivirus's reload is the peak)
     memory_warn_mib: int = 512
     memory_fail_mib: int = 256
-    # the certificate: lego renews 30 days before expiry, so 21 days left is a renewal
-    # that has not happened
-    certificate_warn_days: int = 21
-    certificate_fail_days: int = 7
+    # the distribution's unattended updates: they run once a day
+    security_updates_days: int = 3
+    # set (to 1) on a machine its operator patches another way: nothing here can read that
+    security_updates_elsewhere: int | None = None
+    # the certificate: unset, both follow its own lifetime (services.renewal_bounds: 21 and 7
+    # days of a 90-day one); a number here is a bound in days whatever the lifetime
+    certificate_warn_days: int | None = None
+    certificate_fail_days: int | None = None
     # a provided certificate: nothing renews it, so the operator is told a month ahead
     provided_certificate_warn_days: int = 30
     provided_certificate_fail_days: int = 7
@@ -77,6 +86,9 @@ class Settings:
     # no finished fetch run, or a collected row not fetched, for this long is FAIL; the
     # bound is at least three of the fetch timer's periods
     collection_minutes: int = 30
+    # how old a pause of collection may grow with nobody behind it: as long as a backup's
+    # unit may run (its TimeoutStartSec), which is longer than an upgrade
+    pause_hours: int = 6
     # the newest dump of the database and the fetch state (48 h)
     backup_hours: int = 48
     # the ledger's daily pass over every name: one missed run, as the backup's

@@ -3,7 +3,8 @@
 This is the screen the product most exists for: a provider password changes, and
 somebody has to put the new one in. Around that sit the four acts a provider mailbox
 has - check, enable, disable, delete - and the two forms that change it; and, for a
-mailbox collected over IMAP, the snapshot of every folder and its discard.
+mailbox collected over IMAP, the snapshot of every folder and its discard, whose
+section of the page and reading are `snapshots.py`.
 
 ⛔ **THE STORED CREDENTIAL IS WRITE-ONLY**. No screen, refusal, journal
 row or request shows it, not even masked, and the password field has no value slot on
@@ -35,7 +36,8 @@ from flask import abort, g, request
 
 from maildivvy.admin import app, validate
 from maildivvy.admin.screens import common, domains
-from maildivvy.fetch import imap, snapshot
+from maildivvy.admin.screens.snapshots import NO_SNAPSHOT, UNDER_WAY, snapshot_of
+from maildivvy.fetch import imap, render
 
 record = common.record
 
@@ -52,6 +54,12 @@ KINDS = ("test_credential", "activate_external_mailbox", "delete_external_mailbo
          "discard_snapshot", "carry_uid_list")
 THIS = ("r.target = e.address_canonical "
         "AND (r.payload ->> 'external_mailbox_id')::bigint = e.id")
+
+# ⛔ AN ENABLE ASKED BEFORE THE ROW'S LAST CHANGE WAITS FOR NOTHING: a person disabled the
+# mailbox since, and the pipeline refuses it for that (`provider.OVERTAKEN`). No screen says it
+# is under way, and the next press of *Enable* asks for a new one.
+ENABLING = ("r.kind = 'activate_external_mailbox' AND r.state IN ('queued', 'running') "
+            "AND r.created_at >= coalesce(e.state_changed_at, r.created_at) AND " + THIS)
 
 # ⚠️ POSTFIX PINS A SERVER, NOT A MAILBOX (amendment of 2026-11-11): where the
 # mailboxes sending to one `[host]:port` name different SMTP pins, or some none, the
@@ -73,33 +81,53 @@ SELECT e.id, e.address, e.address_canonical, e.protocol, e.pop3_login, e.pop3_ho
        e.smtp_host, e.smtp_port, e.delete_window_days, e.comment,
        e.smtp_login, e.keep_at_provider, e.pop3_cert_fingerprint, e.smtp_cert_fingerprint,
        e.state, e.state_changed_at, e.state_changed_by,
-       e.last_fetch_at, e.last_fetch_status, e.last_fetch_cause, e.last_fetch_detail,
-       e.last_test_at, e.last_test_status, e.last_test_detail,
-       e.stuck_since, e.stuck_runs, e.skip_streak, e.frozen_since,
-       e.last_skip_at, e.last_skip_uidl, e.held_since, e.imap_uidvalidity, e.imap_last_uid,
-       e.snapshot_requested_at, e.snapshot_started_at, e.snapshot_finished_at,
-       e.snapshot_status, e.snapshot_detail, e.snapshot_paused_since, e.snapshot_refused,
-       e.snapshot_left_out, e.oversize_skipped, d.id AS domain_id, d.label,
+       run.last_fetch_at, run.last_fetch_status, run.last_fetch_cause, run.last_fetch_detail,
+       run.last_test_at, run.last_test_status, run.last_test_detail,
+       run.stuck_since, run.stuck_runs, run.skip_streak, run.frozen_since,
+       run.last_skip_at, run.last_skip_uidl, run.held_since, run.imap_uidvalidity,
+       run.imap_last_uid, run.oversize_skipped,
+       s.status AS snapshot_status, s.asked_at AS snapshot_asked_at,
+       s.started_at AS snapshot_started_at, s.finished_at AS snapshot_finished_at,
+       s.detail AS snapshot_detail, s.paused_since AS snapshot_paused_since,
+       s.refused AS snapshot_refused, s.left_out AS snapshot_left_out,
+       s.gone AS snapshot_gone,
+       d.id AS domain_id, d.label,
        EXISTS (SELECT 1 FROM request r WHERE r.kind = 'test_credential'
                 AND r.state IN ('queued', 'running') AND """ + THIS + """) AS checking,
-       EXISTS (SELECT 1 FROM request r WHERE r.kind = 'activate_external_mailbox'
-                AND r.state IN ('queued', 'running') AND """ + THIS + """) AS enabling,
+       EXISTS (SELECT 1 FROM request r WHERE """ + ENABLING + """) AS enabling,
        EXISTS (SELECT 1 FROM request r WHERE r.kind = 'delete_external_mailbox'
                 AND r.state IN ('queued', 'running') AND """ + THIS + """) AS deleting,
        EXISTS (SELECT 1 FROM request r WHERE r.kind = 'discard_snapshot'
                 AND r.state IN ('queued', 'running') AND """ + THIS + """) AS discarding,
-       (SELECT r.created_at FROM request r WHERE r.kind = 'activate_external_mailbox'
-          AND r.state IN ('queued', 'running') AND """ + THIS + """
+       e.state_changed_at > now() AS changed_while_waiting,
+       (SELECT r.created_at FROM request r WHERE """ + ENABLING + """
         ORDER BY r.id DESC LIMIT 1) AS enable_asked_at,
        """ + PINS_DIFFER + """,
        """ + common.newest_request(
     "r.kind IN (" + ", ".join(f"'{kind}'" for kind in KINDS) + ") AND " + THIS) + """
   FROM external_mailbox e
+  JOIN external_mailbox_run run ON run.external_mailbox_id = e.id
+  LEFT JOIN external_mailbox_snapshot s ON s.external_mailbox_id = e.id
   LEFT JOIN domain d ON d.external_mailbox_id = e.id
 """
 
 FREE_DOMAINS = ("SELECT id, label FROM domain WHERE external_mailbox_id IS NULL "
                 "ORDER BY label")
+
+# ⛔ A SNAPSHOT IS ASKED FOR ONLY WHERE THE MAILBOX STILL ALLOWS IT, in the statement
+# itself: one that crossed a disable or a discard writes nothing, and neither does a second
+# POST, whose row is there already. FOR SHARE waits for a disable, a new server or a
+# deletion being saved at that moment, and reads the mailbox and its mark again after it;
+# an insert alone would read them as they were before. The row is the request: the interface
+# names the mailbox, and the pipeline writes everything else on it.
+ASK_SNAPSHOT = ("INSERT INTO external_mailbox_snapshot (external_mailbox_id) SELECT e.id "
+                "FROM external_mailbox e JOIN external_mailbox_run run "
+                "ON run.external_mailbox_id = e.id "
+                "WHERE e.id = %s AND e.protocol = 'imap' AND e.state = 'active' "
+                "AND run.imap_uidvalidity IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM request r WHERE r.kind = 'discard_snapshot' "
+                "AND r.state IN ('queued', 'running') AND " + THIS + ") "
+                "FOR SHARE OF e, run ON CONFLICT DO NOTHING RETURNING external_mailbox_id")
 
 
 # --- the wordings the two screens share ------------------------------------------------------
@@ -108,7 +136,7 @@ FREE_DOMAINS = ("SELECT id, label FROM domain WHERE external_mailbox_id IS NULL 
 # beside its icon, in green, amber or red, or muted when nothing was ever checked; enabled,
 # disabled and asked are the state switch, whose word beside the knob is the state. Its
 # accessible name is the act it performs, as the button's word was before.
-STATE_BOX = """{%- from "common.SHAPES" import csrf %}
+STATE_BOX = """{%- from "common.SHAPES" import csrf, field %}
 {%- macro provider_icon(said) -%}
 {%- if said.icon %}<svg class="icon {{ said.tone }}"><use href="#i-{{ said.icon }}"/></svg> {% endif -%}
 {%- endmacro -%}
@@ -147,6 +175,27 @@ STATE_BOX = """{%- from "common.SHAPES" import csrf %}
 {%- macro smtp_pin_help(word) -%}As for {{ word }}, but the relay pins a server, not a mailbox: every external
   mailbox that sends through the same SMTP host and port must name the same fingerprint, and
   while they differ, none of them sends there.{%- endmacro -%}
+{#- the servers' fields as both forms show them; `fault` is the field `refusal` is about, and
+    `pins_differ` what stands beside the SMTP fingerprint otherwise -#}
+{%- macro server_fields(servers, word, pop3_help, smtp_help, fault, refusal, pins_differ=none) -%}
+<div class="inline-fields">
+{{ field(word ~ ' host', 'pop3_host', servers.pop3_host, class_='mono-input',
+         warn=refusal if fault == 'pop3_host') }}
+{{ field(word ~ ' port', 'pop3_port', servers.pop3_port, type='number', class_='short', min=1,
+         max=65535, help=pop3_help, warn=refusal if fault == 'pop3_port') }}
+</div>
+<div class="inline-fields">
+{{ field('SMTP host', 'smtp_host', servers.smtp_host, class_='mono-input',
+         warn=refusal if fault == 'smtp_host') }}
+{{ field('SMTP port', 'smtp_port', servers.smtp_port, type='number', class_='short', min=1,
+         max=65535, help=smtp_help, warn=refusal if fault == 'smtp_port') }}
+</div>
+{{ field(word ~ ' certificate fingerprint', 'pop3_cert_fingerprint', servers.pop3_cert_fingerprint,
+         class_='mono-input', help=pin_help, warn=refusal if fault == 'pop3_cert_fingerprint') }}
+{{ field('SMTP certificate fingerprint', 'smtp_cert_fingerprint', servers.smtp_cert_fingerprint,
+         class_='mono-input', help=smtp_pin_help(word),
+         warn=refusal if fault == 'smtp_cert_fingerprint' else pins_differ) }}
+{%- endmacro -%}
 {#- the protocol, as two choice tiles; `fixed` (an enabled mailbox) names it and offers no
     choice, since it changes only while the mailbox is disabled -#}
 {%- macro protocol_field(chosen, word, fixed=false, warn=none) -%}
@@ -173,7 +222,7 @@ is ever deleted, moved or marked as read at the provider: every message stays th
 removes it.</p></div>
 {%- endmacro -%}
 {#- a POP3 mailbox that has been collected: what a new host or login means for mpop's list of
-    the messages it collected, which belongs to one host and login (`0101`). No default:
+    the messages it collected, which belongs to one host and login. No default:
     asked only when a save changes one of them, and refused without an answer. -#}
 {%- macro list_choice(chosen, what, warn=none) -%}
 <div class="field"><span class="lbl">If the {{ what }} changes</span>
@@ -211,7 +260,7 @@ LIST_PAGE = """{% extends "app.SHELL" %}
   <td class="state">{{ switch(row) }}<span class="row-sub">{{ state_words(row) }}</span>
       {{- pipeline_failed(row.reading.failed) }}
       {%- if row.frozen_since %}<span class="row-sub"><a href="{{ url_for('fetch') }}"><span class="badge attn"><svg class="icon attn"><use href="#i-alert"/></svg> frozen</span></a></span>{% endif %}</td>
-  <td>
+  <td class="wrap">
       {%- if row.provider.tone == 'off' %}<span class="muted">{{ row.provider.words }}</span>
       {%- else %}<span class="state-{{ row.provider.tone }}">{{ provider_icon(row.provider) }}{{ row.provider.words }}</span>{% endif %}
       {%- if row.last_fetch_at %}<span class="row-sub">last fetch {{ row.last_fetch_at|moment }}</span>{% endif %}
@@ -222,9 +271,7 @@ LIST_PAGE = """{% extends "app.SHELL" %}
         {%- if not row.checking and not row.enabling %}
         <form method="post" action="{{ url_for('external_check', external_id=row.id) }}">{{ csrf() }}\
 <button class="btn btn-sm" type="submit">Check password</button></form>
-        {%- endif %}
-        {%- if has_route('events') %} <a class="btn btn-sm btn-link" href="{{ url_for('events', target=row.address_canonical, back='external') }}">Journal</a>
-        {%- else %} Journal{% endif %}
+        {%- endif %} <a class="btn btn-sm btn-link" href="{{ url_for('events', target=row.address_canonical, back='external') }}">Journal</a>
       {%- endif %}</td>
 </tr>
 {%- else %}
@@ -236,7 +283,7 @@ then enabled.</td></tr>
 
 ADD_PAGE = """{% extends "app.SHELL" %}
 {%- from "common.SHAPES" import csrf, refused, field %}
-{%- from "external.STATE_BOX" import way, smtp_login_help, pin_help, smtp_pin_help, keep_box,
+{%- from "external.STATE_BOX" import way, smtp_login_help, keep_box, server_fields,
     protocol_field %}
 {%- set heading %}Add external mailbox{% endset %}
 {%- set crumbs %}{{ way() }} / Add{% endset %}{% block body %}
@@ -262,23 +309,7 @@ ADD_PAGE = """{% extends "app.SHELL" %}
          help=smtp_login_help(word), warn=refusal if fault == 'smtp_login') }}
 {{ field('Provider password', 'credential', type='password', autocomplete='new-password',
          help='Stored write-only; never shown again.') }}
-<div class="inline-fields">
-{{ field(word ~ ' host', 'pop3_host', typed.pop3_host, class_='mono-input',
-         warn=refusal if fault == 'pop3_host') }}
-{{ field(word ~ ' port', 'pop3_port', typed.pop3_port, type='number', class_='short', min=1,
-         max=65535, help=pop3_help, warn=refusal if fault == 'pop3_port') }}
-</div>
-<div class="inline-fields">
-{{ field('SMTP host', 'smtp_host', typed.smtp_host, class_='mono-input',
-         warn=refusal if fault == 'smtp_host') }}
-{{ field('SMTP port', 'smtp_port', typed.smtp_port, type='number', class_='short', min=1,
-         max=65535, help=smtp_help, warn=refusal if fault == 'smtp_port') }}
-</div>
-{{ field(word ~ ' certificate fingerprint', 'pop3_cert_fingerprint', typed.pop3_cert_fingerprint,
-         class_='mono-input', help=pin_help, warn=refusal if fault == 'pop3_cert_fingerprint') }}
-{{ field('SMTP certificate fingerprint', 'smtp_cert_fingerprint', typed.smtp_cert_fingerprint,
-         class_='mono-input', help=smtp_pin_help(word),
-         warn=refusal if fault == 'smtp_cert_fingerprint') }}
+{{ server_fields(typed, word, pop3_help, smtp_help, fault, refusal) }}
 {{ field('Deletion at the provider, days', 'window', typed.window, type='number',
          class_='short', min=1, help=window_help, warn=refusal if fault == 'window') }}
 {{ keep_box(typed.keep_at_provider) }}
@@ -309,12 +340,12 @@ ADD_PAGE = """{% extends "app.SHELL" %}
 </form>{% endblock %}"""
 
 ITEM_PAGE = """{% extends "app.SHELL" %}
-{%- from "common.SHAPES" import csrf, flash, refused, pipeline_flash, field, danger_zone %}
-{%- from "external.STATE_BOX" import provider_icon, state_words, switch, way, smtp_login_help, pin_help, smtp_pin_help, others, keep_box,
-    protocol_field, imap_keeps, list_choice %}
-{%- from "external.SNAPSHOT" import snapshot_box, discard_row %}
+{%- from "common.SHAPES" import csrf, flash, refused, pipeline_flash, field, danger_zone, as_shown %}
+{%- from "external.STATE_BOX" import provider_icon, state_words, switch, way, smtp_login_help, others, keep_box,
+    server_fields, protocol_field, imap_keeps, list_choice %}
+{%- from "snapshots.SNAPSHOT" import snapshot_box, discard_row %}
 {%- set imap = row.protocol == 'imap' %}
-{#- a POP3 mailbox that has been collected asks what a new host or login means (`0101`) -#}
+{#- a POP3 mailbox that has been collected asks what a new host or login means -#}
 {%- set asks_list = row.protocol == 'pop3' and row.last_fetch_at %}
 {#- an enabled IMAP mailbox: a new host or login clears where its collection starts -#}
 {%- set waits = imap and row.state == 'active' %}
@@ -327,9 +358,7 @@ Rotating the provider password here is the operation this interface most exists 
 {%- else %}The deletion window is counted from the fetcher's first sighting of a message.{% endif %} The
 address itself is fixed: the canonical address derives from it, so changing it means
 deleting this row and adding another.{% endset %}
-{%- set actions %}{%- if has_route('events') -%}
-<a class="btn" href="{{ url_for('events', target=row.address_canonical, back='external') }}">Journal for this mailbox</a>
-{%- endif %}{% endset %}
+{%- set actions %}<a class="btn" href="{{ url_for('events', target=row.address_canonical, back='external') }}">Journal for this mailbox</a>{% endset %}
 {%- set crumbs %}{{ way() }} / <code>{{ row.address }}</code>{% endset %}{% block body %}
 {%- if row.reading.failed %}
 {{ pipeline_flash(row.reading) }}
@@ -369,30 +398,15 @@ as this address.</span>{% endif %}</div></div>
   takes effect at the next message sent.{% endset %}
 <section class="box"><div class="box-head"><h2>Provider servers</h2></div><div class="box-body">
 <form method="post" action="{{ url_for('external_servers', external_id=row.id) }}">{{ csrf() }}
+{{ as_shown(stored_servers) }}
 {{ refused(refusal if form == 'servers') }}
-<div class="inline-fields">
-{{ field(word ~ ' host', 'pop3_host', servers.pop3_host, class_='mono-input',
-         warn=refusal if fault == 'pop3_host') }}
-{{ field(word ~ ' port', 'pop3_port', servers.pop3_port, type='number', class_='short', min=1,
-         max=65535, help=pop3_help, warn=refusal if fault == 'pop3_port') }}
-</div>
-<div class="inline-fields">
-{{ field('SMTP host', 'smtp_host', servers.smtp_host, class_='mono-input',
-         warn=refusal if fault == 'smtp_host') }}
-{{ field('SMTP port', 'smtp_port', servers.smtp_port, type='number', class_='short', min=1,
-         max=65535, help=smtp_help, warn=refusal if fault == 'smtp_port') }}
-</div>
-{{ field(word ~ ' certificate fingerprint', 'pop3_cert_fingerprint', servers.pop3_cert_fingerprint,
-         class_='mono-input', help=pin_help, warn=refusal if fault == 'pop3_cert_fingerprint') }}
 {%- set pins_differ %}{% if row.pins_differ %}Also sending through this SMTP host and port, with a
   different fingerprint or none: {{ others(row.pins_differ) }}. While this mailbox sends there too,
   nothing is relayed to that server for any of them.{% endif %}{% endset %}
-{{ field('SMTP certificate fingerprint', 'smtp_cert_fingerprint', servers.smtp_cert_fingerprint,
-         class_='mono-input', help=smtp_pin_help(word),
-         warn=refusal if fault == 'smtp_cert_fingerprint' else pins_differ) }}
+{{ server_fields(servers, word, pop3_help, smtp_help, fault, refusal, pins_differ) }}
 {%- set clears %}Changing either host, or setting or changing a fingerprint, clears the stored
   provider password, so it is never presented to a server you did not put it in for. Enter it
-  again in Settings below; nothing is fetched or sent until you do (<code>0022</code>).
+  again in Settings below; nothing is fetched or sent until you do.
 {%- if waits %} A new IMAP host also clears the starting point in the provider's INBOX: nothing is
   collected until the mailbox is disabled and enabled again.{% endif %}{% endset %}
 {{ flash('attn', 'alert', clears) }}
@@ -417,6 +431,7 @@ as this address.</span>{% endif %}</div></div>
   person of the domain a second time.{% endif %}{% endset %}
 <section class="box"><div class="box-head"><h2>Settings</h2></div><div class="box-body">
 <form method="post" action="{{ url_for('external_settings', external_id=row.id) }}">{{ csrf() }}
+{{ as_shown(stored_settings) }}{{ as_shown(password_for) }}
 {{ refused(refusal if form == 'settings') }}
 {{ protocol_field(settings.protocol, word, fixed=row.state == 'active',
                   warn=refusal if fault == 'protocol' else back_to_pop3) }}
@@ -500,102 +515,6 @@ which is an ordinary state. Disk space is not stated: the store is hardlinked.</
 # form or a crafted value all keep the domain.
 DELETE_WORD = "delete-the-domain-too"
 
-# --- the snapshot of every folder -----------------------------------------------------
-
-# The section on an IMAP mailbox's page, and its row in the danger zone. `row.snapshot` is
-# `snapshot_of`'s reading: the state, the badge, what the moments say, the store path, and
-# why a snapshot cannot be asked for now. Where the snapshot stands - folders taken of the
-# total, messages, bytes, what was left out - is the last slice's own sentence, the row's
-# detail: the interface cannot read the snapshot's manifest, which is the mail owner's.
-SNAPSHOT = """{%- from "common.SHAPES" import csrf, flash, refused, zone_row %}
-{#- nothing bounds what a snapshot downloads in a day: the rule, beside the button -#}
-{%- set daily_cap %}Nothing here limits what a snapshot downloads in a day. Some providers cap
-what an account may download over IMAP in a day and lock the account past the cap, its web
-sign-in included, for up to a day: this mailbox's collection and its owner's own mail programs
-are refused too. At such a provider, ask for a snapshot only of a mailbox whose copy stays well
-under the day's cap, counting the second copy of each message in All Mail.{% endset -%}
-{%- macro snapshot_box(row, refusal) -%}
-{%- set taken = row.snapshot -%}
-{#- a refused request is said here even on a POP3 mailbox's page, which has no section -#}
-{%- if taken.shown or refusal %}
-<section class="box"><div class="box-head"><h2>Snapshot of every folder</h2><span class="badge {{ taken.tone }}">\
-{%- if taken.icon %}<svg class="icon {{ taken.tone }}"><use href="#i-{{ taken.icon }}"/></svg> {% endif -%}
-{{ taken.words }}</span></div>
-<div class="box-body">
-{{ refused(refusal) }}
-<p>A read-only copy of every folder at the provider into the store, for an import to read later:
-the INBOX up to where collection stands and every other folder up to its last message, when the
-snapshot starts. Nothing at the provider changes, and nothing in the copy reaches anyone until it
-is imported. Its own timer takes it in slices, so a large mailbox takes many.</p>
-{%- if taken.state is none %}
-{%- if refusal %}
-{%- elif taken.refusal %}
-<p class="muted">{{ taken.refusal }}</p>
-{%- else %}
-{{ flash('attn', 'alert', daily_cap) }}
-<form class="btn-row" method="post" action="{{ url_for('external_snapshot', external_id=row.id) }}">{{ csrf() }}\
-<button class="btn" type="submit">Take a snapshot of every folder</button></form>
-{%- endif %}
-{%- else %}
-<p>{{ taken.when }}</p>
-{%- if taken.path %}
-{%- if row.snapshot_detail %}
-<p>The last slice said: {{ row.snapshot_detail }}.</p>
-{%- endif %}
-<p>In the store at <code>{{ taken.path }}</code>: a Maildir++ tree and its manifest, which the
-operator's copy of the store carries and no dump does.</p>
-{%- endif %}
-{%- if taken.ended %}
-<p class="muted">Nothing takes it up again: discard it below to ask for another.</p>
-{%- endif %}
-{%- endif %}
-</div></section>
-{%- endif %}
-{%- endmacro -%}
-{#- the discard's row, above the deletion's: a link to its confirmation page, or the request
-    waiting -#}
-{%- macro discard_row(row) -%}
-{%- set sentence %}Discard the snapshot: its copy in the store goes, and nothing at the provider
-changes.{% endset -%}
-{%- set about %}A slice that is running is let finish first, up to its ten minutes.{% endset -%}
-{%- set control -%}
-{%- if row.discarding %}<span class="muted">waiting for the pipeline</span>
-{%- else %}<a class="btn btn-danger" href="{{ url_for('discard_snapshot', external_id=row.id) }}">\
-Discard the snapshot&hellip;</a>{% endif -%}
-{%- endset -%}
-{{ zone_row(sentence, about, control) }}
-{%- endmacro -%}
-"""
-
-DISCARD_PAGE = """{% extends "app.SHELL" %}
-{%- from "common.SHAPES" import cancel, csrf, refused %}
-{%- from "external.STATE_BOX" import way %}
-{%- set heading %}Discard the snapshot of <code>{{ row.address }}</code>?{% endset %}
-{%- set lede %}What goes is the copy of the provider's folders in the store. Nothing at the
-provider changes, and a snapshot asked for afterwards starts again from nothing.{% endset %}
-{%- set crumbs %}{{ way() }} / <a href="{{ url_for('external_mailbox', external_id=row.id) }}">\
-<code>{{ row.address }}</code></a> / Discard the snapshot{% endset %}{% block body %}
-<div class="stack narrow">
-{%- if refusal %}
-{{ refused(refusal) }}
-{%- else %}
-<section class="danger-zone"><div class="box-head"><h2>What goes</h2></div><div class="box-body">
-<p>{{ row.snapshot.when }}</p>
-{%- if row.snapshot.path %}
-{%- if row.snapshot_detail %}
-<p>The last slice said: {{ row.snapshot_detail }}.</p>
-{%- endif %}
-<p>All of <code>{{ row.snapshot.path }}</code> is removed. A slice that is running is let
-finish first, up to its ten minutes.</p>
-{%- endif %}
-<form class="form-foot" method="post" action="{{ url_for('discard_snapshot', external_id=row.id) }}">{{ csrf() }}
-  <button class="btn btn-danger-solid" type="submit">Discard the snapshot</button>
-</form>
-</div></section>
-{%- endif %}
-{{ cancel(url_for('external_mailbox', external_id=row.id)) }}
-</div>{% endblock %}"""
-
 
 # --- readers -----------------------------------------------------------------------------------
 
@@ -615,116 +534,6 @@ def provider_of(row):
         return {"words": f"check got no answer ({row['last_test_detail'] or 'no detail'})",
                 "tone": "attn", "icon": "alert"}
     return {"words": "not checked yet", "tone": "off", "icon": None}
-
-
-# --- what the snapshot section reads ------------------------------------------------
-
-# The section's states, as its badge says them: the word, its voice and its icon. `asked` is
-# a request no slice has started yet; the rest are the pipeline's own closed list
-# (`snapshot.STATUSES`), which a unit test holds these to.
-ASKED = "asked"
-SNAPSHOT_STATES = {
-    None: ("none", "off", None),
-    ASKED: ("asked", "attn", "clock"),
-    snapshot.PENDING: ("under way", "attn", "clock"),
-    snapshot.RUNNING: ("a slice running", "attn", "clock"),
-    snapshot.PAUSED: ("paused", "attn", "alert"),
-    snapshot.DONE: ("done", "ok", "check"),
-    snapshot.FAILED: ("failed", "bad", "alert"),
-}
-# asked for, or under way: a second request is the same one, already asked
-UNDER_WAY = (ASKED, snapshot.PENDING, snapshot.RUNNING, snapshot.PAUSED)
-
-SNAPSHOT_NOT_IMAP = ("A snapshot is taken of a mailbox collected over IMAP only: POP3 cannot "
-                     "list a mailbox's folders.")
-SNAPSHOT_WHILE_DISABLED = "A snapshot is taken of an enabled mailbox only: enable it first."
-SNAPSHOT_NO_MARK = ("This mailbox has no starting point in the provider's INBOX, which is where a "
-                    "snapshot takes the INBOX up to: disable and enable it again first.")
-SNAPSHOT_DISCARDING = ("The snapshot's discard is waiting for the pipeline: ask for another once "
-                       "it is done.")
-SNAPSHOT_THERE = "There is a snapshot already: discard it below before asking for another."
-NO_SNAPSHOT = "There is no snapshot to discard, and none is asked for."
-
-# ⛔ THE REQUEST IS WRITTEN ONLY WHERE THE ROW STILL ALLOWS IT, in the statement itself: a
-# second POST, or one that crossed a disable, a discard or the pipeline starting the first,
-# writes nothing. The interface writes the request's time and no other snapshot column; the
-# pipeline takes a request that is later than the last snapshot ended (`snapshot.WANTED`).
-ASK_SNAPSHOT = ("UPDATE external_mailbox e SET snapshot_requested_at = now() "
-                "WHERE e.id = %s AND e.protocol = 'imap' AND e.state = 'active' "
-                "AND e.imap_uidvalidity IS NOT NULL AND e.snapshot_status IS NULL "
-                "AND NOT coalesce(" + snapshot.WANTED + ", false) "
-                "AND NOT EXISTS (SELECT 1 FROM request r WHERE r.kind = 'discard_snapshot' "
-                "AND r.state IN ('queued', 'running') AND " + THIS + ") RETURNING e.id")
-
-
-def snapshot_state(row):
-    """The pipeline's status, or `asked` for a request later than the last snapshot ended (as
-    `snapshot.WANTED` reads one), or None."""
-    if row["snapshot_status"] is not None:
-        return row["snapshot_status"]
-    asked, ended = row["snapshot_requested_at"], row["snapshot_finished_at"]
-    if asked is not None and (ended is None or asked > ended):
-        return ASKED
-    return None
-
-
-def snapshot_refusal(row):
-    """Why a snapshot cannot be asked for now, or None: the one check the section and the
-    act both read. A snapshot asked for or under way is not refused: it is already asked."""
-    if row["protocol"] != "imap":
-        return SNAPSHOT_NOT_IMAP
-    if row["state"] != "active":
-        return SNAPSHOT_WHILE_DISABLED
-    if row["imap_uidvalidity"] is None:
-        return SNAPSHOT_NO_MARK
-    if row["discarding"]:
-        return SNAPSHOT_DISCARDING
-    if snapshot_state(row) in snapshot.ENDED:
-        return SNAPSHOT_THERE
-    return None
-
-
-def snapshot_when(row, state):
-    """The section's sentence of moments for a snapshot asked for or begun."""
-    moment = common.moment
-    if state == ASKED:
-        return f"Asked {moment(row['snapshot_requested_at'])}: its first slice starts it."
-    started = f"Started {moment(row['snapshot_started_at'])}"
-    if state == snapshot.PENDING:
-        return f"{started}; the next slice goes on from where the last one stopped."
-    if state == snapshot.RUNNING:
-        return f"{started}; a slice is taking it now."
-    if state == snapshot.PAUSED:
-        since = (f" since {moment(row['snapshot_paused_since'])}"
-                 if row["snapshot_paused_since"] else "")
-        return f"{started}; paused{since}, and every slice tries again."
-    if state == snapshot.DONE:
-        return f"{started}; done {moment(row['snapshot_finished_at'])}."
-    return f"{started}; failed {moment(row['snapshot_finished_at'])}."
-
-
-def snapshot_of(row):
-    """What the snapshot section and the discard say of a row. The section is drawn
-    for an IMAP mailbox, and for any other that still holds a snapshot, which a protocol
-    changed while disabled leaves behind until it is discarded."""
-    state = snapshot_state(row)
-    words, tone, icon = SNAPSHOT_STATES[state]
-    # done, but without what the provider refused to send through every slice that asked
-    # again, or without folders it left out: a copy to discard and ask for again, or to
-    # import as it is
-    missing = [f"{row['snapshot_refused']} not copied"] if row["snapshot_refused"] else []
-    if row["snapshot_left_out"]:
-        folders = row["snapshot_left_out"]
-        missing.append(f"{folders} folder{'' if folders == 1 else 's'} left out")
-    if state == snapshot.DONE and missing:
-        words, tone, icon = ", ".join(["done", *missing]), "attn", "alert"
-    begun = state not in (None, ASKED)
-    return {"shown": row["protocol"] == "imap" or state is not None, "state": state,
-            "words": words, "tone": tone, "icon": icon,
-            "when": snapshot_when(row, state) if state is not None else None,
-            "path": str(snapshot.home(row["id"])) if begun else None,
-            "ended": state in snapshot.ENDED, "discard": state is not None,
-            "refusal": snapshot_refusal(row)}
 
 
 def with_reading(rows, period=None):
@@ -751,8 +560,9 @@ def oversize_of(row, now=None):
     at = datetime.datetime.fromisoformat(skipped["at"])
     if (now or datetime.datetime.now(datetime.UTC)) - at >= imap.OVERSIZE_SHOWN:
         return None
+    cap = imap.MESSAGE_CAP if row["protocol"] == render.IMAP else render.POP3_CAP
     return (f"message {skipped['uid']} ({skipped['size']:,} bytes) was over the "
-            f"{imap.MESSAGE_CAP:,}-byte cap and was not collected on {at.date().isoformat()}: "
+            f"{cap:,}-byte cap and was not collected on {at.date().isoformat()}: "
             "it stays at the provider, where it can be read")
 
 
@@ -769,6 +579,13 @@ def needed(conn, external_id):
     return row
 
 
+def locked(conn, external_id):
+    """The row to save onto (`common.lock`): an activation, a deletion or another save under
+    way is waited for, and the read is of what it left."""
+    common.lock(conn, "external_mailbox", external_id)
+    return needed(conn, external_id)
+
+
 def servers_of(row):
     return {"pop3_host": row["pop3_host"], "pop3_port": row["pop3_port"],
             "smtp_host": row["smtp_host"], "smtp_port": row["smtp_port"],
@@ -776,7 +593,7 @@ def servers_of(row):
             "smtp_cert_fingerprint": row["smtp_cert_fingerprint"]}
 
 
-# `0101`: what a new POP3 host or login means for mpop's list of what it collected
+# what a new POP3 host or login means for mpop's list of what it collected
 UID_LIST = ("carry", "anew")
 NO_LIST_CHOICE = ("Say whether this is the same mailbox at a new server name or one to collect "
                   "anew: the fetcher's list of the messages it has collected belongs to the old "
@@ -785,7 +602,7 @@ NO_LIST_CHOICE = ("Say whether this is the same mailbox at a new server name or 
 
 def list_move(row, protocol, host, login):
     """`{"before", "after"}`, each `{"host", "login"}`, when a save gives a POP3 mailbox
-    that has been collected a new host or presents a new login, else None (`0101`).
+    that has been collected a new host or presents a new login, else None.
 
     The login is the one mpop presents and names its list by: the stored one, or the
     address when it is empty. A switch of protocol asks nothing: IMAP keeps no such list.
@@ -797,12 +614,42 @@ def list_move(row, protocol, host, login):
     return None if before == after else {"before": before, "after": after}
 
 
+def password_for(row):
+    """Where the stored password is presented, and by which certificate each server is known:
+    a change of any of them clears it."""
+    return {name: value for name, value in servers_of(row).items() if not name.endswith("_port")}
+
+
 def settings_of(row):
     """What the settings form shows: the stored logins, never the password."""
     return {"protocol": row["protocol"],
             "pop3_login": row["pop3_login"] or "", "smtp_login": row["smtp_login"] or "",
             "window": row["delete_window_days"], "keep_at_provider": row["keep_at_provider"],
             "comment": row["comment"] or ""}
+
+
+AND_THE_PASSWORD = " Type the new password again."
+
+
+def changed_words(undone, stored, word):
+    """`undone` for a person: each field and what it holds now."""
+    labels = {"pop3_login": f"the {word} login", "smtp_login": "the SMTP login",
+              "comment": "the comment", "pop3_host": f"the {word} host",
+              "pop3_port": f"the {word} port", "smtp_host": "the SMTP host",
+              "smtp_port": "the SMTP port",
+              "pop3_cert_fingerprint": f"the {word} certificate fingerprint",
+              "smtp_cert_fingerprint": "the SMTP certificate fingerprint"}
+    said = []
+    for name in undone:
+        if name == "protocol":
+            said.append(f"the protocol is now {word}")
+        elif name == "window":
+            said.append(f"the window is now {stored[name]} days")
+        elif name == "keep_at_provider":
+            said.append(f"mail is now {'' if stored[name] else 'not '}kept at the provider")
+        else:
+            said.append(f"{labels[name]} is now {common.as_text(stored[name]) or 'empty'}")
+    return common.CHANGED.format(whose="This mailbox", what=", ".join(said))
 
 
 def item(conn, row, status=200, form=None, refusal=None, fault=None,
@@ -814,370 +661,371 @@ def item(conn, row, status=200, form=None, refusal=None, fault=None,
                       word=validate.PROTOCOLS[row["protocol"]],
                       servers=servers or servers_of(row),
                       settings=settings or settings_of(row),
+                      stored_servers=servers_of(row), stored_settings=settings_of(row),
+                      password_for=password_for(row),
                       uid_list=request.form.get("uid_list"))
 
 
-def check_servers(form, defaults, word):
-    """The server fields, first fault in field order: the four of
-    the hosts, then the two certificate pins. The provider's are named by its
+# The settings a save stores in another spelling than they may be typed in: a login without
+# the spaces around it, a window as its number, an empty one as the default
+SETTINGS_READ = {"pop3_login": validate.pop3_login, "smtp_login": validate.smtp_login,
+                 "window": validate.window}
+
+
+def servers_read(word, defaults):
+    """The reader of each server field, in the form's order: the four
+    of the hosts, then the two certificate pins. The provider's are named by its
     protocol, `word`."""
     return {
-        "pop3_host": ("pop3_host", lambda: validate.host(form.get("pop3_host"), f"{word} host",
-                                                         POP3_EXAMPLE)),
-        "pop3_port": ("pop3_port", lambda: validate.port(form.get("pop3_port"), f"{word} port",
-                                                         defaults.get("pop3_port"))),
-        "smtp_host": ("smtp_host", lambda: validate.host(form.get("smtp_host"), "SMTP host",
-                                                         SMTP_EXAMPLE)),
-        "smtp_port": ("smtp_port", lambda: validate.port(form.get("smtp_port"), "SMTP port",
-                                                         defaults.get("smtp_port"))),
-        "pop3_cert_fingerprint": ("pop3_cert_fingerprint", lambda: validate.fingerprint(
-            form.get("pop3_cert_fingerprint"), f"{word} certificate fingerprint")),
-        "smtp_cert_fingerprint": ("smtp_cert_fingerprint", lambda: validate.fingerprint(
-            form.get("smtp_cert_fingerprint"), "SMTP certificate fingerprint")),
+        "pop3_host": lambda typed: validate.host(typed, f"{word} host", POP3_EXAMPLE),
+        "pop3_port": lambda typed: validate.port(typed, f"{word} port",
+                                                 defaults.get("pop3_port")),
+        "smtp_host": lambda typed: validate.host(typed, "SMTP host", SMTP_EXAMPLE),
+        "smtp_port": lambda typed: validate.port(typed, "SMTP port", defaults.get("smtp_port")),
+        "pop3_cert_fingerprint": lambda typed: validate.fingerprint(
+            typed, f"{word} certificate fingerprint"),
+        "smtp_cert_fingerprint": lambda typed: validate.fingerprint(
+            typed, "SMTP certificate fingerprint"),
     }
 
 
-def read_servers(form, defaults, word):
-    """Every server field or the first refusal, as (values, field at fault, sentence)."""
-    values = {}
-    for name, (field, read) in check_servers(form, defaults, word).items():
-        try:
-            values[name] = read()
-        except validate.Refused as refused:
-            return None, field, str(refused)
-    return values, None, None
+def read_servers(form, word, defaults):
+    """Every server field, or the first fault's `Refusal`."""
+    return {name: refused_as(name, read, form.get(name))
+            for name, read in servers_read(word, defaults).items()}
 
 
 # --- the screens ----------------------------------------------------------------------------------
 
-def register(app_):
-    @app_.get("/external")
-    def external():
-        conn = app.connection()
-        return app.render("External mailboxes", "external.LIST_PAGE", section="external",
-                          mailboxes=with_reading(
-                              common.rows(conn, ROW + " ORDER BY e.address"),
-                              common.timer_period()))
+def external():
+    conn = app.connection()
+    return app.render("External mailboxes", "external.LIST_PAGE", section="external",
+                      mailboxes=with_reading(
+                          common.rows(conn, ROW + " ORDER BY e.address"),
+                          common.timer_period()))
 
-    @app_.route("/external/add", methods=["GET", "POST"])
-    def add_external():
-        conn = app.connection()
-        free = common.rows(conn, FREE_DOMAINS)
-        # ⚠️ the provider's port box starts empty: it is the chosen protocol's own unless
-        # typed, which a box showing one protocol's number could not say
-        typed = {"address": "", "protocol": "pop3", "pop3_login": "", "smtp_login": "",
-                 "pop3_host": "", "pop3_port": "", "smtp_host": "", "smtp_port": SMTP_PORT,
-                 "pop3_cert_fingerprint": "", "smtp_cert_fingerprint": "",
-                 "window": validate.WINDOW_DEFAULT, "keep_at_provider": False,
-                 "comment": "", "domain_choice": "free", "domain_id": "", "label": ""}
-        if request.method == "GET":
-            return add_page(typed, free)
-        typed.update({name: request.form.get(name, "") for name in
-                      ("address", "protocol", "pop3_login", "smtp_login", "pop3_host", "pop3_port",
-                       "smtp_host", "smtp_port", "pop3_cert_fingerprint",
-                       "smtp_cert_fingerprint", "comment", "domain_id", "label")})
-        typed["window"] = request.form.get("window", "")
-        typed["keep_at_provider"] = common.checked(request.form, "keep_at_provider")
-        typed["domain_choice"] = request.form.get("domain_choice", "")
-        try:
-            add(conn, read_add(conn, request.form, typed))
-        except Refusal as refused:
-            # ⚠️ a refusal raised after `add` wrote is undone with the rest: the request
-            # answers 400, and a 4xx commits nothing (`app.commit_or_undo`)
-            return add_page(typed, free, str(refused), refused.fault)
-        return common.acted("external", "external_saved")
 
-    @app_.get("/external/<int:external_id>")
-    def external_mailbox(external_id):
-        conn = app.connection()
-        return item(conn, needed(conn, external_id))
+def add_external():
+    conn = app.connection()
+    free = common.rows(conn, FREE_DOMAINS)
+    # ⚠️ the provider's port box starts empty: it is the chosen protocol's own unless
+    # typed, which a box showing one protocol's number could not say
+    typed = {"address": "", "protocol": "pop3", "pop3_login": "", "smtp_login": "",
+             "pop3_host": "", "pop3_port": "", "smtp_host": "", "smtp_port": SMTP_PORT,
+             "pop3_cert_fingerprint": "", "smtp_cert_fingerprint": "",
+             "window": validate.WINDOW_DEFAULT, "keep_at_provider": False,
+             "comment": "", "domain_choice": "free", "domain_id": "", "label": ""}
+    if request.method == "GET":
+        return add_page(typed, free)
+    typed.update({name: request.form.get(name, "") for name in
+                  ("address", "protocol", "pop3_login", "smtp_login", "pop3_host", "pop3_port",
+                   "smtp_host", "smtp_port", "pop3_cert_fingerprint",
+                   "smtp_cert_fingerprint", "comment", "domain_id", "label")})
+    typed["window"] = request.form.get("window", "")
+    typed["keep_at_provider"] = common.checked(request.form, "keep_at_provider")
+    typed["domain_choice"] = request.form.get("domain_choice", "")
+    try:
+        add(conn, read_add(conn, request.form, typed))
+    except Refusal as refused:
+        # ⚠️ a refusal raised after `add` wrote is undone with the rest: the request
+        # answers 400, and a 4xx commits nothing (`app.commit_or_undo`)
+        return add_page(typed, free, str(refused), refused.fault)
+    return common.acted("external", "external_saved")
 
-    @app_.post("/external/<int:external_id>/settings")
-    def external_settings(external_id):
-        """the protocol, the logins, a new password, the window,
-        whether mail is kept at the provider and the comment together."""
-        conn = app.connection()
-        row = needed(conn, external_id)
-        keep = common.checked(request.form, "keep_at_provider")
-        settings = {"protocol": request.form.get("protocol", row["protocol"]),
-                    "pop3_login": request.form.get("pop3_login",
-                                                   row["pop3_login"] or ""),
-                    "smtp_login": request.form.get("smtp_login", row["smtp_login"] or ""),
-                    "window": request.form.get("window", row["delete_window_days"]),
-                    "keep_at_provider": keep,
-                    "comment": request.form.get("comment", row["comment"] or "")}
-        try:
-            # ⚠️ A FORM THAT DOES NOT CARRY THE PROTOCOL KEEPS THE STORED ONE, as for the
-            # login below: an enabled mailbox's form offers none, since it changes only
-            # while disabled. An IMAP mailbox keeps its mail at the provider, which the
-            # schema holds too.
-            chosen = validate.protocol_change(
-                row["state"], row["protocol"],
-                validate.protocol(request.form.get("protocol"), row["protocol"]))
-            validate.keeps_at_provider(chosen, keep)
-        except validate.Refused as refused:
-            return item(conn, row, 400, "settings", str(refused), "protocol",
-                        settings=settings)
-        try:
-            # an IMAP mailbox's form carries no window, and keeps the stored one
-            typed_window = request.form.get("window")
-            window = (row["delete_window_days"] if typed_window is None
-                      else validate.window(typed_window))
-        except validate.Refused as refused:
-            return item(conn, row, 400, "settings", str(refused), "window",
-                        settings=settings)
-        try:
-            # ⚠️ A SUBMISSION THAT DOES NOT CARRY THE FIELD AT ALL KEEPS THE STORED
-            # LOGIN. Clearing a working login makes the fetcher treat the mailbox as new
-            # and collect its whole window again, and a form that did not carry the field
-            # did not ask for that.
-            typed_login = request.form.get("pop3_login")
-            login = (row["pop3_login"] if typed_login is None
-                     else validate.pop3_login(typed_login))
-        except validate.Refused as refused:
-            return item(conn, row, 400, "settings", str(refused), "pop3_login",
-                        settings=settings)
-        try:
-            # a form that does not carry it keeps the stored one, as for the POP3 login
-            typed_smtp = request.form.get("smtp_login")
-            smtp_login = (row["smtp_login"] if typed_smtp is None
-                          else validate.smtp_login(typed_smtp))
-        except validate.Refused as refused:
-            return item(conn, row, 400, "settings", str(refused), "smtp_login",
-                        settings=settings)
-        # ⛔ `0101`: a new login on a POP3 mailbox that has been collected names a new list
-        # in mpop's state, so the save says whether the old one goes with it
-        move = list_move(row, chosen, row["pop3_host"], login)
-        uid_list = request.form.get("uid_list") if move else None
-        if move and uid_list not in UID_LIST:
-            return item(conn, row, 400, "settings", NO_LIST_CHOICE, "uid_list",
-                        settings=settings)
 
-        credential = request.form.get("credential") or None
-        before_login = row["pop3_login"] or None
-        login_changed = login != before_login
-        before_smtp = row["smtp_login"] or None
-        comment = request.form.get("comment", row["comment"] or "") or None
-        protocol_changed = chosen != row["protocol"]
-        # ⛔ a new protocol or login clears the row's mark (the schema's trigger),
-        # in any state: journaled, so what arrived after it can be looked for
-        cleared = mark_of(row) if protocol_changed or login_changed else None
+def external_mailbox(external_id):
+    conn = app.connection()
+    return item(conn, needed(conn, external_id))
 
-        with conn.cursor() as cursor:
-            # a new protocol or login clears an IMAP mailbox's mark: the schema's trigger,
-            # for every writer
-            cursor.execute("UPDATE external_mailbox SET protocol = %s, pop3_login = %s, "
-                           "smtp_login = %s, delete_window_days = %s, keep_at_provider = %s, "
-                           "comment = %s WHERE id = %s",
-                           (chosen, login, smtp_login, window, keep, comment, external_id))
-            # the password alone, after the row's own statement, as on the add
-            if credential is not None:
-                cursor.execute("UPDATE external_mailbox SET credential = %s WHERE id = %s",
-                               (credential, external_id))
-        if protocol_changed:
-            record(conn, "set_protocol", row["address_canonical"],
-                   {"before": row["protocol"], "after": chosen, **marked(cleared)})
+
+def external_settings(external_id):
+    """the protocol, the logins, a new password, the window,
+    whether mail is kept at the provider and the comment together."""
+    conn = app.connection()
+    row = locked(conn, external_id)
+    undone, both = common.changed_since(request.form, settings_of(row), SETTINGS_READ)
+    if request.form.get("credential"):
+        # ⛔ A PASSWORD IS TYPED FOR THE SERVERS THE PAGE SHOWED: saved after somebody
+        # moved the mailbox, it was stored beside the new host and presented there at once
+        undone += [name for name, value in password_for(row).items()
+                   if request.form.get(f"was_{name}") not in (None, common.as_text(value))]
+    if undone:
+        sentence = changed_words(undone, {**settings_of(row), **servers_of(row)},
+                                 validate.PROTOCOLS[row["protocol"]])
+        return item(conn, row, 400, "settings",
+                    sentence + (AND_THE_PASSWORD if request.form.get("credential") else ""),
+                    settings=both)
+    keep = common.checked(request.form, "keep_at_provider")
+    try:
+        # ⚠️ A FORM THAT DOES NOT CARRY THE PROTOCOL KEEPS THE STORED ONE, as for the
+        # login below: an enabled mailbox's form offers none, since it changes only
+        # while disabled. An IMAP mailbox keeps its mail at the provider, which the
+        # schema holds too.
+        chosen = refused_as("protocol", validate.protocol, request.form.get("protocol"),
+                            row["protocol"])
+        refused_as("protocol", validate.protocol_change, row["state"], row["protocol"], chosen)
+        refused_as("protocol", validate.keeps_at_provider, chosen, keep)
+        # an IMAP mailbox's form carries no window, and keeps the stored one
+        typed_window = request.form.get("window")
+        window = (row["delete_window_days"] if typed_window is None
+                  else refused_as("window", validate.window, typed_window))
+        # ⚠️ A SUBMISSION THAT DOES NOT CARRY THE FIELD AT ALL KEEPS THE STORED
+        # LOGIN. Clearing a working login makes the fetcher treat the mailbox as new
+        # and collect its whole window again, and a form that did not carry the field
+        # did not ask for that.
+        typed_login = request.form.get("pop3_login")
+        login = (row["pop3_login"] if typed_login is None
+                 else refused_as("pop3_login", validate.pop3_login, typed_login))
+        # a form that does not carry it keeps the stored one, as for the POP3 login
+        typed_smtp = request.form.get("smtp_login")
+        smtp_login = (row["smtp_login"] if typed_smtp is None
+                      else refused_as("smtp_login", validate.smtp_login, typed_smtp))
+    except Refusal as refused:
+        return item(conn, row, 400, "settings", str(refused), refused.fault,
+                    settings=both)
+    # ⛔ a new login on a POP3 mailbox that has been collected names a new list
+    # in mpop's state, so the save says whether the old one goes with it
+    move = list_move(row, chosen, row["pop3_host"], login)
+    uid_list = request.form.get("uid_list") if move else None
+    if move and uid_list not in UID_LIST:
+        return item(conn, row, 400, "settings", NO_LIST_CHOICE, "uid_list",
+                    settings=both)
+
+    credential = request.form.get("credential") or None
+    before_login = row["pop3_login"] or None
+    login_changed = login != before_login
+    before_smtp = row["smtp_login"] or None
+    comment = request.form.get("comment", row["comment"] or "") or None
+    protocol_changed = chosen != row["protocol"]
+    # ⛔ a new protocol or login clears the row's mark (the schema's trigger),
+    # in any state: journaled, so what arrived after it can be looked for
+    cleared = mark_of(row) if protocol_changed or login_changed else None
+
+    with conn.cursor() as cursor:
+        # a new protocol or login clears an IMAP mailbox's mark: the schema's trigger,
+        # for every writer
+        cursor.execute("UPDATE external_mailbox SET protocol = %s, pop3_login = %s, "
+                       "smtp_login = %s, delete_window_days = %s, keep_at_provider = %s, "
+                       "comment = %s WHERE id = %s",
+                       (chosen, login, smtp_login, window, keep, comment, external_id))
+        # the password alone, after the row's own statement, as on the add
         if credential is not None:
-            record(conn, "set_credential", row["address_canonical"],
-                   {"credential_set": True})
-        if login_changed:
-            record(conn, "set_pop3_login", row["address_canonical"],
-                   {"before": before_login, "after": login, **marked(cleared),
-                    **chose(uid_list)})
-        carry(conn, row, move, uid_list)
-        if smtp_login != before_smtp:
-            # a login is not a secret; nothing at the provider is asked, because
-            # the password check is POP3 alone
-            record(conn, "set_smtp_login", row["address_canonical"],
-                   {"before": before_smtp, "after": smtp_login})
-        if window != row["delete_window_days"] or keep != row["keep_at_provider"]:
-            # the row records the policy, both halves even when one moved
-            record(conn, "set_delete_window", row["address_canonical"],
-                   {"days": window, "keep_at_provider": keep})
-        # ⛔ a changed protocol, a changed login AND a changed password each ask the
-        # pipeline to try the stored credential; the comment and the window change nothing
-        # at the provider
-        if protocol_changed or login_changed or credential is not None:
-            common.ask(conn, "test_credential", row["address_canonical"],
-                       {"external_mailbox_id": external_id}, g.identity)
-        return common.acted("external_mailbox", settings_key(
-            chosen, row["state"], protocol_changed, login_changed, cleared is not None,
-            credential is not None, uid_list), external_id=external_id)
-
-    @app_.post("/external/<int:external_id>/servers")
-    def external_servers(external_id):
-        """the hosts, ports and certificate pins; an identical save writes
-        nothing at all."""
-        conn = app.connection()
-        row = needed(conn, external_id)
-        typed = {name: request.form.get(name, "") for name in
-                 ("pop3_host", "pop3_port", "smtp_host", "smtp_port",
-                  "pop3_cert_fingerprint", "smtp_cert_fingerprint")}
-        # ⚠️ no default here: on this form an empty port is refused, because nothing on
-        # the screen shows what it would become
-        values, field, refusal = read_servers(request.form, {},
-                                              validate.PROTOCOLS[row["protocol"]])
-        if values is None:
-            return item(conn, row, 400, "servers", refusal, field, servers=typed)
-        before = servers_of(row)
-        if before == values:
-            return common.acted("external_mailbox", "servers_same", external_id=external_id)
-        # ⛔ A HOST CHANGE CLEARS THE STORED CREDENTIAL, AND SO DOES A
-        # PIN SET OR CHANGED: a pin replaces the trust store and the name check,
-        # so a new one would hand the stored password to whoever holds that certificate.
-        # The clearing is a trigger on the table, so it holds for every writer; here it
-        # decides only what to say and whether a check is worth queuing. A port-only
-        # change keeps it, and so does a pin removed: that returns to the trust store and
-        # the name, the check every unpinned mailbox has.
-        host_changed = (before["pop3_host"] != values["pop3_host"]
-                        or before["smtp_host"] != values["smtp_host"])
-        pin_set = any(values[pin] is not None and values[pin] != before[pin]
-                      for pin in ("pop3_cert_fingerprint", "smtp_cert_fingerprint"))
-        clears = host_changed or pin_set
-        # ⛔ and a new host clears an IMAP mailbox's mark, which only enabling sets,
-        # in any state: an enabled one collects nothing until a person disables and enables
-        # it, and a disabled one, enabled, starts where the INBOX then stands
-        cleared = mark_of(row) if before["pop3_host"] != values["pop3_host"] else None
-        # ⛔ and a new POP3 host names a new list in mpop's state: the save says whether the
-        # old one goes with it (`0101`)
-        move = list_move(row, row["protocol"], values["pop3_host"], row["pop3_login"])
-        uid_list = request.form.get("uid_list") if move else None
-        if move and uid_list not in UID_LIST:
-            return item(conn, row, 400, "servers", NO_LIST_CHOICE, "uid_list", servers=typed)
-        with conn.cursor() as cursor:
-            cursor.execute("UPDATE external_mailbox SET pop3_host = %s, pop3_port = %s, "
-                           "smtp_host = %s, smtp_port = %s, pop3_cert_fingerprint = %s, "
-                           "smtp_cert_fingerprint = %s WHERE id = %s",
-                           (values["pop3_host"], values["pop3_port"], values["smtp_host"],
-                            values["smtp_port"], values["pop3_cert_fingerprint"],
-                            values["smtp_cert_fingerprint"], external_id))
-        # hosts, ports and certificate fingerprints are not secrets, so the row carries
-        # them all, before and after; the journal records that the save cleared the
-        # credential
-        record(conn, "set_provider_servers", row["address_canonical"],
-               {"before": before, "after": values, "credential_cleared": clears,
-                **marked(cleared), **chose(uid_list)})
-        carry(conn, row, move, uid_list)
-        if clears:
-            # the credential is gone, so there is nothing to check; the settings form
-            # below now asks for the password again
-            said = (f"servers_saved_list_{uid_list}" if uid_list
-                    else "servers_saved_password_cleared" if cleared is None
-                    else "servers_saved_mark_cleared" if row["state"] == "active"
-                    else "servers_saved_mark_cleared_disabled")
-            return common.acted("external_mailbox", said, external_id=external_id)
-        # a port change or a pin removed keeps the credential; try it, though the check is
-        # POP3 alone
+            cursor.execute("UPDATE external_mailbox SET credential = %s WHERE id = %s",
+                           (credential, external_id))
+    if protocol_changed:
+        record(conn, "set_protocol", row["address_canonical"],
+               {"before": row["protocol"], "after": chosen, **marked(cleared)})
+    if credential is not None:
+        record(conn, "set_credential", row["address_canonical"],
+               {"credential_set": True})
+    if login_changed:
+        record(conn, "set_pop3_login", row["address_canonical"],
+               {"before": before_login, "after": login, **marked(cleared),
+                **chose(uid_list)})
+    ready_list(conn, row, move, uid_list)
+    if smtp_login != before_smtp:
+        # a login is not a secret; nothing at the provider is asked, because
+        # the password check is POP3 alone
+        record(conn, "set_smtp_login", row["address_canonical"],
+               {"before": before_smtp, "after": smtp_login})
+    if window != row["delete_window_days"] or keep != row["keep_at_provider"]:
+        # the row records the policy, both halves even when one moved
+        record(conn, "set_delete_window", row["address_canonical"],
+               {"days": window, "keep_at_provider": keep})
+    # ⛔ a changed protocol, a changed login AND a changed password each ask the
+    # pipeline to try the stored credential; the comment and the window change nothing
+    # at the provider
+    if protocol_changed or login_changed or credential is not None:
         common.ask(conn, "test_credential", row["address_canonical"],
                    {"external_mailbox_id": external_id}, g.identity)
-        return common.acted("external_mailbox", "servers_saved", external_id=external_id)
+    return common.acted("external_mailbox", settings_key(
+        chosen, row["state"], protocol_changed, login_changed, cleared is not None,
+        credential is not None, uid_list), external_id=external_id)
 
-    @app_.post("/external/<int:external_id>/check")
-    def external_check(external_id):
-        """a request on the saved row, in any state, journaling nothing here."""
-        conn = app.connection()
-        row = needed(conn, external_id)
-        if common.ask_once(conn, "test_credential", row["address_canonical"],
-                           {"external_mailbox_id": external_id}, g.identity) is None:
-            return common.acted_at(common.origin("external"), "already_asked")
-        return common.acted_at(common.origin("external"), "check_asked")
 
-    @app_.post("/external/<int:external_id>/enable")
-    def external_enable(external_id):
-        """the interface asks; the provider decides whether it happens."""
-        conn = app.connection()
-        row = needed(conn, external_id)
-        if common.ask_once(conn, "activate_external_mailbox", row["address_canonical"],
-                           {"external_mailbox_id": external_id}, g.identity) is None:
-            return common.acted_at(common.origin("external"), "already_asked")
-        return common.acted_at(common.origin("external"), "enable_asked")
+def external_servers(external_id):
+    """the hosts, ports and certificate pins; an identical save writes
+    nothing at all."""
+    conn = app.connection()
+    row = locked(conn, external_id)
+    # ⚠️ no default port on this form: an empty one is refused, because nothing on the
+    # screen shows what it would become
+    word = validate.PROTOCOLS[row["protocol"]]
+    undone, both = common.changed_since(request.form, servers_of(row), servers_read(word, {}))
+    if undone:
+        return item(conn, row, 400, "servers", changed_words(undone, servers_of(row), word),
+                    servers=both)
+    try:
+        values = read_servers(request.form, word, {})
+    except Refusal as refused:
+        return item(conn, row, 400, "servers", str(refused), refused.fault, servers=both)
+    before = servers_of(row)
+    if before == values:
+        return common.acted("external_mailbox", "servers_same", external_id=external_id)
+    # ⛔ A HOST CHANGE CLEARS THE STORED CREDENTIAL, AND SO DOES A
+    # PIN SET OR CHANGED: a pin replaces the trust store and the name check,
+    # so a new one would hand the stored password to whoever holds that certificate.
+    # The clearing is a trigger on the table, so it holds for every writer; here it
+    # decides only what to say and whether a check is worth queuing. A port-only
+    # change keeps it, and so does a pin removed: that returns to the trust store and
+    # the name, the check every unpinned mailbox has.
+    host_changed = (before["pop3_host"] != values["pop3_host"]
+                    or before["smtp_host"] != values["smtp_host"])
+    pin_set = any(values[pin] is not None and values[pin] != before[pin]
+                  for pin in ("pop3_cert_fingerprint", "smtp_cert_fingerprint"))
+    clears = host_changed or pin_set
+    # ⛔ and a new host clears an IMAP mailbox's mark, which only enabling sets,
+    # in any state: an enabled one collects nothing until a person disables and enables
+    # it, and a disabled one, enabled, starts where the INBOX then stands
+    cleared = mark_of(row) if before["pop3_host"] != values["pop3_host"] else None
+    # ⛔ and a new POP3 host names a new list in mpop's state: the save says whether the
+    # old one goes with it
+    move = list_move(row, row["protocol"], values["pop3_host"], row["pop3_login"])
+    uid_list = request.form.get("uid_list") if move else None
+    if move and uid_list not in UID_LIST:
+        return item(conn, row, 400, "servers", NO_LIST_CHOICE, "uid_list", servers=both)
+    with conn.cursor() as cursor:
+        cursor.execute("UPDATE external_mailbox SET pop3_host = %s, pop3_port = %s, "
+                       "smtp_host = %s, smtp_port = %s, pop3_cert_fingerprint = %s, "
+                       "smtp_cert_fingerprint = %s WHERE id = %s",
+                       (values["pop3_host"], values["pop3_port"], values["smtp_host"],
+                        values["smtp_port"], values["pop3_cert_fingerprint"],
+                        values["smtp_cert_fingerprint"], external_id))
+    # hosts, ports and certificate fingerprints are not secrets, so the row carries
+    # them all, before and after; the journal records that the save cleared the
+    # credential
+    record(conn, "set_provider_servers", row["address_canonical"],
+           {"before": before, "after": values, "credential_cleared": clears,
+            **marked(cleared), **chose(uid_list)})
+    ready_list(conn, row, move, uid_list)
+    if clears:
+        # the credential is gone, so there is nothing to check; the settings form
+        # below now asks for the password again
+        said = (f"servers_saved_list_{uid_list}" if uid_list
+                else "servers_saved_password_cleared" if cleared is None
+                else "servers_saved_mark_cleared" if row["state"] == "active"
+                else "servers_saved_mark_cleared_disabled")
+        return common.acted("external_mailbox", said, external_id=external_id)
+    # a port change or a pin removed keeps the credential; try it, though the check is
+    # POP3 alone
+    common.ask(conn, "test_credential", row["address_canonical"],
+               {"external_mailbox_id": external_id}, g.identity)
+    return common.acted("external_mailbox", "servers_saved", external_id=external_id)
 
-    @app_.post("/external/<int:external_id>/disable")
-    def external_disable(external_id):
-        """at once, from the switch. It destroys nothing."""
-        conn = app.connection()
-        row = needed(conn, external_id)
-        # a disabled mailbox stays as it was: no new stamp and no journal row for nothing
+
+def external_check(external_id):
+    """a request on the saved row, in any state, journaling nothing here."""
+    conn = app.connection()
+    row = needed(conn, external_id)
+    if common.ask_once(conn, "test_credential", row["address_canonical"],
+                       {"external_mailbox_id": external_id}, g.identity) is None:
+        return common.acted_at(common.origin("external"), "already_asked")
+    return common.acted_at(common.origin("external"), "check_asked")
+
+
+def external_enable(external_id):
+    """the interface asks; the provider decides whether it happens."""
+    conn = app.connection()
+    row = locked(conn, external_id)
+    # ⛔ A request is as old as its transaction (`created_at`'s default is `now()`, and the
+    # interface may not write it). This one waited for a disable to let go of the row, so it began
+    # before the disable's stamp: asked in it, the enable would be said and then refused as the
+    # older of the two. Nothing is written yet, and the next transaction begins after the stamp.
+    if row["changed_while_waiting"]:
+        conn.rollback()
+        row = locked(conn, external_id)
+    if common.ask_once(conn, "activate_external_mailbox", row["address_canonical"],
+                       {"external_mailbox_id": external_id}, g.identity,
+                       since=row["state_changed_at"]) is None:
+        return common.acted_at(common.origin("external"), "already_asked")
+    return common.acted_at(common.origin("external"), "enable_asked")
+
+
+def external_disable(external_id):
+    """at once, from the switch. It destroys nothing."""
+    conn = app.connection()
+    row = locked(conn, external_id)
+    # a disabled mailbox stays as it was, with no new stamp and no journal row for nothing,
+    # unless an enable of it is on its way. ⛔ The stamp is what the pipeline refuses that one
+    # by (`provider.OVERTAKEN`): the clock's, so later than any request this read has seen.
+    if row["state"] != "deactivated" or row["enabling"]:
         with conn.cursor() as cursor:
             cursor.execute("UPDATE external_mailbox SET state = 'deactivated', "
-                           "state_changed_at = now(), state_changed_by = %s "
-                           "WHERE id = %s AND state <> 'deactivated'",
-                           (g.identity.login, external_id))
-            changed = cursor.rowcount
-        if changed:
-            record(conn, "deactivate_external_mailbox", row["address_canonical"],
-                   {"state": "deactivated"})
-        return common.acted_at(common.origin("external"), "disabled")
+                           "state_changed_at = clock_timestamp(), state_changed_by = %s "
+                           "WHERE id = %s", (g.identity.login, external_id))
+        record(conn, "deactivate_external_mailbox", row["address_canonical"],
+               {"state": "deactivated"})
+    return common.acted_at(common.origin("external"), "disabled")
 
-    @app_.route("/external/<int:external_id>/delete", methods=["GET", "POST"])
-    def delete_external_mailbox(external_id):
-        """two branches, and keeping the domain is the one anything else means."""
-        conn = app.connection()
-        row = needed(conn, external_id)
-        if request.method == "GET":
-            numbers = (common.one(conn, domains.NUMBERS, {"id": row["domain_id"]})
-                       if row["domain_id"] else None)
-            return app.render(f"Delete {row['address']}?", "external.DELETE_PAGE", section="external",
-                              row=row, numbers=numbers,
-                              delete_word=DELETE_WORD)
-        request_id = common.ask_once(conn, "delete_external_mailbox",
-                                     row["address_canonical"],
-                                     {"external_mailbox_id": external_id}, g.identity)
-        if request_id is None:
-            return common.acted("external", "already_asked")
-        record(conn, "delete_external_mailbox", row["address_canonical"],
-               {"requested": True}, request_id=request_id)
-        if request.form.get("branch") == DELETE_WORD and row["domain_id"]:
-            # ⚠️ the domain is NAMED in the request, and the pipeline refuses it if
-            # another external mailbox is in front of it by then
-            second = common.ask_once(conn, "delete_domain", row["label"],
-                                     {"domain_id": row["domain_id"]}, g.identity)
-            if second is not None:
-                record(conn, "delete_domain", row["label"], {"requested": True},
-                       request_id=second)
-        return common.acted("external", "external_deletion_asked")
 
-    @app_.post("/external/<int:external_id>/snapshot")
-    def external_snapshot(external_id):
-        """a snapshot of every folder, asked for on an enabled IMAP mailbox that has
-        its starting point and no snapshot. The interface writes when it was asked, and the
-        snapshot's own timer takes it."""
-        conn = app.connection()
-        row = needed(conn, external_id)
-        refusal = row["snapshot"]["refusal"]
-        if refusal is not None:
-            return item(conn, row, 400, "snapshot", refusal)
-        if row["snapshot"]["state"] in UNDER_WAY:
-            return common.acted("external_mailbox", "already_asked", external_id=external_id)
-        with conn.cursor() as cursor:
-            cursor.execute(ASK_SNAPSHOT, (external_id,))
-            written = cursor.fetchone() is not None
-        if not written:
-            # an act that committed since the row was read: a second POST, most often
-            return common.acted("external_mailbox", "already_asked", external_id=external_id)
-        record(conn, "request_snapshot", row["address_canonical"], {"requested": True})
-        return common.acted("external_mailbox", "snapshot_asked", external_id=external_id)
+def delete_external_mailbox(external_id):
+    """two branches, and keeping the domain is the one anything else means."""
+    conn = app.connection()
+    row = needed(conn, external_id)
+    if request.method == "GET":
+        numbers = (common.one(conn, domains.NUMBERS, {"id": row["domain_id"]})
+                   if row["domain_id"] else None)
+        return app.render(f"Delete {row['address']}?", "external.DELETE_PAGE", section="external",
+                          row=row, numbers=numbers,
+                          delete_word=DELETE_WORD)
+    request_id = common.ask_once(conn, "delete_external_mailbox",
+                                 row["address_canonical"],
+                                 {"external_mailbox_id": external_id}, g.identity)
+    if request_id is None:
+        return common.acted("external", "already_asked")
+    record(conn, "delete_external_mailbox", row["address_canonical"],
+           {"requested": True}, request_id=request_id)
+    if request.form.get("branch") == DELETE_WORD and row["domain_id"]:
+        # ⚠️ the domain is NAMED in the request, and the pipeline refuses it if
+        # another external mailbox is in front of it by then
+        second = common.ask_once(conn, "delete_domain", row["label"],
+                                 {"domain_id": row["domain_id"]}, g.identity)
+        if second is not None:
+            record(conn, "delete_domain", row["label"], {"requested": True},
+                   request_id=second)
+    return common.acted("external", "external_deletion_asked")
 
-    @app_.route("/external/<int:external_id>/snapshot/discard", methods=["GET", "POST"])
-    def discard_snapshot(external_id):
-        """the snapshot's copy removed by the pipeline, which lets a slice
-        that is running finish first. One check, read by the confirmation page and by the act
-        alike."""
-        conn = app.connection()
-        row = needed(conn, external_id)
-        refusal = None if row["snapshot"]["discard"] else NO_SNAPSHOT
-        if request.method == "GET" or refusal:
-            return app.render(f"Discard the snapshot of {row['address']}?",
-                              "external.DISCARD_PAGE", section="external",
-                              status=400 if refusal else 200, row=row, refusal=refusal)
-        request_id = common.ask_once(conn, "discard_snapshot", row["address_canonical"],
-                                     {"external_mailbox_id": external_id}, g.identity)
-        if request_id is None:
-            return common.acted("external_mailbox", "already_asked", external_id=external_id)
-        record(conn, "discard_snapshot", row["address_canonical"], {"requested": True},
-               request_id=request_id)
-        return common.acted("external_mailbox", "snapshot_discard_asked",
-                            external_id=external_id)
+
+def external_snapshot(external_id):
+    """a snapshot of every folder, asked for on an enabled IMAP mailbox that has
+    its starting point and no snapshot. The interface inserts the snapshot's row, and its
+    own timer takes it."""
+    conn = app.connection()
+    row = needed(conn, external_id)
+    refusal = row["snapshot"]["refusal"]
+    if refusal is not None:
+        return item(conn, row, 400, "snapshot", refusal)
+    if row["snapshot"]["state"] in UNDER_WAY:
+        return common.acted("external_mailbox", "already_asked", external_id=external_id)
+    with conn.cursor() as cursor:
+        cursor.execute(ASK_SNAPSHOT, (external_id,))
+        written = cursor.fetchone() is not None
+    if not written:
+        # an act that committed since the row was read: a second POST, most often
+        return common.acted("external_mailbox", "already_asked", external_id=external_id)
+    record(conn, "request_snapshot", row["address_canonical"], {"requested": True})
+    return common.acted("external_mailbox", "snapshot_asked", external_id=external_id)
+
+
+def discard_snapshot(external_id):
+    """the snapshot's copy removed by the pipeline, which lets a slice
+    that is running finish first. One check, read by the confirmation page and by the act
+    alike."""
+    conn = app.connection()
+    row = needed(conn, external_id)
+    refusal = None if row["snapshot"]["discard"] else NO_SNAPSHOT
+    if request.method == "GET" or refusal:
+        return app.render(f"Discard the snapshot of {row['address']}?",
+                          "snapshots.DISCARD_PAGE", section="external",
+                          status=400 if refusal else 200, row=row, refusal=refusal)
+    request_id = common.ask_once(conn, "discard_snapshot", row["address_canonical"],
+                                 {"external_mailbox_id": external_id}, g.identity)
+    if request_id is None:
+        return common.acted("external_mailbox", "already_asked", external_id=external_id)
+    record(conn, "discard_snapshot", row["address_canonical"], {"requested": True},
+           request_id=request_id)
+    return common.acted("external_mailbox", "snapshot_discard_asked",
+                        external_id=external_id)
 
 
 def mark_of(row):
@@ -1195,17 +1043,18 @@ def marked(cleared):
 
 
 def chose(uid_list):
-    """A journal row's record of what a new POP3 server meant for the list (`0101`)."""
+    """A journal row's record of what a new POP3 server meant for the list."""
     return {} if uid_list is None else {"uid_list": uid_list}
 
 
-def carry(conn, row, move, uid_list):
-    """The request that carries the list, in the save's own transaction (`0101`): the
-    runner collects nothing of the mailbox while it waits, so no fetch falls between the
-    new server and its list."""
-    if move and uid_list == "carry":
+def ready_list(conn, row, move, uid_list):
+    """The request that carries the list to the new server, or drops the one the mailbox
+    left there before, in the save's own transaction: the runner collects nothing
+    of the mailbox while it waits, so no fetch falls between the new server and its list."""
+    if move:
         common.ask(conn, "carry_uid_list", row["address_canonical"],
-                   {"external_mailbox_id": row["id"], **move}, g.identity)
+                   {"external_mailbox_id": row["id"],
+                    **(move if uid_list == "carry" else {"drop": move["after"]})}, g.identity)
 
 
 def settings_key(chosen, state, protocol_changed, login_changed, mark_cleared, password_set,
@@ -1238,7 +1087,7 @@ def duplicate(spelling):
 
 
 class Refusal(validate.Refused):
-    """The add form's refusal: the sentence, and the field it is shown beside."""
+    """A form's refusal: the sentence, and the field it is shown beside."""
 
     def __init__(self, sentence, fault):
         super().__init__(sentence)
@@ -1251,7 +1100,7 @@ NO_CHOICE = "Choose a free domain, or a new one."
 
 
 def refused_as(fault, check, *args, **kwargs):
-    """`check(*args, **kwargs)`, its refusal raised as the add form's, beside `fault`."""
+    """`check(*args, **kwargs)`, its refusal raised as the form's, beside `fault`."""
     try:
         return check(*args, **kwargs)
     except validate.Refused as refused:
@@ -1276,11 +1125,8 @@ def read_add(conn, form, typed):
     refused_as("protocol", validate.keeps_at_provider, chosen, typed["keep_at_provider"])
     login = refused_as("pop3_login", validate.pop3_login, form.get("pop3_login"))
     smtp_login = refused_as("smtp_login", validate.smtp_login, form.get("smtp_login"))
-    servers, field, refusal = read_servers(form, {"pop3_port": validate.PROVIDER_PORTS[chosen],
-                                                  "smtp_port": SMTP_PORT},
-                                           validate.PROTOCOLS[chosen])
-    if servers is None:
-        raise Refusal(refusal, field)
+    servers = read_servers(form, validate.PROTOCOLS[chosen],
+                           {"pop3_port": validate.PROVIDER_PORTS[chosen], "smtp_port": SMTP_PORT})
 
     choice = typed["domain_choice"]
     new_label, new_password, domain_id = None, None, None
@@ -1378,3 +1224,26 @@ def add_page(typed, free_domains, refusal=None, fault=None):
     return app.render("Add external mailbox", "external.ADD_PAGE", section="external",
                       status=400 if refusal else 200, typed=typed, word=ADD_WORD,
                       free_domains=free_domains, refusal=refusal, fault=fault)
+
+
+# --- the routes -----------------------------------------------------------------------------------
+
+# The path, its handler - whose name is the endpoint's - and the methods it answers
+ROUTES = (
+    ("/external", external, ("GET",)),
+    ("/external/add", add_external, ("GET", "POST")),
+    ("/external/<int:external_id>", external_mailbox, ("GET",)),
+    ("/external/<int:external_id>/settings", external_settings, ("POST",)),
+    ("/external/<int:external_id>/servers", external_servers, ("POST",)),
+    ("/external/<int:external_id>/check", external_check, ("POST",)),
+    ("/external/<int:external_id>/enable", external_enable, ("POST",)),
+    ("/external/<int:external_id>/disable", external_disable, ("POST",)),
+    ("/external/<int:external_id>/delete", delete_external_mailbox, ("GET", "POST")),
+    ("/external/<int:external_id>/snapshot", external_snapshot, ("POST",)),
+    ("/external/<int:external_id>/snapshot/discard", discard_snapshot, ("GET", "POST")),
+)
+
+
+def register(app_):
+    for path, view, methods in ROUTES:
+        app_.add_url_rule(path, view_func=view, methods=methods)

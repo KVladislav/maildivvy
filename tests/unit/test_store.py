@@ -247,7 +247,7 @@ def test_the_archives_resolver_stays_exact_and_the_two_are_not_one(tmp_path):
         store.resolve_own(tmp_path, f"{BASE}:2,FS")
 
 
-# --- the year folder of imported history (0090) ---------------------------------------------------
+# --- the year folder of imported history ---------------------------------------------------
 
 SHA = "a" * 64
 

@@ -91,7 +91,7 @@
         family: 6
 
     # Adding a rule never stops the firewall. From 0.0.0.0/0, not `any`, which ufw
-    # writes for IPv6 too: the machine serves IPv4 only (0049). Step 3 keeps exactly these
+    # writes for IPv6 too: the machine serves IPv4 only. Step 3 keeps exactly these
     # rules on a re-run (ansible/library/maildivvy_ufw.py).
     - name: Open 993 and 465 to anywhere, over IPv4
       ansible.builtin.command:
@@ -119,7 +119,6 @@
       register: maildivvy_publish_open
       changed_when: false
 
-    # 0049
     - name: The kernel accepts 993 and 465 from anywhere over IPv4, and not over IPv6
       ansible.builtin.assert:
         that:

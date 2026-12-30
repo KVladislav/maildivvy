@@ -17,6 +17,26 @@ server behind NAT writes `from [<public address>] (helo=[<private address>])` fo
 authenticated submission, and the parser takes the HELO literal as the sender - no ASN
 and no SPF at all. A literal that is not an address is a refusal, logged, never a guess.
 
+⛔ AND NEVER THE SENDER'S OWN WORD. A sender may call itself `[<any address>]` in its HELO,
+one that the domain it forges authorises included, so the address is the one the server took
+from the connection. The forms read, all before `by`:
+
+  Exim      from <name> ([<address>] helo=<helo>), or from [<address>] (helo=<helo>) when the
+            name does not verify; `port=` and `ident=` may stand beside `helo=`
+  Postfix   from <helo> (<name> [<address>]): the form RFC 5321, section 4.4, gives, whose
+            comment is "derived by server from TCP connection not client EHLO"
+  qmail     from <name> (HELO <helo>) (<address>), or (<ident>@<address>), with no brackets;
+            a bare address in a comment is read for any other server too
+
+A header whose only address is the HELO's pins nothing, and the rule stops there: the ones
+below it may be the sender's.
+
+The name the server found for that address becomes the task's hostname, and the HELO its
+HELO, never one for the other: rspamd's rules on names would read what the sender called
+itself. Each is set only when the header has it. `unknown` is no name, and `from <word>
+([<address>])` does not say which of the two its word is, so it is taken for the HELO; with
+no hostname set, rspamd looks the address up by itself.
+
 ⚠️ A SUBMISSION IS NOT A DELIVERY, AND WHAT ONE MEANS IS PER PROVIDER:
 
   TRUST_LOGIN     the provider vouches for the sender, so the client is pinned and the
@@ -50,6 +70,45 @@ local PROVIDER_HOSTS = {
 {%- endfor %}
 }
 
+-- A name the server gives the connection, or nil: Postfix and qmail write `unknown` for none,
+-- and a name has a letter in it.
+local function connection_name(word)
+  word = word and word:gsub('%.$', '')
+  if word and word:match('^[%w%.%-_]+$') and word:match('%a') and word:lower() ~= 'unknown' then
+    return word
+  end
+end
+
+-- The address the server took from the connection, out of what its header says before `by`,
+-- or nil. With nil, whether the header holds an address all the same, which is then the
+-- sender's word. After them the connection's name and the HELO, each nil when the header
+-- does not have it. It is a function of the text alone.
+local function connection_address(written)
+  local leading, comments = written:match('^([^(]*)(.*)$')
+  local first = leading:match('^%s*from%s+(%S+)')
+  local helo = comments:match('[(%s][HhEe][EeHh][Ll][Oo]%s+([^%s()]+)')
+      or comments:match('[(%s][Hh][Ee][Ll][Oo]=([^%s()]+)')
+  -- `HELO <helo>` first: what Exim's `helo=` drops is the rest of the header, since Exim
+  -- writes the address before it, and the client's `ident=` after
+  comments = comments:gsub('([(%s])[HhEe][EeHh][Ll][Oo]%s+[^()]*', '%1')
+  comments = comments:gsub('[(%s][Hh][Ee][Ll][Oo]=.*$', '')
+  comments = comments:gsub('[(%s][Ii][Dd][Ee][Nn][Tt]=.*$', '')
+  -- the first word is the HELO, unless the header says elsewhere what the HELO was
+  local name = comments:match('%(([^%s()%[%]]+)%s+%[') or helo and first
+  local address = comments:match('%[([^%]]+)%]')
+  if address then
+    return address, false, connection_name(name), helo or first
+  end
+  for comment in comments:gmatch('%(([^()]*)%)') do
+    address = comment:match('^%S*@([%x.:]+)$') or comment:match('^([%x.:]+)$') or ''
+    if address:match('^%d+%.%d+%.%d+%.%d+$') or address:match(':') then
+      return address, false, connection_name(name), helo or first
+    end
+  end
+  address = leading:match('%[([^%]]+)%]')
+  return address, not address and written:match('%[') ~= nil, nil, helo
+end
+
 local function pin_sender(task)
   local received = task:get_header_full('Received') or {}
   for i, header in ipairs(received) do
@@ -58,7 +117,7 @@ local function pin_sender(task)
     local policy = by and PROVIDER_HOSTS[by:lower()]
     if policy then
       local written = text:match('^(.-)%sby%s') or ''
-      local literal = written:match('%[([^%]]+)%]')
+      local literal, senders_word, name, helo = connection_address(written)
       if literal then
         literal = literal:gsub('^[Ii][Pp][Vv]6:', '')
         local address = rspamd_ip.from_string(literal)
@@ -73,14 +132,21 @@ local function pin_sender(task)
           return true, 1.0, { 'hop' .. i, by, 'submission judged at the provider' }
         end
         task:set_from_ip(address)
-        local name = written:match('^%s*from%s+([%w%.%-]+)') or string.format('[%s]', literal)
-        task:set_hostname(name)
-        task:set_helo(name)
+        if name then
+          task:set_hostname(name)
+        end
+        if helo then
+          task:set_helo(helo)
+        end
         if submission then
           task:set_user('submission@' .. by)
           return true, 1.0, { 'hop' .. i, by, 'submission, the login trusted' }
         end
         return true, 1.0, { 'hop' .. i, by }
+      elseif senders_word then
+        rspamd_logger.errx(task, 'Received %s by %s names no address but the one in the HELO, '
+            .. 'which is the sender\'s word; sender not pinned', i, by)
+        return false
       end
       -- a provider header with no address: a re-injection or an internal hand-off, so
       -- the sender is further down

@@ -93,6 +93,10 @@ maildivvy_postfix_main:
   # address never matches, not even a certificate that names that address.
   smtp_tls_security_level: secure
   smtp_tls_secure_cert_match: nexthop
+  # The certificate is asked for by the same name. Postfix sends none by default, and a
+  # shared host then presents its own default certificate, which never matches. A pinned
+  # server is asked by name too: this holds wherever the policy sets no `servername=`.
+  smtp_tls_servername: hostname
   smtp_tls_CAfile: /etc/ssl/certs/ca-certificates.crt
   smtp_tls_mandatory_protocols: "{{ maildivvy_postfix_tls_protocols }}"
   # A pinned SMTP server: the policy view answers `fingerprint match=<pins>` for
@@ -123,12 +127,7 @@ maildivvy_postfix_main:
 # source kept for local submission is taken away too (reversing):
 # it relayed any sender a local process named, with no From check and no scan, and
 # nothing of the product submits mail locally.
-#
-# And two main.cf settings an earlier version wrote: local(8) and virtual(8) refuse to
-# start when their mailbox limit is below the message limit, and both defaults are below
-# 50 MiB. With the local and virtual transports `error` neither is ever started,
-# and `postfix check` prints the same warnings without the two.
-maildivvy_postfix_absent: [smtp/inet, 127.0.0.1:smtp/inet, mailbox_size_limit, virtual_mailbox_limit]
+maildivvy_postfix_absent: [smtp/inet, 127.0.0.1:smtp/inet]
 
 maildivvy_postfix_services:
   # Submission, and the only port the network reaches: 465 in wrapper mode, SASL

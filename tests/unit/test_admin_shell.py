@@ -21,9 +21,8 @@ import datetime
 from flask import Flask
 from markupsafe import Markup
 from maildivvy.admin import auth
-from maildivvy.admin.screens import (accounts, fetch,
-                                     health, overview)
-from admin_stand_in import ACTS, ASKED, COUNTS, HoldersConnection, POLICY, THREE, page_of, shape, templates, worry_row
+from maildivvy.admin.screens import accounts, fetch, overview
+from admin_stand_in import ACTS, ASKED, HoldersConnection, POLICY, THREE, page_of, shape, templates, worry_row
 
 
 @pytest.fixture
@@ -224,8 +223,7 @@ def test_the_overview_reads_the_rows_as_the_page_renders_and_writes_nothing(brow
     first = main_of(browser.get("/"))
     assert "1 withheld message(s)" in first
     database.sql("UPDATE message SET state = 'released' WHERE id = %s", (ids["withheld"],))
-    database.sql("UPDATE external_mailbox SET last_test_status = 'auth_failed', "
-                 "last_test_at = now() WHERE id = %s", (ids["office_external"],))
+    database.left(ids["office_external"], "last_test_status = 'auth_failed', last_test_at = now()")
     second = main_of(browser.get("/"))
     assert "withheld message(s)" not in second and "office@example.org" in second
     assert counts(database) == before
@@ -408,14 +406,10 @@ def test_no_page_carries_a_script_a_handler_or_a_refresh_so_every_act_is_a_plain
             assert re.search(r'\bmethod="(get|post)"', form, re.IGNORECASE), (name, form)
 
 
-def test_every_endpoint_a_template_names_is_one_the_application_serves_or_is_guarded(built):
-    # a link to a screen a later task builds is written `has_route('x')` first; anything
-    # else must be a rule that exists now
+def test_every_endpoint_a_template_names_is_one_the_application_serves(built):
     for name, text in templates().items():
         for endpoint in set(re.findall(r"url_for\('([a-z_]+)'", text)):
-            if endpoint in built.view_functions:
-                continue
-            assert f"has_route('{endpoint}')" in text, f"{name} links to {endpoint}"
+            assert endpoint in built.view_functions, f"{name} links to {endpoint}"
 
 
 def test_no_password_field_on_any_form_is_filled_back_in():
@@ -481,22 +475,6 @@ def test_the_sidebar_marks_the_one_current_section_and_carries_five_counts(shell
     assert re.findall(r'<span class="n">(\d+)</span>', nav) == ["3", "2", "4", "6", "1"]
     assert nav.count('<li class="sep"></li>') == 3
     assert '<a href="/people">People <span class="n">4</span></a>' in nav
-
-
-def test_a_section_with_no_route_keeps_its_count_beside_its_name(tmp_path, monkeypatch):
-    made = Flask("maildivvy-test")
-    application.register(made)
-    for screen in (overview, health):   # People, and the other sections, not served
-        screen.register(made)
-    application.guard_every_endpoint(made)
-    made.config.update(MAILDIVVY_HEALTH_REPORT=tmp_path / "health.json",
-                       MAILDIVVY_HEALTH_CONF=tmp_path / "health.conf",
-                       MAILDIVVY_HEALTH_TIMER=tmp_path / "health.timer")
-    monkeypatch.setattr(application, "current_identity", lambda: auth.Identity("t28admin", 1))
-    monkeypatch.setattr(application, "connection", lambda: None)
-    monkeypatch.setattr(application, "counts", lambda conn: dict(COUNTS))
-    nav = page_of(made.test_client(), "/health").split('<nav class="nav"', 1)[1]
-    assert '<li><span>People <span class="n">4</span></span></li>' in nav
 
 
 def test_the_shell_carries_the_seven_icons_hidden(shell):
@@ -629,10 +607,12 @@ def test_a_setting_row_is_one_post_form_with_its_title_its_fields_and_its_own_bu
                       '<div><div class="form-foot"><button class="btn" type="submit">'
                       'Save comment</button></div></div>')
     # the setting's form carries the session's token first, like every other post form
-    monkeypatch.setattr(application, "form_token", lambda: "the-token")
+    monkeypatch.setattr(application, "secret", lambda: b"a-secret")
+    monkeypatch.setattr(application, "session_token", lambda: "the-session")
+    token = auth.csrf_token(b"a-secret", "the-session")
     signed = shape(built, "{{ setting('/people/2/comment', 'Comment', none, '', 'Save') }}")
     assert signed.startswith('<form class="setting" method="post" action="/people/2/comment">'
-                             '<input type="hidden" name="_csrf" value="the-token"><div>')
+                             f'<input type="hidden" name="_csrf" value="{token}"><div>')
 
 
 # --- the interface's small rules: lock order, the cookie, the policy, one time -----------------
@@ -775,7 +755,7 @@ def test_the_four_sub_selects_read_one_and_the_same_newest_request():
     for column in ("kind", "state", "created_at", "result"):
         assert f"SELECT r.{column} FROM request r" in sql
         assert f"AS newest_{column}" in sql
-    assert sql.count("ORDER BY r.id DESC LIMIT 1") == 4
+    assert sql.count("DESC, r.id DESC LIMIT 1") == 4
     assert "%s" not in sql, "a bound parameter here would be bound four times"
 
 

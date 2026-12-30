@@ -87,6 +87,8 @@ def ensure_passfile(path, database, role, uid, gid, host=HOST):
     fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as handle:
         handle.write(passfile_line(database, role, password, host))
+        handle.flush()
+        os.fsync(handle.fileno())   # a power cut else leaves an empty one under the right name
     os.chown(new, uid, gid)
     os.chmod(new, 0o600)
     os.replace(new, path)
@@ -94,9 +96,13 @@ def ensure_passfile(path, database, role, uid, gid, host=HOST):
 
 
 def psql_as_postgres(sql, database):
-    """Run SQL from stdin as the postgres superuser, over the socket by peer."""
+    """Run SQL from stdin as the postgres superuser, over the socket by peer.
+
+    ⛔ Terse: an error whole quotes the statement and the row it refused, a verifier or the
+    break-glass hash in them, and what this program says of a failure the install prints."""
     return subprocess.run(
-        ["runuser", "-u", "postgres", "--", "psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-d", database],
+        ["runuser", "-u", "postgres", "--", "psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1",
+         "-v", "VERBOSITY=terse", "-d", database],
         input=sql, capture_output=True, text=True, check=True).stdout.strip()
 
 

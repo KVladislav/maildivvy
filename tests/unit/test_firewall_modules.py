@@ -8,7 +8,7 @@ import yaml
 from maildivvy_chains import block_rules, canonical, compare
 from maildivvy_preflight import setting_errors
 from maildivvy_ssh_login import accepted_logins, wait_for_login
-from maildivvy_ufw import (desired, enabled, input_policy, kernel_rules, parse_tuples, plan,
+from maildivvy_ufw import (cut_short, desired, enabled, input_policy, kernel_rules, parse_tuples, plan,
                            published_rules)
 
 GOOD = {
@@ -39,6 +39,20 @@ def test_tuples_are_read_from_ufws_rules_file_without_their_comment():
         ("allow", "tcp", "22", "0.0.0.0/0", "any", "192.0.2.0/24", "in"),
         ("allow", "tcp", "443", "0.0.0.0/0", "any", "198.51.100.0/24", "in"),
     ]
+
+
+@pytest.mark.parametrize("text, broken", [
+    (USER_RULES, False),
+    (USER_RULES + "\n", False),
+    ("", True),                                             # killed before a byte was written
+    (USER_RULES[:USER_RULES.index("### tuple")], True),
+    (USER_RULES.replace("COMMIT\n", ""), True),             # every rule there, and it loads none
+    (USER_RULES.replace("COMMIT\n", "COMM"), True),
+])
+def test_a_rule_file_cut_short_is_told_from_a_whole_one(text, broken):
+    """ufw writes it over the old one in place: read as it stands, the publication's rules
+    would be missing from it, and what is missing is not kept."""
+    assert cut_short(text) is broken
 
 
 def test_ssh_comes_first_and_every_rule_is_scoped_to_an_administrator_network():
@@ -356,3 +370,40 @@ def test_both_firewall_steps_are_confirmed_the_same_way():
     for name in ("maildivvy_firewall_confirmation", "maildivvy_admin_ssh_source"):
         assert name in firewall and name in block, name
     assert firewall["maildivvy_firewall_confirmation"] == "new-session"   # the control machine's
+
+
+@pytest.mark.parametrize("role", ["firewall", "docker_block"])
+def test_both_firewall_steps_end_by_reading_that_no_revert_timer_is_left(role):
+    """One left armed puts the old rules back minutes after the step was reported as proved."""
+    tasks = yaml.safe_load((Path(__file__).resolve().parents[2] / "ansible" / "roles" / role / "tasks"
+                            / "main.yml").read_text())
+    [cancel] = [n for n, t in enumerate(tasks) if t["name"].startswith("Cancel the self-revert")]
+    [read] = [n for n, t in enumerate(tasks) if t["name"] == "No revert timer is left armed"]
+    after, timer = tasks[read], tasks[cancel]["ansible.builtin.command"].removeprefix("systemctl stop ")
+    assert read > cancel and "when" not in after and timer.endswith(".timer")
+    assert after["ansible.builtin.command"] == f"systemctl is-active {timer}"
+    assert after["failed_when"] == f"{after['register']}.stdout == 'active'"
+
+
+def test_a_timer_an_earlier_run_left_armed_is_never_stopped_before_the_rules_are_proved():
+    """It was stopped and armed anew: a run killed between the two left rules nobody had
+    proved, and nothing to put them back."""
+    tasks = yaml.safe_load((Path(__file__).resolve().parents[2] / "ansible" / "roles" / "firewall" / "tasks"
+                            / "main.yml").read_text())
+    [change] = [t for t in tasks if t["name"].startswith("Change the firewall")]
+    names = [t["name"] for t in change["block"]]
+    by = {t["name"].split(",")[0]: t for t in change["block"]}
+    [restart] = [t for t in tasks if t.get("register") == "maildivvy_firewall_pending"]
+    assert restart["ansible.builtin.shell"].splitlines() == [
+        "systemctl try-restart {{ maildivvy_firewall_revert_unit }}.timer",
+        "systemctl is-active {{ maildivvy_firewall_revert_unit }}.timer"]
+    # on every run, before the rules are read: a run that found them all in place never
+    # reached it, and the timer fired in the middle of that run
+    assert "when" not in restart
+    assert tasks.index(restart) < [i for i, t in enumerate(tasks) if "maildivvy_ufw" in t][0]
+    # what stops, saves or arms runs only when no timer was armed; the read-back always does
+    for name in ("Clear a revert unit an earlier run left behind", "Save the rules in force now",
+                 "Arm the self-reverting timer before the first rule"):
+        assert by[name]["when"] == "maildivvy_firewall_pending.stdout != 'active'", name
+    read = names.index("Read the timer back before any rule is written")
+    assert "when" not in change["block"][read] and read < names.index("Add the missing rules, SSH first")

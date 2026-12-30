@@ -1,5 +1,5 @@
-"""Install step 5 without issuing: the certificate program the role installs, the lego
-release check, and the certificate settings of preflight.
+"""Install step 5 without issuing: the certificate program the role installs, lego's pin,
+and the certificate settings of preflight.
 
 The program (`ansible/roles/certificate/files/maildivvy_cert.py`, installed as
 `/usr/local/sbin/maildivvy-cert`) is driven here with a configuration pointing into a
@@ -10,6 +10,7 @@ temporary directory, a fake `lego` that answers `dnshelp` as lego does and recor
 import importlib.util
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -17,7 +18,6 @@ from pathlib import Path
 
 import pytest
 
-from maildivvy_checksum import ChecksumError, anchored_checksum, verify
 import maildivvy_preflight
 from maildivvy_preflight import setting_errors
 
@@ -87,6 +87,20 @@ Additional Configuration:
 
 More information: https://go-acme.github.io/lego/dns/route53
 """,
+    "transip": """Configuration for TransIP.
+Code:   'transip'
+Since:  'v2.0.0'
+
+Credentials:
+  - "TRANSIP_ACCOUNT_NAME":      Account name
+  - "TRANSIP_PRIVATE_KEY_PATH":  Private key path
+
+Additional Configuration:
+  - "TRANSIP_POLLING_INTERVAL":     Time between DNS propagation check in seconds (Default: 10)
+  - "TRANSIP_PROPAGATION_TIMEOUT":  Maximum waiting time for DNS propagation in seconds (Default: 600)
+
+More information: https://go-acme.github.io/lego/dns/transip
+""",
     "exec": """Configuration for External program.
 Code:   'exec'
 Since:  'v0.5.0'
@@ -109,6 +123,7 @@ if sys.argv[1:3] == ["dnshelp", "-c"]:
     sys.exit(0)
 with open({record!r}, "w") as f:
     json.dump({{"argv": sys.argv, "env": dict(os.environ)}}, f)
+sys.exit(int(os.environ.get("FAKE_LEGO_EXIT", "0")))
 """
 
 
@@ -131,7 +146,6 @@ def config(tmp_path, mode="acme", **extra):
         "polling_interval": 30,
         "resolvers": ["1.1.1.1:53", "8.8.8.8:53"],
         "provided_cert": None, "provided_chain": None, "provided_key": None,
-        "deploy_hook": f"/usr/local/sbin/maildivvy-cert --config {tmp_path / 'certificate.json'} deploy",
         **extra,
     }
     for d in ("certs", "private", "bin", "lego"):
@@ -230,6 +244,36 @@ def test_a_credential_lego_would_not_read_from_its_file_is_refused_and_nothing_s
     assert not Path(values["credentials_dir"]).exists() or not any(Path(values["credentials_dir"]).iterdir())
 
 
+@pytest.mark.parametrize("given, refused", [
+    *((f"{hidden}/admin/transip.key", True) for hidden in cert.HIDDEN), ("/homes/transip.key", False),
+    ("/etc/shadow", True),                                              # another account's alone, for this one
+    ("/etc/hostname", False), ("/etc/lego/transip.key", False),         # readable; not there: lego's to refuse
+    ("/Zm9vYmFyCg", False),                                             # a token may begin with a slash
+])
+def test_a_credential_naming_a_file_the_renewals_service_cannot_read_is_refused(tmp_path, given, refused):
+    values, path = config(tmp_path)
+    result = store(path, "transip", credentials={"TRANSIP_ACCOUNT_NAME": "someone", "TRANSIP_PRIVATE_KEY_PATH": given})
+    assert result.returncode == (2 if refused else 0), result.stderr
+    assert ("TRANSIP_PRIVATE_KEY_PATH names a file the renewal cannot read" in result.stderr) is refused
+    assert given not in result.stdout + result.stderr       # no value is ever shown, a path included
+    assert Path(values["credentials_env"]).exists() is not refused
+
+
+def test_what_the_program_calls_hidden_is_what_the_renewals_unit_hides():
+    unit = render("renew.service.j2", **role_values("acme"))
+    assert "ProtectHome=tmpfs\n" in unit and "PrivateTmp=true\n" in unit
+    assert cert.HIDDEN == ("/root", "/home", "/run/user", "/tmp", "/var/tmp")
+
+
+def test_a_refused_credential_is_told_though_the_task_that_stores_it_logs_nothing():
+    tasks = [t for t in _tasks(role_yaml("tasks", "main.yml")) if "block" not in t]
+    [at] = [i for i, t in enumerate(tasks) if t.get("no_log")]
+    assert tasks[at]["failed_when"] is False
+    told = tasks[at + 1]["ansible.builtin.assert"]
+    assert told["that"] == "maildivvy_credentials_store.rc == 0"
+    assert told["fail_msg"] == "{{ maildivvy_credentials_store.stderr_lines }}"
+
+
 def test_desecs_token_is_its_one_credential(tmp_path):
     values, path = config(tmp_path)
     result = store(path, credentials={"DESEC_TOKEN": TOKEN})
@@ -262,8 +306,7 @@ def test_lego_is_run_with_the_credential_files_never_the_values(tmp_path):
     assert argv == [
         values["lego"], "--log.format", "text", "run", "--accept-tos", "--server", "letsencrypt",
         "--dns", "desec", "--dns.resolvers", "1.1.1.1:53,8.8.8.8:53", "--dns.propagation.disable-rns",
-        "--domains", NAME, "--path", values["lego_path"],
-        "--deploy-hook", values["deploy_hook"], "--key-type", "EC256",
+        "--domains", NAME, "--path", values["lego_path"], "--key-type", "EC256",
     ]
     assert env == {
         "PATH": "/usr/bin",  # an inherited credential variable is dropped
@@ -304,7 +347,7 @@ def test_staging_has_its_own_server_and_storage_path(tmp_path):
     ("desec", {"DESEC_TOKEN": TOKEN}),
     ("cloudflare", {"CF_API_EMAIL": "a@example.test", "CF_API_KEY": TOKEN}),
 ])
-def test_run_execs_lego_with_no_credential_in_its_argv_or_environment(tmp_path, provider, credentials):
+def test_run_gives_lego_no_credential_in_its_argv_or_environment(tmp_path, provider, credentials):
     _, path = config(tmp_path)
     assert store(path, provider, credentials=credentials).returncode == 0
     env = {"PATH": os.environ["PATH"], **credentials}  # even when the caller had them
@@ -318,6 +361,14 @@ def test_run_execs_lego_with_no_credential_in_its_argv_or_environment(tmp_path, 
     assert TOKEN not in result.stdout + result.stderr
 
 
+def test_a_first_issuance_that_failed_is_legos_failure_alone(tmp_path):
+    values, path = config(tmp_path)
+    assert store(path, credentials={"DESEC_TOKEN": TOKEN}).returncode == 0
+    result = run(path, "run", env={"PATH": os.environ["PATH"], "FAKE_LEGO_EXIT": "1"})
+    assert (result.returncode, result.stdout, result.stderr) == (1, "", "")   # nothing held, nothing to publish
+    assert not Path(values["published_cert"]).exists()
+
+
 def test_run_without_stored_credentials_names_the_missing_file(tmp_path):
     values, path = config(tmp_path)
     result = run(path, "run")
@@ -329,22 +380,34 @@ def test_run_without_stored_credentials_names_the_missing_file(tmp_path):
 
 
 class Systemctl:
-    def __init__(self, enabled, failing=()):
-        self.enabled, self.failing, self.calls = set(enabled), set(failing), []
+    def __init__(self, enabled, failing=(), stopped=()):
+        self.enabled, self.failing, self.stopped, self.calls = set(enabled), set(failing), set(stopped), []
 
     def __call__(self, argv):
         self.calls.append(argv)
         if argv[:2] == ["systemctl", "is-enabled"]:
             return 0 if argv[-1] in self.enabled else 1
-        return 1 if argv[-1] in self.failing else 0
+        if argv[:2] == ["systemctl", "is-active"]:
+            return 3 if argv[-1] in self.stopped else 0
+        return 1 if argv[-1] in self.failing | self.stopped else 0
+
+    def reloaded(self):
+        return [argv[-1] for argv in self.calls if argv[1] == "reload"]
 
 
 def issued(values):
+    """A pair in lego's store, as lego leaves it once it issued or renewed: a new one each time."""
     base = Path(values["lego_path"]) / "certificates"
     base.mkdir(parents=True, exist_ok=True, mode=0o700)
-    (base / f"{NAME}.crt").write_text("CERT\n")
-    (base / f"{NAME}.key").write_text("KEY\n")
-    (base / f"{NAME}.key").chmod(0o600)
+    crt, key = base / f"{NAME}.crt", base / f"{NAME}.key"
+    openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "90",
+            "-subj", f"/CN={NAME}", "-addext", f"subjectAltName=DNS:{NAME}", "-keyout", str(key), "-out", str(crt))
+    key.chmod(0o600)
+    return crt.read_bytes(), key.read_bytes()
+
+
+def published(values):
+    return Path(values["published_cert"]).read_bytes(), Path(values["published_key"]).read_bytes()
 
 
 def test_one_list_names_every_consumer_and_how_it_rereads_its_certificate():
@@ -353,10 +416,10 @@ def test_one_list_names_every_consumer_and_how_it_rereads_its_certificate():
 
 def test_deploy_republishes_the_certificate_0644_and_the_key_0640(tmp_path):
     values, _ = config(tmp_path)
-    issued(values)
+    held = issued(values)
     cert.deploy(values, Systemctl(enabled=()), out=lambda *_: None)
     crt, key = Path(values["published_cert"]), Path(values["published_key"])
-    assert crt.read_text() == "CERT\n" and key.read_text() == "KEY\n"
+    assert published(values) == held
     assert stat.S_IMODE(crt.stat().st_mode) == 0o644
     assert stat.S_IMODE(key.stat().st_mode) == 0o640
     assert (crt.stat().st_uid, key.stat().st_gid) == (values["cert_owner"], values["key_group"])
@@ -379,6 +442,127 @@ def test_deploy_fails_after_trying_every_consumer_when_one_reload_fails(tmp_path
     assert cert.deploy(values, systemctl, out=lines.append) == 1
     assert ["systemctl", "reload", "postfix"] in systemctl.calls
     assert "reload dovecot failed" in lines
+
+
+def test_a_consumer_that_is_not_running_reads_the_certificate_when_it_starts_and_fails_nothing(tmp_path):
+    values, _ = config(tmp_path)
+    issued(values)
+    systemctl, lines = Systemctl(enabled={"dovecot", "nginx"}, stopped={"nginx"}), []
+    assert cert.deploy(values, systemctl, out=lines.append) == 0
+    assert systemctl.reloaded() == ["dovecot"]      # the control: a running one is reloaded
+    assert "skipped nginx: not running, it reads the certificate when it starts" in lines
+
+
+# --- a publication that did not finish is finished by the next run -----------------------
+
+
+def renewal(tmp_path, monkeypatch, systemctl, exit_code=0):
+    """One run of the daily timer whose lego finds nothing due, or fails: (exit code, its lines)."""
+    values = json.loads((tmp_path / "certificate.json").read_text())
+    monkeypatch.setenv("FAKE_LEGO_EXIT", str(exit_code))
+    lines = []
+    return cert.run(values, systemctl, out=lines.append), lines
+
+
+@pytest.fixture
+def renewing(tmp_path):
+    """A machine whose certificate was published once and which lego then renewed; nothing is published yet."""
+    values, path = config(tmp_path)
+    assert store(path, credentials={"DESEC_TOKEN": TOKEN}).returncode == 0
+    issued(values)
+    assert cert.deploy(values, Systemctl(enabled={"dovecot"}), out=lambda *_: None) == 0
+    return values, published(values), issued(values)
+
+
+@pytest.mark.parametrize("lego_exit", [0, 1])
+def test_a_renewed_pair_never_published_is_published_by_the_next_run_with_nothing_due(
+        tmp_path, monkeypatch, renewing, lego_exit):
+    """The next day's lego finds nothing due, or cannot reach the CA at all: what it already
+    holds is published either way, and its own failure is still told."""
+    values, before, held = renewing
+    assert published(values) == before != held      # the control: the old pair is served
+    systemctl = Systemctl(enabled={"dovecot", "nginx"})
+    code, lines = renewal(tmp_path, monkeypatch, systemctl, lego_exit)
+    assert code == lego_exit
+    assert published(values) == held
+    assert systemctl.reloaded() == ["dovecot", "nginx"]
+    assert f"published {values['published_cert']} and {values['published_key']}" in lines
+    again = Systemctl(enabled={"dovecot", "nginx"})
+    code, lines = renewal(tmp_path, monkeypatch, again)
+    assert (code, again.calls) == (0, []) and lines == [f"unchanged: {values['published_cert']} is lego's"]
+
+
+@pytest.mark.parametrize("lego_exit", [0, 1])
+def test_the_daily_unit_runs_lego_alone_and_publishes_in_a_step_of_its_own(tmp_path, monkeypatch, renewing, lego_exit):
+    """What runs in the sandbox publishes nothing and asks systemd for nothing, whatever
+    lego holds; what follows it outside does both, whatever lego did."""
+    values, before, held = renewing
+    monkeypatch.setenv("FAKE_LEGO_EXIT", str(lego_exit))
+    monkeypatch.setattr(cert, "systemctl", lambda argv: pytest.fail(f"asked from the sandbox: {argv}"))
+    assert cert.renew(values) == lego_exit
+    assert published(values) == before != held
+    systemctl = Systemctl(enabled={"dovecot"})
+    assert cert.after_renewal(values, systemctl, out=lambda *_: None) == 0
+    assert published(values) == held and systemctl.reloaded() == ["dovecot"]
+
+
+@pytest.mark.parametrize("mode", ["acme", "self-signed", "provided"])
+def test_the_step_after_the_renewal_has_nothing_to_do_where_lego_holds_nothing(tmp_path, mode):
+    """The unit runs it on every machine, and before the first certificate too."""
+    _, path = config(tmp_path, mode=mode)
+    result = run(path, "deploy", "--after-renewal")
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+    if mode == "acme":      # the control: asked for by a person, it says what is missing
+        assert run(path, "deploy").returncode == 1
+
+
+def test_a_key_alone_that_differs_is_published_too(tmp_path, monkeypatch, renewing):
+    """A publication stopped between its two files leaves the new key beside the old certificate."""
+    values, _, held = renewing
+    Path(values["published_key"]).write_bytes(held[1])
+    assert renewal(tmp_path, monkeypatch, Systemctl(enabled=()))[0] == 0
+    assert published(values) == held
+
+
+def test_a_consumer_whose_reload_failed_is_reloaded_by_the_next_run(tmp_path, monkeypatch, renewing):
+    """The pair is published and equal to lego's, and a daemon still serves the old one."""
+    values, _, held = renewing
+    assert cert.deploy(values, Systemctl(enabled={"dovecot", "nginx"}, failing={"nginx"}), out=lambda *_: None) == 1
+    assert published(values) == held
+    still = Systemctl(enabled={"dovecot", "nginx"}, failing={"nginx"})
+    assert renewal(tmp_path, monkeypatch, still)[0] == 1     # and it goes on failing while nginx does
+    mended = Systemctl(enabled={"dovecot", "nginx"})
+    assert renewal(tmp_path, monkeypatch, mended)[0] == 0
+    assert mended.reloaded() == ["dovecot", "nginx"]
+    quiet = Systemctl(enabled={"dovecot", "nginx"})
+    assert renewal(tmp_path, monkeypatch, quiet)[0] == 0 and quiet.calls == []
+
+
+@pytest.mark.parametrize("torn", ["another key", "half a certificate"])
+def test_a_pair_lego_was_stopped_writing_is_never_published(tmp_path, monkeypatch, renewing, torn):
+    """lego writes the certificate, then the key, in place: a power cut between the two
+    leaves a pair no server can use, and the old one, still valid, stays."""
+    values, before, held = renewing
+    base = Path(values["lego_path"]) / "certificates"
+    if torn == "another key":
+        (base / f"{NAME}.key").write_bytes(before[1])
+    else:
+        (base / f"{NAME}.crt").write_bytes(held[0][:200])
+    systemctl = Systemctl(enabled={"dovecot"})
+    with pytest.raises(cert.Refusal, match="do not belong together") as refused:
+        renewal(tmp_path, monkeypatch, systemctl)
+    assert refused.value.code == 1 and str(base) in str(refused.value)
+    assert published(values) == before and systemctl.calls == []
+
+
+def test_a_provided_certificate_whose_consumer_was_not_reloaded_is_not_called_unchanged(tmp_path):
+    given = leaf(tmp_path, "good")
+    values, _ = config(tmp_path, mode="provided", provided_cert=given["cert"], provided_chain=given["chain"],
+                       provided_key=given["key"])
+    assert cert.install_provided(values, {}, Systemctl(enabled={"nginx"}, failing={"nginx"}), out=lambda *_: None) == 1
+    mended = Systemctl(enabled={"nginx"})
+    assert cert.install_provided(values, {}, mended, out=lambda *_: None) == 0
+    assert mended.reloaded() == ["nginx"]
 
 
 def test_deploy_names_the_missing_source_file(tmp_path):
@@ -662,43 +846,21 @@ def test_install_provided_is_refused_in_another_mode(tmp_path):
     assert not Path(values["published_cert"]).exists()
 
 
-# --- the lego release check ------------------------------------------------
-
-SUMS = """\
-ebb33f1bead5a7c99dd46f1c5734b44cf1eab5b5c12faf397cd14d50a5916419  lego_v5.4.1_linux_amd64.tar.gz
-4656f91ef734337bbcce8528ff1a58c25ac065c147813fb3182bbc573ebbdf03  lego_v5.4.1_linux_amd64.tar.gz.sbom.json
-8494c06bde449ac4d65c726b7ea50d67ac61f422e698c9b78b47778445b098f2  lego_v5.4.1_linux_arm64.tar.gz
-"""
-AMD64 = "ebb33f1bead5a7c99dd46f1c5734b44cf1eab5b5c12faf397cd14d50a5916419"
+# --- the lego release --------------------------------------------------------
 
 
-def test_the_checksum_is_matched_on_the_whole_file_name_not_the_sbom_beside_it():
-    assert anchored_checksum(SUMS, "lego_v5.4.1_linux_amd64.tar.gz") == AMD64
-
-
-@pytest.mark.parametrize("name", ["lego_v5.4.1_linux_386.tar.gz", "linux_amd64.tar.gz", "lego_v5.4.1_linux_amd64"])
-def test_a_file_the_checksums_do_not_list_exactly_is_refused(name):
-    with pytest.raises(ChecksumError, match="exactly one"):
-        anchored_checksum(SUMS, name)
-
-
-def test_a_file_listed_twice_is_refused():
-    with pytest.raises(ChecksumError, match="exactly one"):
-        anchored_checksum(SUMS + SUMS, "lego_v5.4.1_linux_amd64.tar.gz")
-
-
-def test_the_download_must_match_both_the_release_and_the_pin(tmp_path):
-    archive = tmp_path / "a.tar.gz"
-    archive.write_bytes(b"archive")
-    import hashlib
-    digest = hashlib.sha256(b"archive").hexdigest()
-    sums = f"{digest}  lego_v5.4.1_linux_amd64.tar.gz\n"
-    assert verify(sums, archive, "lego_v5.4.1_linux_amd64.tar.gz", digest) == digest  # control
-    with pytest.raises(ChecksumError, match="pinned"):
-        verify(sums, archive, "lego_v5.4.1_linux_amd64.tar.gz", "0" * 64)
-    archive.write_bytes(b"tampered")
-    with pytest.raises(ChecksumError, match="downloaded"):
-        verify(sums, archive, "lego_v5.4.1_linux_amd64.tar.gz", digest)
+def test_lego_is_downloaded_once_and_only_when_it_matches_the_pin_of_its_architecture():
+    """The pin is in the repository, so nothing beside the archive says what it should be."""
+    [install] = [t for t in role_yaml("tasks", "main.yml") if t["name"] == "Install the pinned lego release"]
+    names = [t["name"] for t in install["block"]]
+    [archive] = [t["ansible.builtin.get_url"] for t in install["block"] if "ansible.builtin.get_url" in t]
+    assert archive["checksum"] == "sha256:{{ maildivvy_lego_sha256[maildivvy_arch.stdout] }}"
+    assert archive["url"].endswith("/{{ maildivvy_lego_archive }}")
+    # get_url fails on another sha256, so nothing after it runs: it is unpacked and installed there
+    assert names.index("Download the release archive; one with another sha256 is refused") < names.index("Unpack lego only")
+    pins = role_yaml("defaults", "main.yml")["maildivvy_lego_sha256"]
+    assert set(pins) == {"amd64", "arm64"} and len(set(pins.values())) == 2
+    assert all(re.fullmatch(r"[0-9a-f]{64}", pin) for pin in pins.values())
 
 
 # --- the certificate settings in preflight ----------------------------------------------
@@ -773,6 +935,7 @@ ROLE = ROOT / "ansible" / "roles" / "certificate"
 def _jinja():
     import jinja2
     env = jinja2.Environment(undefined=jinja2.StrictUndefined, keep_trailing_newline=True)
+    env.filters["dirname"] = os.path.dirname
     env.filters["to_nice_json"] = lambda v, sort_keys=True, **_: json.dumps(v, indent=4, sort_keys=sort_keys)
     return env
 
@@ -805,40 +968,9 @@ def test_the_rendered_configuration_has_what_the_program_reads_and_no_secret(tmp
     assert rendered["published_cert"] == f"/etc/maildivvy/tls/{NAME}.crt"
     assert rendered["published_key"] == f"/etc/ssl/private/{NAME}.key"
     assert (rendered["cert_owner"], rendered["cert_group"], rendered["key_group"]) == ("root", "root", "ssl-cert")
-    assert rendered["deploy_hook"] == "/usr/local/sbin/maildivvy-cert deploy"
     assert rendered["credentials_dir"] == "/etc/lego/credentials"
     assert rendered["credentials_env"] == "/etc/maildivvy/certificate.env"
     assert (rendered["provided_cert"], rendered["provided_chain"], rendered["provided_key"]) == (None, None, None)
-
-
-def test_an_earlier_certificate_is_carried_over_before_publishing_and_removed_after_every_step():
-    """The old file is copied, never overwriting, before any task that publishes; the steps
-    after 5 still name it until they restart their daemon, so it goes only in the play's
-    untagged closing tasks, which run once every step passed."""
-    import yaml
-    tasks = role_yaml("tasks", "main.yml")
-    names = [t["name"] for t in tasks]
-    carry = tasks[names.index("Carry an earlier version's certificate over to its new path")]
-    copy = carry["ansible.builtin.copy"]
-    assert (copy["src"], copy["dest"], copy["force"]) == ("{{ maildivvy_retired_cert }}",
-                                                          "{{ maildivvy_published_cert }}", False)
-    publishing = [i for i, t in enumerate(tasks) if "maildivvy_cert_program" in json.dumps(t)
-                  and "ansible.builtin.copy" not in t]
-    assert publishing and names.index(carry["name"]) < min(publishing)
-    assert role_values("self-signed")["maildivvy_published_cert"].startswith("/etc/maildivvy/tls/")
-    retired = _jinja().from_string(role_yaml("vars", "main.yml")["maildivvy_retired_cert"]).render(
-        maildivvy_cert_name=NAME)
-    assert retired == f"/etc/ssl/certs/{NAME}.crt"
-
-    (play,) = yaml.safe_load((ROOT / "ansible" / "site.yml").read_text())
-    closing = [t for t in play["post_tasks"] if "maildivvy_retired_cert" in json.dumps(t)]
-    assert [t["name"] for t in closing] == [
-        "No consumer's configuration names the certificate's earlier path",
-        "Remove the earlier certificate and every hash link to it", "Read the CA directory back"]
-    assert not any("tags" in t for t in closing)
-    assert "-delete" in closing[1]["ansible.builtin.command"]["argv"]
-    assert "-delete" not in closing[2]["ansible.builtin.command"]["argv"]
-    assert not any("maildivvy_retired_cert" in json.dumps(t) for t in play["tasks"])
 
 
 def test_the_provided_paths_are_recorded_for_a_later_replacement():
@@ -865,10 +997,13 @@ def test_staging_and_production_never_share_lego_storage():
 
 
 def test_the_renewal_is_a_daily_timer_running_lego_run_through_the_program():
-    service = render("renew.service.j2", maildivvy_cert_program="/usr/local/sbin/maildivvy-cert")
+    service = render("renew.service.j2", **role_values("acme"))
     timer = render("renew.timer.j2")
-    assert "ExecStart=/usr/local/sbin/maildivvy-cert run\n" in service
+    assert "ExecStart=/usr/local/sbin/maildivvy-cert renew\n" in service
     assert "Type=oneshot" in service and "Environment" not in service  # no credential in the unit
+    assert "ReadWritePaths=/etc/lego\n" in service
+    # inside lego's directory, and absent where nothing issues, which the unit runs on too
+    assert "ReadOnlyPaths=-/etc/lego/credentials\n" in service
     assert "OnCalendar=daily" in timer and "Persistent=true" in timer
 
 
@@ -901,7 +1036,7 @@ def test_no_dns_credential_is_kept_on_a_machine_that_does_not_issue():
     assert set(removal["loop"]) >= {"{{ maildivvy_credentials_dir }}", "{{ maildivvy_credentials_env }}"}
 
 
-def test_the_hook_and_ssl_cert_are_in_place_before_the_first_issuance():
+def test_the_program_and_ssl_cert_are_in_place_before_the_first_issuance():
     names = [t.get("name", "") for t in _tasks(role_yaml("tasks", "main.yml"))]
 
     def first(prefix):
@@ -909,24 +1044,25 @@ def test_the_hook_and_ssl_cert_are_in_place_before_the_first_issuance():
 
     issue = first("Issue the certificate")
     assert first("The ssl-cert group exists") < issue
-    assert first("Write the certificate configuration") < issue
-    assert first("Install maildivvy-cert, the deploy hook") < issue
+    # the program before its settings: a run stopped between the two leaves a pair that works,
+    # since a program ignores a setting it no longer has and fails on one it does not find
+    assert first("Install maildivvy-cert") < first("Write the certificate configuration") < issue
 
 
-def test_the_first_issuance_reads_back_the_deploy_hooks_own_lines_not_only_legos_exit_code(tmp_path):
-    # lego prints its deploy hook's output on its own; the step reads it, so an issuance
-    # whose hook published nothing is seen, and the play says what each consumer got
+def test_the_first_issuance_reads_back_the_publications_own_lines_not_only_legos_exit_code(tmp_path):
+    # the step reads them, so an issuance that published nothing is seen, and the play says
+    # what each consumer got
     tasks = [t for t in _tasks(role_yaml("tasks", "main.yml")) if "block" not in t]
     names = [t.get("name", "") for t in tasks]
     issue = next(i for i, n in enumerate(names) if n.startswith("Issue the certificate"))
     assert tasks[issue]["register"] == "maildivvy_issuance"
     report = tasks[issue + 1]
-    assert report["name"].startswith("The deploy hook published the pair")
+    assert report["name"].startswith("The pair was published")
     assert report["when"] == "maildivvy_issuance is not skipped"
     that = " ".join(report["ansible.builtin.assert"]["that"])
     assert "maildivvy_issuance.stdout_lines" in that and "maildivvy_published_cert" in that
     assert report["ansible.builtin.assert"]["quiet"] is False  # its lines are printed
-    # the line the step looks for is the one the hook prints
+    # the line the step looks for is the one the program prints
     values, _ = config(tmp_path)
     issued(values)
     lines = []
@@ -934,25 +1070,54 @@ def test_the_first_issuance_reads_back_the_deploy_hooks_own_lines_not_only_legos
     assert lines[0] == f"published {values['published_cert']} and {values['published_key']}"
 
 
+def test_the_renewals_proof_reads_the_runs_own_lines_once_the_journal_has_them_all():
+    """A run that succeeded once read as one that said nothing. A line journald takes in after
+    a short run has ended carries no invocation id, so no wait would have found it by one."""
+    [block] = [t for t in role_yaml("tasks", "main.yml") if t["name"] == "Prove the renewal"]
+    assert block["when"] == "not maildivvy_mail_stopped | default(false)"   # lego asks the CA before it decides
+    commands = [t["ansible.builtin.command"] for t in block["block"] if "ansible.builtin.command" in t]
+    words = [c.split() if isinstance(c, str) else c["argv"] for c in commands]
+    unit = "{{ maildivvy_cert_renew_unit }}.service"
+    assert [w[:2] for w in words] == [["journalctl", "--no-pager"], ["systemctl", "start"], ["systemctl", "show"],
+                                      ["journalctl", "--sync"], ["journalctl", "--no-pager"]]
+    assert "--show-cursor" in words[0]
+    read = words[-1]
+    assert read[read.index("-u") + 1] == unit
+    assert "maildivvy_renew_cursor.stdout" in read[-1] and read[-1].startswith("--after-cursor=")
+    assert "INVOCATION" not in json.dumps(block)
+    # a run that failed is judged with what it said, not by systemctl's own line
+    assert block["block"][1]["failed_when"] is False
+    judged = block["block"][-1]["ansible.builtin.assert"]
+    assert "'Result=success' in maildivvy_renew_show.stdout_lines" in judged["that"]
+    assert "maildivvy_renew_journal.stdout" in judged["fail_msg"]
+
+
+def test_the_step_publishes_what_lego_holds_by_the_programs_own_judgement_and_after_a_stop_too(tmp_path):
+    import jinja2
+    [task] = [t for t in _tasks(role_yaml("tasks", "main.yml"))
+              if isinstance(t.get("ansible.builtin.command"), dict)
+              and t["ansible.builtin.command"].get("argv") == ["{{ maildivvy_cert_program }}", "deploy"]]
+    assert "when" not in task      # it asks no server: nothing keeps it from running once mail is stopped
+    env = jinja2.Environment()
+    env.tests["match"] = lambda value, pattern: re.match(pattern, value) is not None
+    changed = env.compile_expression(task["changed_when"])
+    values, _ = config(tmp_path)
+    issued(values)
+    for expected in (True, False):      # published, then in use
+        lines = []
+        assert cert.deploy(values, Systemctl(enabled={"dovecot"}), out=lines.append) == 0
+        assert changed(maildivvy_cert_deploy={"stdout_lines": lines}) is expected, lines
+
+
 @pytest.mark.parametrize("role", ["postfix", "interface"])
 def test_a_consumers_role_puts_no_account_in_ssl_cert_and_runs_no_deploy_hook(role):
     # smtpd and nginx's master read the key as root, so neither account joins `ssl-cert`
-    # and no role re-runs the hook for a reload a membership would have needed. Each
-    # takes an earlier version's membership away instead, only when it is there.
+    # and no role re-runs the hook for a reload a membership would have needed.
     import yaml
     tasks = yaml.safe_load((ROOT / "ansible" / "roles" / role / "tasks" / "main.yml").read_text())
     assert not [t for t in tasks if "ansible.builtin.user" in t]
     assert not [t for t in tasks if t.get("ansible.builtin.command", {}).get("argv", [None])[1:] == ["deploy"]]
-    [read] = [t for t in tasks if t.get("ansible.builtin.command", {}).get("argv") == ["getent", "group", "ssl-cert"]]
-    [leave] = [t for t in tasks if t.get("ansible.builtin.command", {}).get("argv", [None])[0] == "gpasswd"]
-    argv = leave["ansible.builtin.command"]["argv"]
-    assert argv[:2] == ["gpasswd", "-d"] and argv[3] == "ssl-cert"
-    assert read["register"] in leave["when"] and tasks.index(read) < tasks.index(leave)
-    # the daemon is restarted while a running process still holds the group, never on
-    # this run's own change alone
-    [held] = [t for t in tasks if t.get("ansible.builtin.command", {}).get("argv", [None])[0] == "ps"]
-    [restart] = [t for t in tasks if f"'ssl-cert' in {held['register']}.stdout" in str(t.get("when", ""))]
-    assert " is changed" not in restart["when"] and tasks.index(leave) < tasks.index(held) < tasks.index(restart)
+    assert not [t for t in tasks if "gpasswd" in str(t) or "usermod" in str(t)]
 
 
 def _strings(node):

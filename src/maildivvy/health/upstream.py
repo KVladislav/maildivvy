@@ -10,25 +10,27 @@ few hours.
 last answer is kept in `/var/lib/maildivvy/health/upstream.json` with the moment it was
 read, and asked again once it is older than `upstream_refresh_hours`. An answer that
 cannot be read is UNKNOWN, never "nothing newer", and a kept answer is used only
-while it is fresh.
+while it is fresh. One that could not be read is kept too, for an hour: a registry that
+refuses for being asked too often goes on refusing while every run asks it again.
 
 The same file keeps the moment a newer ClamAV was first seen, since the design bounds how long
 upstream may have been newer, not whether it is.
 """
 
 import datetime
+import http.client
 import json
-import os
 import re
-import urllib.error
 import urllib.request
 from pathlib import Path
 
 from maildivvy.health.probe import Unreadable
 from maildivvy.lib import scan
+from maildivvy.lib.files import replace_whole
 
 REGISTRY = "https://hub.docker.com/v2/repositories/{repository}/tags?page_size=100&name={line}."
 RELEASE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+UNREAD_HOURS = 1   # how long an upstream that could not be read is left alone
 
 
 def load(path):
@@ -42,14 +44,7 @@ def load(path):
 
 
 def save(path, record):
-    path = Path(path)
-    temporary = path.with_name(f".{path.name}.partial")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-    with os.fdopen(fd, "w") as handle:
-        os.fchmod(handle.fileno(), 0o644)
-        json.dump(record, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-    os.replace(temporary, path)
+    replace_whole(path, json.dumps(record, indent=2, sort_keys=True) + "\n")
 
 
 def fresh(entry, now, hours):
@@ -61,18 +56,30 @@ def fresh(entry, now, hours):
 
 
 def cached(path, key, now, hours, ask):
-    """`ask()`'s answer, or the kept one while it is fresh. `ask` raises Unreadable."""
+    """`ask()`'s answer, or the kept one while it is fresh. `ask` raises Unreadable, and so
+    does this while the last one is not an hour old."""
     record = load(path)
     entry = record.get(key)
-    if isinstance(entry, dict) and fresh(entry, now, hours) and "answer" in entry:
-        return entry["answer"], record
-    answer = ask()
-    record[key] = {"read_at": now.isoformat(), "answer": answer}
+    if isinstance(entry, dict):
+        if "answer" in entry and fresh(entry, now, hours):
+            return entry["answer"], record
+        if "error" in entry and fresh(entry, now, min(hours, UNREAD_HOURS)):
+            raise Unreadable(f"{entry['error']} (asked at {entry['read_at'][:16]}, and again an hour later)")
+    try:
+        answer = ask()
+    except Unreadable as unread:
+        keep(path, record, key, {"read_at": now.isoformat(), "error": str(unread)})
+        raise
+    keep(path, record, key, {"read_at": now.isoformat(), "answer": answer})
+    return answer, record
+
+
+def keep(path, record, key, entry):
+    record[key] = entry
     try:
         save(path, record)
     except OSError:
         pass   # a cache that cannot be written only means asking again next run
-    return answer, record
 
 
 def clamav_release():
@@ -102,7 +109,7 @@ def rspamd_tags(repository, tag, timeout=20):
     try:
         with urllib.request.urlopen(url, timeout=timeout) as answer:
             data = json.load(answer)
-    except (OSError, urllib.error.URLError, ValueError) as err:
+    except (OSError, http.client.HTTPException, ValueError) as err:
         raise Unreadable(f"the registry {url.split('/v2/')[0]} could not be read: {err}") from None
     try:
         return [result["name"] for result in data["results"]]

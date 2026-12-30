@@ -7,11 +7,11 @@ password and the DNS credentials are asked for on each run, or read from standar
 input, and handed to the run in a root-only file that is gone when it ends.
 """
 
-import os
 import stat
 from pathlib import Path
 
 from maildivvy.installer import Refusal
+from maildivvy.lib.files import replace_whole
 
 PATH = Path("/etc/maildivvy/install.yml")
 # the settings step 1 checks, and nothing else: a misspelled one is refused rather than
@@ -52,6 +52,7 @@ TEST_CERTIFICATE = "maildivvy_insecure_test_certificate"
 TEST_CERTIFICATE_OPTION = "--insecure-test-certificate"
 INSTALLER_RUN = "maildivvy_installer_run"
 COLLECTION_PAUSED = "maildivvy_collection_paused"
+MAIL_STOPPED = "maildivvy_mail_stopped"
 RUN_ENVIRONMENT = "maildivvy_run_environment"
 # the certificate role's defaults (certificate/defaults/main.yml), and the modes that issue
 # through ACME, as step 1 (ACME_MODES) and the certificate program read them
@@ -120,14 +121,9 @@ def save(path, values):
 
     path = Path(path)
     path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    partial = path.with_name(f".{path.name}.partial")
-    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write("# Maildivvy's installation settings, read by maildivvy-install on each run.\n"
-                "# No secret belongs here: the installer asks for them.\n")
-        yaml.safe_dump(values, f, default_flow_style=False, sort_keys=False)
-    os.chmod(partial, 0o600)
-    os.replace(partial, path)
+    replace_whole(path, "# Maildivvy's installation settings, read by maildivvy-install on each run.\n"
+                        "# No secret belongs here: the installer asks for them.\n"
+                  + yaml.safe_dump(values, default_flow_style=False, sort_keys=False), mode=0o600)
 
 
 def parse_secrets(text):

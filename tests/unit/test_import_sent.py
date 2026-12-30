@@ -11,6 +11,7 @@ import os
 import pytest
 
 import eml_corpus
+from bulk_world import Lossy
 from maildivvy.fanout import ledger
 from maildivvy.importer import run, sent, source
 from maildivvy.lib import doveadm, store
@@ -36,7 +37,7 @@ class World:
         monkeypatch.setattr(doveadm, "subscribed_folder", self.subscribed_folder)
         monkeypatch.setattr(run, "Reserve", lambda root: Room())
         self.paths = run.Paths(store_root=self.root, backup_paused=tmp_path / "p.json",
-                               upgrade_paused=tmp_path / "u.json")
+                               upgrade_paused=tmp_path / "u.json", writers=tmp_path)
         self.source = tmp_path / "staging" / "sent"
         self.source.mkdir(parents=True)
         self.home = store.home("alpha", "ivan.p", self.root)
@@ -59,6 +60,13 @@ class World:
     def own_files(self):
         """`{name: path}` of every name in the `cur/` of the person's `Sent/<YYYY>` folders."""
         return {path.name: path for path in self.home.glob("Maildir/.Sent.[0-9][0-9][0-9][0-9]/cur/*")}
+
+    def recorded(self, message_id, mailbox):
+        """A message its sender's client appended, as the Sent hook records it."""
+        row = self.database.value("INSERT INTO message (domain_id, message_id_header, state) VALUES "
+                                  "(%s, %s, 'sent') RETURNING id", (self.domain, message_id))
+        self.database.sql("INSERT INTO delivery (message_id, mailbox_id, state) VALUES "
+                          "(%s, %s, 'linked')", (row, mailbox))
 
     def main(self, *more, login="ivan.p", name="result.tsv"):
         out = self.tmp / name
@@ -114,10 +122,10 @@ def test_a_sent_message_is_named_in_the_persons_sent_and_the_archives_with_its_r
         assert os.stat(world.own_files()[name]).st_ino == twin.stat().st_ino   # one file
         assert twin.stat().st_nlink == 2
     got = world.database.sql(
-        "SELECT m.archive_uid, m.state, m.is_spam, m.sender, m.imported_at IS NOT NULL, "
+        "SELECT m.archive_base, m.state, m.is_spam, m.sender, m.imported_at IS NOT NULL, "
         "extract(epoch FROM m.received_at)::bigint, d.mailbox_id, d.state FROM message m "
         "JOIN delivery d ON d.message_id = m.id ORDER BY m.id")
-    assert [row[:5] for row in got] == [(None, "delivered", False, f"sender{n}@example.net", True)
+    assert [row[:5] for row in got] == [(None, "sent", False, f"sender{n}@example.net", True)
                                         for n in (2, 1)]
     assert [row[5] for row in got] == [made[0].received, made[1].received]
     assert {row[6:] for row in got} == {(world.mailbox, "linked")}
@@ -127,12 +135,11 @@ def test_a_second_run_and_a_message_the_hook_recorded_live_add_nothing(world, mo
     monkeypatch.setattr(run, "same_filesystem", lambda *a: False)    # copied: the source stays
     made = eml_corpus.corpus(world.source, n=3, refusals=False)
     live = [m for m in made if m.path.name == "0003.eml"][0]
-    # the hook recorded this one when it was sent: a row with no archive number
-    world.database.sql("INSERT INTO message (domain_id, message_id_header) VALUES (%s, %s)",
-                       (world.domain, live.message_id))
-    # the feed's copy of another, WITH an archive number, stops nothing (the hook's rule)
-    world.database.sql("INSERT INTO message (domain_id, message_id_header, archive_uid) "
-                       "VALUES (%s, '<corpus-1@example.org>', 5)", (world.domain,))
+    # the hook recorded this one when it was sent
+    world.recorded(live.message_id, world.mailbox)
+    # the feed's copy of another, an incoming row, stops nothing (the hook's rule)
+    world.database.sql("INSERT INTO message (domain_id, message_id_header) "
+                       "VALUES (%s, '<corpus-1@example.org>')", (world.domain,))
     code, first = world.main(name="first.tsv")
     found = statuses(first)
     assert code == run.EX_OK
@@ -146,6 +153,25 @@ def test_a_second_run_and_a_message_the_hook_recorded_live_add_nothing(world, mo
     assert world.database.value("SELECT count(*) FROM message") == rows
     assert {status for status, _ in statuses(second).values()} == {source.IMPORTED,
                                                                    source.DUPLICATE}
+
+
+def test_what_another_person_sent_does_not_keep_a_message_out_of_this_ones_sent(
+        world, monkeypatch):
+    """As the hook judges it: olga's row is olga's copy. A name a stopped run left is given its
+    rows by the same rule."""
+    made = eml_corpus.corpus(world.source, n=2, refusals=False)
+    olga = world.database.value("INSERT INTO mailbox (account_id, domain_id) SELECT id, %s FROM "
+                                "account WHERE login = 'olga' RETURNING id", (world.domain,))
+    for message in made[:2]:
+        world.recorded(message.message_id, olga)
+    killed_after(world, monkeypatch, files=1)
+    code, lines = world.main()
+    assert code == run.EX_OK and len(world.own_files()) == 2
+    assert world.database.value("SELECT count(*) FROM delivery WHERE mailbox_id = %s",
+                                (world.mailbox,)) == 2
+    assert world.main(name="again.tsv")[0] == run.EX_OK   # and once
+    assert world.database.value("SELECT count(*) FROM delivery WHERE mailbox_id = %s",
+                                (world.mailbox,)) == 2
 
 
 def test_a_person_with_no_mailbox_in_the_domain_is_refused(world):
@@ -210,7 +236,8 @@ def test_a_database_gone_under_a_sent_messages_rows_stops_the_run_and_takes_its_
              run.EX_STOPPED, "# stopped the database went away (OperationalError: server closed "
                              "the connection unexpectedly): run the import again"),
             (Refused("column m.nothing does not exist"), run.EX_FAULT,
-             "# stopped a fault: Refused: column m.nothing does not exist")):
+             f"# stopped a fault at {first.relative_to(world.source)}: Refused: refused by the "
+             "database (SQLSTATE 42703)")):
         def record(self, record, own, failure=failure):
             raise failure
 
@@ -226,6 +253,86 @@ def test_a_database_gone_under_a_sent_messages_rows_stops_the_run_and_takes_its_
     # the control: with the database back the same source goes in
     assert world.main()[0] == run.EX_OK
     assert len(world.own_files()) == 1 and len(os.listdir(world.archived / "cur")) == 1
+
+
+class Interrupted(BaseException):
+    """What a signal's handler raises as `commit()` returns."""
+
+
+def in_the_rows_commit(world, monkeypatch, landed, error):
+    """The first COMMIT of a message's rows raises `error` with its connection gone;
+    `landed` says whether the database had committed it by then."""
+    conns, original, connect = [], sent.Sent.record, run.db.connect
+
+    def lossy(*args, **kwargs):
+        conns.append(Lossy(connect(*args, **kwargs), None, landed, error))
+        return conns[-1]
+
+    def record(self, record, own):
+        if conns[-1].at is None:
+            conns[-1].at = conns[-1].commits + 1
+        return original(self, record, own)
+
+    monkeypatch.setattr(run.db, "connect", lossy)
+    monkeypatch.setattr(sent.Sent, "record", record)
+
+
+@pytest.mark.parametrize("mode", ["renamed", "copied"])
+@pytest.mark.parametrize("landed", [True, False])
+@pytest.mark.parametrize("failure", ["lost", "interrupted"])
+def test_a_commit_in_doubt_keeps_the_names_and_the_next_run_gives_them_their_rows(
+        world, monkeypatch, mode, landed, failure):
+    """The rows may be there: names taken back would leave them naming no file, and the
+    next run would call the file a duplicate of a message nobody has."""
+    if mode == "copied":
+        monkeypatch.setattr(run, "same_filesystem", lambda *a: False)
+    first = eml_corpus.corpus(world.source, n=1, refusals=False)[0]
+    data = first.path.read_bytes()
+    error = world.database.psycopg2.OperationalError if failure == "lost" else Interrupted
+    with monkeypatch.context() as patched:
+        in_the_rows_commit(world, patched, landed, error)
+        if failure == "lost":
+            code, lines = world.main(name="lost.tsv")
+            assert code == run.EX_STOPPED and "the database went away" in lines[-1]
+        else:
+            with pytest.raises(Interrupted):
+                world.main(name="lost.tsv")
+    assert world.database.value("SELECT count(*) FROM message") == int(landed)
+    # named in both places all the same; a file that was copied is still where it came from
+    names = world.own_files()
+    assert [path.read_bytes() for path in names.values()] == [data]
+    assert len(os.listdir(world.archived / "cur")) == 1
+    assert first.path.exists() == (mode == "copied")
+    # the next run leaves the one message in both places, with its rows once
+    code, lines = world.main()
+    assert code == run.EX_OK and world.own_files() == names
+    assert len(os.listdir(world.archived / "cur")) == 1
+    assert world.database.sql(
+        "SELECT m.message_id_header, m.state, d.mailbox_id FROM message m "
+        "JOIN delivery d ON d.message_id = m.id") == [(first.message_id, "sent", world.mailbox)]
+    if mode == "copied":
+        assert statuses(lines)["box1/0001.eml"] == (
+            source.IMPORTED, "in the store already: an earlier run took it")
+
+
+@pytest.mark.parametrize("sqlstate, code", [("23514", run.EX_OK), ("42501", run.EX_FAULT)])
+def test_a_commit_the_database_itself_refused_takes_the_names_back(world, sqlstate, code):
+    """Refused at the COMMIT, as a deferred constraint does: the rows are known not to be
+    there, so the file goes back as it does for a row refused before it."""
+    first = eml_corpus.corpus(world.source, n=1, refusals=False)[0]
+    data = first.path.read_bytes()
+    world.database.sql("CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS "
+                       f"$$ BEGIN RAISE EXCEPTION 'no' USING ERRCODE = '{sqlstate}'; END $$")
+    world.database.sql("CREATE CONSTRAINT TRIGGER refuse AFTER INSERT ON message DEFERRABLE "
+                       "INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse()")
+    got, lines = world.main()
+    assert got == code
+    if code == run.EX_OK:
+        assert statuses(lines)["box1/0001.eml"] == (
+            source.REFUSED, f"the ledger refused its row: {sqlstate}")
+    assert world.own_files() == {} and os.listdir(world.archived / "cur") == []
+    assert first.path.read_bytes() == data and first.path.stat().st_nlink == 1
+    assert world.database.value("SELECT count(*) FROM message") == 0
 
 
 def test_the_folders_are_made_as_the_hook_makes_them(monkeypatch, tmp_path):
@@ -269,6 +376,76 @@ def test_a_run_killed_between_the_names_and_the_rows_is_finished_by_the_next(wor
     assert len(rows) == 2 and len(world.own_files()) == 2
     assert len(os.listdir(world.archived / "cur")) == 2
     assert totals_of(lines)["held before"] == "1"
+
+
+def killed_after(world, monkeypatch, files, name="killed.tsv"):
+    """A run killed between the names and the rows of its `files`-th new message."""
+    original, taken = sent.Sent.record, []
+
+    def record(self, record, own):
+        taken.append(record)
+        if len(taken) == files:
+            raise Killed()
+        return original(self, record, own)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(sent.Sent, "take_back", lambda *a: None)
+        patched.setattr(sent.Sent, "record", record)
+        with pytest.raises(Killed):
+            world.main(name=name)
+
+
+def test_dovecot_refusing_the_folders_of_a_name_left_without_rows_stops_the_run_to_be_run_again(
+        world, monkeypatch):
+    """The names a stopped run left are finished before the first file. A stop there ended
+    the run as a fault of ours, exit 1, with an empty result."""
+    eml_corpus.corpus(world.source, n=2, refusals=False)
+    killed_after(world, monkeypatch, files=1)
+
+    def refused(login, folder):
+        raise doveadm.DoveadmError("the mailbox could not be opened")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(doveadm, "create_folder", refused)
+        code, lines = world.main(name="refused.tsv")
+    assert code == run.EX_STOPPED
+    assert "# total 0" in lines and lines[-1].startswith("# stopped Dovecot did not make the Sent")
+    assert "held before" not in totals_of(lines)   # it was not known yet
+    assert world.main()[0] == run.EX_OK
+    assert world.database.value("SELECT count(*) FROM delivery") == 2
+
+
+def test_a_pause_stops_the_run_before_it_finishes_what_an_earlier_one_left(world, monkeypatch):
+    eml_corpus.corpus(world.source, n=2, refusals=False)
+    killed_after(world, monkeypatch, files=1)
+    asked = len(world.made)
+    world.paths.backup_paused.write_text("{}")
+    code, lines = world.main(name="paused.tsv")
+    assert code == run.EX_STOPPED and "# total 0" in lines
+    assert world.database.value("SELECT count(*) FROM message") == 0 and len(world.made) == asked
+
+
+def test_a_run_reads_only_the_names_that_may_have_no_row(world, monkeypatch):
+    """Up to 1 MiB of every message imported before was read on each run, to find the few
+    a stopped run had left."""
+    eml_corpus.corpus(world.source, n=12, refusals=False)
+    killed_after(world, monkeypatch, files=8)
+    left = [path for path in world.own_files().values()]
+    rows = world.database.value("SELECT count(*) FROM message")
+    assert len(left) == rows + 1 == 8
+    opened = []
+
+    def recorder(path, *mode):
+        opened.append(path)
+        return open(path, *mode)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(sent, "open", recorder, raising=False)
+        patched.setattr(run.source, "records", lambda *a: [])   # nothing new: what is held alone
+        assert world.main(name="again.tsv")[0] == run.EX_OK
+    assert world.database.value("SELECT count(*) FROM delivery") == 8
+    received = {store.imported(store.name_parts(path)[0]) for path in opened}
+    assert len(received) == 1 and len(set(opened)) < 8
 
 
 def totals_of(lines):

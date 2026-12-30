@@ -20,7 +20,6 @@ together or not at all.
 """
 
 import functools
-import hmac
 import logging
 import re
 import sys
@@ -32,7 +31,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.routing import IntegerConverter, RequestRedirect
 
 from maildivvy.admin import auth, journal, throttle, validate
-from maildivvy.admin.screens import common
+from maildivvy.admin.screens import common, snapshots
 from maildivvy.admin.style import STYLESHEET
 from maildivvy.lib import db
 from maildivvy.lib.config import ETC, ConfigError
@@ -43,8 +42,7 @@ PUBLIC = frozenset({"sign_in"})
 # ⚠️ THE SIDEBAR IS THE WHOLE OF THE NAVIGATION, AND IT IS DECLARED ONCE.
 # `(endpoint, title, which count, separator after it)`. The title of a link is the title
 # of the screen it opens, and the link is built from the ROUTE'S NAME, never a path, so a
-# route that moves takes its links with it. A section whose route does not exist yet is
-# rendered as its title and no link - nothing here can produce a dead one.
+# route that moves takes its links with it.
 SECTIONS = (
     ("overview", "Overview", None, True),
     ("external", "External mailboxes", "external", False),
@@ -76,6 +74,9 @@ BARE_PATH = re.compile(r"^/(?!/)[^\\\s?#]*$")
 class BoundedIntegerConverter(IntegerConverter):
     """`<int:id>` that refuses a value past a bigint, so the route 404s rather than the
     query overflowing to a 500."""
+
+    # ⛔ a bigint's digits, no more: `int()` itself raises past 4300 of them
+    regex = r"\d{1,19}"
 
     def __init__(self, map_, *args, **kwargs):
         kwargs.setdefault("max", common.BIGINT_MAX)
@@ -127,9 +128,7 @@ SHELL = """{% from "common.SHAPES" import csrf, flash %}<!doctype html>
 <header class="topbar">
   <a class="brand" href="{{ url_for('overview') }}">Maildivvy</a>
   <div class="session">
-    {%- if shell.health %}
-    <a class="health badge {{ shell.health.voice }}" href="{{ shell.health.url }}">Health: {{ shell.health.words }}{% if shell.health.detail %} &middot; {{ shell.health.detail }}{% endif %}</a>
-    {%- endif %}
+    <a class="health badge {{ shell.health.voice }}" href="{{ shell.health.url }}">Health: {{ shell.health.words }}{% if shell.health.detail %}<span> &middot; {{ shell.health.detail }}</span>{% endif %}</a>
     <span>Signed in as {{ identity.login }}</span>
     <form method="post" action="{{ url_for('sign_out') }}">{{ csrf() }}<button class="btn btn-sm" type="submit">Sign out {{ identity.login }}</button></form>
   </div>
@@ -138,10 +137,8 @@ SHELL = """{% from "common.SHAPES" import csrf, flash %}<!doctype html>
 <ul>
 {%- for item in shell.nav or () %}
   <li>
-    {%- set count %}{% if item.count is not none %} <span class="n">{{ item.count }}</span>{% endif %}{% endset %}
-    {%- if item.url %}<a href="{{ item.url }}"{% if item.current %} aria-current="page"{% endif %}>{{ item.title }}{{ count }}</a>
-    {%- else %}<span>{{ item.title }}{{ count }}</span>{% endif -%}
-  </li>
+    {%- set count %}{% if item.count is not none %} <span class="n">{{ item.count }}</span>{% endif %}{% endset -%}
+    <a href="{{ item.url }}"{% if item.current %} aria-current="page"{% endif %}>{{ item.title }}{{ count }}</a></li>
   {%- if item.separator %}<li class="sep"></li>{% endif %}
 {%- endfor %}
 </ul>
@@ -214,25 +211,14 @@ def secret():
     return current_app.config["MAILDIVVY_SECRET"]
 
 
-def sign_in_throttle():
-    """The one sign-in throttle for this process."""
-    store = current_app.config.get("MAILDIVVY_THROTTLE")
-    if store is None:
-        store = throttle.Throttle()
-        current_app.config["MAILDIVVY_THROTTLE"] = store
-    return store
-
-
 # --- pages ---------------------------------------------------------------------------------
 
 def header_health():
-    """The header's health status, or None where no Health screen is served.
+    """The header's health status.
 
     It is the Health screen's own reading of the report, read once per request, so the
     header and the screen cannot say two things; it costs one read of a small file.
     """
-    if "health" not in current_app.view_functions:
-        return None
     # imported here, not at the top: the screen module imports this one for the shell
     from maildivvy.admin.screens import health
 
@@ -330,8 +316,7 @@ def section_of(path):
     None."""
     first = path.strip("/").split("/", 1)[0]
     for endpoint, *_ in SECTIONS:
-        if (first and endpoint in current_app.view_functions
-                and url_for(endpoint).strip("/").split("/", 1)[0] == first):
+        if first and url_for(endpoint).strip("/").split("/", 1)[0] == first:
             return endpoint
     return None
 
@@ -397,11 +382,6 @@ def form_token():
     return auth.csrf_token(secret(), token) if token else None
 
 
-def csrf_token():
-    """The `csrf()` macro's token: the session's, or None on a page with no session."""
-    return form_token()
-
-
 def expected_origin():
     # the browser always reaches the interface over TLS by the proxy's name; the proxy
     # forwards the Host as the browser sent it, port included (a tunnel, NAT), so the
@@ -439,15 +419,22 @@ def forbidden(message):
     return refusal_response(message, 403)
 
 
-def nul_refusal():
-    """A 400 when any field carries a NUL, else None.
+def unreadable_refusal():
+    """A 400 when any field carries a NUL, or the query is not UTF-8; else None.
 
     psycopg2 refuses a string containing NUL, so a NUL in a text field became a 500 the
-    moment the value reached a query. It is refused up front, as a bad request.
+    moment the value reached a query, and the query's raw bytes did the moment anything
+    read it. Both are refused up front, as a bad request.
     """
-    for value in request.values.values():
-        if isinstance(value, str) and "\x00" in value:
-            return refusal_response("A field held a character that is not allowed.", 400)
+    # ⚠️ each of the two apart, and every value of a name: `request.values` shows the first
+    # alone, and a query's hides the form's
+    try:
+        refused = any("\x00" in value for given in (request.args, request.form)
+                      for _, values in given.lists() for value in values)
+    except UnicodeDecodeError:       # the query's: a form that is not UTF-8 is read as empty
+        refused = True
+    if refused:
+        return refusal_response("A field held a character that is not allowed.", 400)
     return None
 
 
@@ -474,7 +461,7 @@ def csrf_refusal():
         return None
     token = form_token()
     submitted = request.form.get(CSRF_FIELD, "")
-    if not token or not hmac.compare_digest(token, submitted):
+    if not token or not auth.same(token, submitted):
         return forbidden("This form was not the one the interface issued, or the session "
                          "has ended. Reload the page and try again. Nothing was changed.")
     return None
@@ -491,14 +478,14 @@ def counts(conn):
 
 
 def navigation(conn, current=None, counted=True):
-    """The sidebar: every section in order, its count, and a link where a route serves it.
+    """The sidebar: every section in order, its link and its count.
     Not `counted`, it has no counts: the busy page asks the database nothing more."""
     numbers = counts(conn) if counted else {}
     items = []
     for endpoint, title, count, separator in SECTIONS:
         items.append({
             "title": title,
-            "url": url_for(endpoint) if endpoint in current_app.view_functions else None,
+            "url": url_for(endpoint),
             "count": numbers.get(count) if count else None,
             "current": endpoint == current,
             "separator": separator,
@@ -539,19 +526,34 @@ def render(title, template, section=None, status=200, done=TOP, **values):
                       if done is TOP else done))
 
 
+def end_the_cookies_session():
+    """End the session behind the cookie this request carries, if it carries one of ours.
+
+    ⛔ A cookie taken away or replaced is a session ended: its row left alive,
+    a copy of the cookie would open the interface until it expired, and the sign-out of the
+    session that took its place would not end it. Committed apart, since the answer may be
+    a refusal, which commits nothing.
+    """
+    token = session_token()
+    if token is not None:
+        conn = connection()
+        auth.end_session(conn, token)
+        conn.commit()
+
+
 def login_page(message, next_path=None, status=200):
-    """The login page, deleting the cookie the request carried: what a session that is
-    over gets.
+    """The login page, ending the session and deleting the cookie the request carried.
 
     ⚠️ Only a cookie that came with the request is deleted. `SameSite=Strict` withholds
     it on a link from another site, and deleting it there would sign every other tab of
     the browser out.
     """
     # a refused or throttled sign-in is a refusal; "please sign in" is information
-    tone = "bad" if message in (auth.REFUSAL, auth.THROTTLED) else "info"
+    tone = "bad" if message in (auth.REFUSAL, auth.CROWDED, auth.THROTTLED) else "info"
     g.render = {"message": message, "next_path": next_path, "tone": tone}
     response = page("Sign in", "app.LOGIN", status=status)
     if auth.COOKIE in request.cookies:
+        end_the_cookies_session()
         clear_cookie(response)
     return response
 
@@ -570,15 +572,16 @@ def clear_cookie(response):
 # --- the return path --------------------------------------------
 
 def safe_path(value):
-    """`value` when it is a bare path this application serves by GET, else None."""
+    """`value` when it is a bare path of a guarded page this application serves by GET, else
+    None. The sign-in page is no way back: it ends the session behind the cookie it is shown."""
     if not isinstance(value, str) or not BARE_PATH.match(value) or len(value) > 512:
         return None
     adapter = current_app.url_map.bind("maildivvy.invalid")
     try:
-        adapter.match(value, method="GET")
+        endpoint, _ = adapter.match(value, method="GET")
     except (HTTPException, RequestRedirect):
         return None
-    return value
+    return None if endpoint in PUBLIC else value
 
 
 def return_path():
@@ -628,6 +631,8 @@ def guard_every_endpoint(app):
 # --- the routes ------------------------------------------------------------------------------
 
 def register(app):
+    """Everything the interface serves, onto `app`: its own routes and hooks, every screen's
+    routes, and the guard in front of them all."""
     # ⛔ Every `<int:...>` route rejects a value past a bigint before the query
     # sees it. Set before any rule is added, since a converter is bound when a rule is.
     app.url_map.converters["int"] = BoundedIntegerConverter
@@ -640,15 +645,13 @@ def register(app):
     # `.html` (or one made from a string), and these names do not: without this, every
     # value a person typed would reach the page as markup.
     app.jinja_env.autoescape = True
-    # A screen links to a section another task has not built yet by NAME: the template
-    # asks whether the route exists rather than writing a path that may never be served.
-    app.jinja_env.globals["has_route"] = lambda name: name in current_app.view_functions
     # the session's forgery token, which the `csrf()` macro writes into every POST form
-    app.jinja_env.globals["csrf_token"] = csrf_token
+    app.jinja_env.globals["csrf_token"] = form_token
     # a field's attributes from its keywords (`common.SHAPES`)
     app.jinja_env.filters["attributes"] = common.attributes
     # every printed moment, one way: UTC, date and time, the zone said
     app.jinja_env.filters["moment"] = common.moment
+    app.jinja_env.filters["as_text"] = common.as_text   # what a form was shown
     # ⛔ ONE PLACE LOGS A DATABASE ERROR, BY ITS CODE: Flask logs every error a
     # view or a hook let through on the application's logger
     if not any(isinstance(kept, DatabaseErrorsByCode) for kept in app.logger.filters):
@@ -691,17 +694,21 @@ def register(app):
         # gets no more guesses than the limit; a right password clears the count
         # an administrator's login is never turned away by the address's cap of logins,
         # only by its own failures: the database is asked only once that cap is full
-        if not sign_in_throttle().attempt(
-                address, login,
-                exists=lambda name: auth.is_administrators_login(connection(), name)):
+        sign_ins = current_app.config["MAILDIVVY_THROTTLE"]
+        verdict = sign_ins.attempt(
+            address, login, lambda name: auth.is_administrators_login(connection(), name))
+        if verdict.away:
             return login_page(auth.THROTTLED, next_path=next_path, status=429)
         conn = connection()
         identity = auth.authenticate(conn, request.form.get("login"),
                                      request.form.get("password") or "")
-        if identity is None:
+        # ⛔ a password that is not heard is read all the same: the time it takes says no more
+        # than the words do
+        if identity is None or not verdict.heard:
             conn.rollback()          # a refused sign-in writes nothing
-            return login_page(auth.REFUSAL, next_path=next_path)
-        sign_in_throttle().record_success(address, login)
+            return login_page(auth.CROWDED if verdict.crowded else auth.REFUSAL,
+                              next_path=next_path)
+        sign_ins.record_success(address, login)
         if identity.break_glass:
             # ⛔ written before the cookie, on this connection: an audit log that cannot
             # be written is an error, not a quieter success. Answering
@@ -710,6 +717,7 @@ def register(app):
                            target=identity.login, break_glass=True)
         token = auth.open_session(conn, identity)
         conn.commit()
+        end_the_cookies_session()    # a tab opened before another one signed in
         auth.expire_sessions(conn)   # every session past its bounds goes with this one's start
         conn.commit()
         response = redirect(next_path or url_for("overview"), code=303)
@@ -727,10 +735,10 @@ def register(app):
 
     @app.before_request
     def guard_request():
-        # ⛔ before any view runs: no field may carry a NUL, and an unsafe
-        # request must be same-origin. The per-session CSRF token is checked
-        # inside the guard, once the session is confirmed.
-        return nul_refusal() or origin_refusal()
+        # ⛔ before any view runs: no field may carry a NUL, the query is UTF-8,
+        # and an unsafe request must be same-origin. The per-session CSRF token
+        # is checked inside the guard, once the session is confirmed.
+        return unreadable_refusal() or origin_refusal()
 
     @app.after_request
     def security_headers(response):
@@ -753,28 +761,38 @@ def register(app):
     @app.after_request
     def commit_or_undo(response):
         conn = g.get("conn")
-        if conn is not None:
-            conn.commit() if response.status_code < 400 else conn.rollback()
+        if conn is not None and response.status_code < 400:
+            conn.commit()
+        elif conn is not None and not conn.closed:   # one PostgreSQL ended has nothing to undo
+            conn.rollback()
         return response
 
     @app.teardown_request
     def close(exception=None):
         conn = g.pop("conn", None)
         if conn is not None:
-            conn.rollback()
-            conn.close()
+            conn.close()             # which undoes what was not committed
+
+    for screen in screens():
+        screen.register(app)
+    guard_every_endpoint(app)
+
+
+def screens():
+    """Every screen's module, each with its `register`."""
+    # imported here, not at the top: a screen module imports this one for the shell
+    from maildivvy.admin.screens import (accounts, domains, events, external, fetch, health,
+                                         mailboxes, maintenance, moderation, overview)
+
+    return (overview, domains, external, fetch, accounts, mailboxes, moderation, maintenance,
+            events, health)
 
 
 def templates():
     """Every template the interface renders, by `<module>.<NAME>`: each module's
     upper-case string constants that hold a Jinja tag."""
-    # imported here, not at the top: a screen module imports this one for the shell
-    from maildivvy.admin.screens import (accounts, domains, events, external, fetch, health,
-                                         mailboxes, maintenance, moderation, overview)
-
     found = {}
-    for module in (sys.modules[__name__], common, overview, domains, external, fetch,
-                   accounts, mailboxes, moderation, maintenance, events, health):
+    for module in (sys.modules[__name__], common, snapshots, *screens()):
         short = module.__name__.rsplit(".", 1)[1]
         for name, value in vars(module).items():
             if name.isupper() and isinstance(value, str) and ("{%" in value or "{{" in value):
@@ -790,14 +808,6 @@ def create_app(etc=ETC, consumer=auth.CONSUMER):
     app = Flask(__name__, static_folder=None)      # no static route: it serves no files
     app.config.update(MAILDIVVY_ETC=etc, MAILDIVVY_CONSUMER=consumer,
                       MAILDIVVY_SECRET=auth.read_secret(auth.secret_path(etc)),
-                      MAILDIVVY_THROTTLE=throttle.Throttle())
+                      MAILDIVVY_THROTTLE=throttle.SignIns())
     register(app)
-    # imported here, not at the top: a screen module imports this one for the shell
-    from maildivvy.admin.screens import (accounts, domains, events, external, fetch, health,
-                                         mailboxes, maintenance, moderation, overview)
-
-    for screens in (overview, domains, external, fetch, accounts, mailboxes, moderation,
-                    maintenance, events, health):
-        screens.register(app)
-    guard_every_endpoint(app)
     return app

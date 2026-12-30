@@ -1,7 +1,7 @@
 # Managed by Ansible (roles/backup). Install step 16.
 # The backup: the database and the fetch state in one run, with collection and fan-out
-# paused around it. Root's, because it stops and starts the two
-# timers and reads the mail owner's fetch state; the database is reached as its owner,
+# paused around it. Root's, because it reads the mail owner's fetch
+# state and starts the store copy's unit; the database is reached as its owner,
 # through the owner's own db.conf and passfile, over the unix socket.
 [Unit]
 Description=Maildivvy: back up the database and the fetch state together
@@ -14,11 +14,10 @@ User=root
 Group=root
 ExecStart={{ maildivvy_backup_program }}
 # It waits for a fetch or a pass already going, then the operator's store copy runs; on
-# this timeout systemd stops it, and the program resumes collection on its way out.
+# this timeout systemd stops it, and the program ends its pause on its way out.
 TimeoutStartSec={{ maildivvy_backup_run_timeout }}
-# ⛔ A run killed (SIGKILL, or stopped inside its own resume) never reaches that: this
-# starts again whatever the run recorded as stopped by it, and after an ordinary run
-# finds nothing to do.
+# ⛔ A run killed (SIGKILL) never reaches that: this removes the pause's record it left, and
+# after an ordinary run finds none.
 ExecStopPost={{ maildivvy_backup_program }} --resume
 
 # Install step 13's hardening, one set on every program of ours.
@@ -26,6 +25,10 @@ ProtectSystem=strict
 # The runs, and the status the rest of the machine reads. Nothing else: the operator's
 # store copy is a transient unit of its own, outside this sandbox (backup/run.py).
 ReadWritePaths={{ maildivvy_backup_dir }} {{ maildivvy_backup_status_dir }}
+# Root reads no device and sets no kernel variable here, and ProtectSystem= leaves both
+# writable to it.
+PrivateDevices=true
+ProtectKernelTunables=true
 PrivateTmp=true
 ProtectHome=true
 NoNewPrivileges=true

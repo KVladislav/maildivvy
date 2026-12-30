@@ -11,7 +11,7 @@
   register: maildivvy_publish_rules_now
   changed_when: false
 
-# Each family by its own source: step 19 opens IPv4 alone (0049), and an earlier release
+# Each family by its own source: step 19 opens IPv4 alone, and an earlier release
 # opened IPv6 too.
 - name: Delete the publication's rules, both families
   ansible.builtin.command:

@@ -1,6 +1,6 @@
 """The health report: four states, checks and subsystems, and the three outputs of one run.
 
-⛔ FAIL OUTRANKS UNKNOWN. The source's check exited UNKNOWN
+⛔ FAIL OUTRANKS UNKNOWN. The predecessor's check exited UNKNOWN
 at the first section it could not read and threw away the FAILs it had already
 collected: both scanners were down and it said UNKNOWN. Here every subsystem is read on
 its own and the order is PASS < WARN < UNKNOWN < FAIL, so a reading that could not be
@@ -21,9 +21,10 @@ reading shows otherwise.
 
 import datetime
 import json
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from maildivvy.lib.files import replace_whole
 
 PASS, WARN, FAIL, UNKNOWN = "PASS", "WARN", "FAIL", "UNKNOWN"
 STATES = (PASS, WARN, UNKNOWN, FAIL)  # in order, the last the worst
@@ -43,24 +44,40 @@ def exit_code(state):
     return EXIT[state]
 
 
+def one_line(text):
+    """`text` with every character that is not one to print as a space.
+
+    ⛔ A READING QUOTES STRANGERS: a provider's refusal, a relay's, a folder's name. A line
+    break in one wrote lines of its own into the report and the timer's journal, and an
+    escape sequence reached the terminal of whoever read them."""
+    return "".join(c if c.isprintable() else " " for c in text)
+
+
 @dataclass(frozen=True)
 class Check:
-    """One reading: what was read, and when it is not PASS, what is wrong in a sentence."""
+    """One reading: what was read, and when it is not PASS, what is wrong in a sentence.
+
+    `label`: what the metrics call it instead of `name`, for a name that is somebody's
+    address. ⛔ A metrics store off the machine keeps every label it was ever sent."""
 
     name: str
     state: str
     reading: str
     problem: str | None = None
+    label: str | None = None
 
     def __post_init__(self):
         if self.state not in STATES:
             raise ValueError(f"{self.name}: {self.state!r} is not one of {', '.join(STATES)}")
         if self.state != PASS and not self.problem:
             raise ValueError(f"{self.name}: a check that is {self.state} says what is wrong")
+        for said in ("name", "reading", "problem", "label"):
+            if getattr(self, said) is not None:
+                object.__setattr__(self, said, one_line(str(getattr(self, said))))
 
     def as_dict(self):
         return {"name": self.name, "state": self.state, "reading": self.reading,
-                "problem": self.problem}
+                "problem": self.problem, **({"label": self.label} if self.label else {})}
 
 
 @dataclass
@@ -126,19 +143,6 @@ def to_json(whole):
                        "complete": True}, indent=2) + "\n"
 
 
-def replace_whole(path, content):
-    """Replace the file whole, world-readable: a collector never reads half of one."""
-    path = Path(path)
-    temporary = path.with_name(f".{path.name}.partial")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-    with os.fdopen(fd, "w") as handle:
-        os.fchmod(handle.fileno(), 0o644)  # the unit's mask is 0077
-        handle.write(content)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, path)
-
-
 def write_json(path, whole):
     replace_whole(path, to_json(whole))
 
@@ -149,7 +153,7 @@ def write_json(path, whole):
 # UNKNOWN is 3 and FAIL, the worst, is 2, so an alert compares with `== 2` and `== 3`.
 
 # node_exporter's textfile collector reads `*.prom` in its directory; the half-written file
-# is `.maildivvy.prom.partial`, which it skips.
+# is `.maildivvy.prom.<random>.partial`, which it skips.
 TEXTFILE = "maildivvy.prom"
 
 HELP = {
@@ -172,7 +176,7 @@ def labels(**pairs):
 
 def to_prometheus(whole):
     samples = {
-        "maildivvy_check_state": [f"{labels(subsystem=s.name, check=c.name)} {EXIT[c.state]}"
+        "maildivvy_check_state": [f"{labels(subsystem=s.name, check=c.label or c.name)} {EXIT[c.state]}"
                                   for s in whole.subsystems for c in s.checks],
         "maildivvy_subsystem_state": [f"{labels(subsystem=s.name)} {EXIT[s.state]}"
                                       for s in whole.subsystems],
@@ -220,7 +224,7 @@ def read_json(path, now, stale_after):
         taken_at = datetime.datetime.fromisoformat(data["taken_at"])
         if taken_at.tzinfo is None:          # a run writes UTC; a time with no zone has no age
             raise ValueError("the report's time names no zone")
-        subsystems = [Subsystem(s["name"], [Check(c["name"], c["state"], c["reading"], c["problem"])
+        subsystems = [Subsystem(s["name"], [Check(c["name"], c["state"], c["reading"], c["problem"], c.get("label"))
                                             for c in s["checks"]])
                       for s in data["subsystems"]]
     except (KeyError, TypeError, ValueError) as err:

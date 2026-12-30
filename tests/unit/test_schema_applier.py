@@ -1,12 +1,13 @@
 """The schema applier: which migrations it finds, the order and the transactions it
 applies them in, the rules it holds every migration file to, and how it connects.
 
-The database is a recording fake here; the applier against a real PostgreSQL is
-proved on the test VM.
+The database is a recording fake here, and the unit tier's PostgreSQL where what holds is
+the database's own: one transaction, a lock that never comes, the grants read back.
 """
 
 import hashlib
 import re
+import shutil
 from pathlib import Path
 
 import pytest
@@ -118,16 +119,15 @@ def test_two_migrations_with_one_number_are_refused(tmp_path):
         schema.migrations(d)
 
 
-def test_each_migration_is_one_transaction_together_with_its_version_row(tmp_path):
+def test_every_pending_migration_is_one_transaction_with_the_version_rows_and_the_grants(tmp_path):
     d = write(tmp_path / "m", {"0001_initial.sql": "CREATE TABLE a ();", "0002_more.sql": "CREATE TABLE b ();"})
     conn = Connection()
     assert schema.apply(conn, d) == ["0001", "0002"]
-    committed = [stmts for kind, stmts in transactions(conn) if kind == "commit"]
-    # the first transaction makes the version table; then one per migration, file and row together
-    assert committed[1:] == [
-        ["CREATE TABLE a ();", "INSERT INTO schema_version (version, name) VALUES (%s, %s)"],
-        ["CREATE TABLE b ();", "INSERT INTO schema_version (version, name) VALUES (%s, %s)"],
-    ]
+    row = "INSERT INTO schema_version (version, name) VALUES (%s, %s)"
+    [(kind, statements)] = transactions(conn)
+    assert kind == "commit"
+    assert statements[-6:] == ["CREATE TABLE a ();", row, "CREATE TABLE b ();", row,
+                               schema.GRANTS.read_text().strip(), "SELECT check_grants()"]
     assert conn.applied == {"0001", "0002"}
 
 
@@ -140,14 +140,14 @@ def test_an_applied_migration_is_never_applied_twice(tmp_path):
     assert schema.apply(again, d) == []
 
 
-def test_a_failed_migration_leaves_no_row_and_stops_the_run(tmp_path):
+def test_a_failed_migration_leaves_no_row_of_its_own_nor_of_the_one_before_it(tmp_path):
     d = write(tmp_path / "m", {"0001_initial.sql": "CREATE TABLE a ();", "0002_bad.sql": "BROKEN;",
                                "0003_after.sql": "CREATE TABLE c ();"})
     conn = Connection(fail_on="BROKEN")
-    with pytest.raises(SchemaError, match="0002_bad.sql"):
+    with pytest.raises(SchemaError, match="0002_bad.sql failed, and nothing was applied: statement failed"):
         schema.apply(conn, d)
-    assert conn.applied == {"0001"}  # the control: the one before it committed
-    assert transactions(conn)[-1][0] == "rollback"
+    assert conn.applied == set()
+    assert [kind for kind, _ in transactions(conn)] == ["rollback"]
     assert not [e for e in conn.log if e[0] == "execute" and "TABLE c" in e[1]]
 
 
@@ -174,16 +174,12 @@ def test_a_function_body_with_begin_and_end_is_not_a_transaction(tmp_path):
     assert [m.version for m in schema.migrations(d)] == ["0001"]
 
 
-# a narrowing migration says why the previous release is not affected (below)
-SPARED = "-- previous release: reads none of it\n"
-
-
 def test_a_migration_that_drops_a_column_must_hold_its_rollback_in_a_comment(tmp_path):
     drop = "ALTER TABLE a DROP COLUMN old RESTRICT;\n"
     d = write(tmp_path / "m", {"0002_drop.sql": drop})
     with pytest.raises(SchemaError, match="rollback"):
         schema.migrations(d)
-    write(d, {"0002_drop.sql": "-- rollback: ALTER TABLE a ADD COLUMN old text;\n" + SPARED + drop})
+    write(d, {"0002_drop.sql": "-- rollback: ALTER TABLE a ADD COLUMN old text;\n" + drop})
     assert [m.version for m in schema.migrations(d)] == ["0002"]  # the control
 
 
@@ -200,73 +196,36 @@ def test_a_dropped_view_is_granted_again_in_the_same_migration(tmp_path):
     d = write(tmp_path / "m", {"0002_view.sql": text})
     with pytest.raises(SchemaError, match="mailbox_receives"):
         schema.migrations(d)
-    write(d, {"0002_view.sql": SPARED + text + "GRANT SELECT ON mailbox_receives TO maildivvy_pipeline;\n"})
+    write(d, {"0002_view.sql": text + "GRANT SELECT ON mailbox_receives TO maildivvy_pipeline;\n"})
     assert [m.version for m in schema.migrations(d)] == ["0002"]  # the control
 
 
-# An upgrade applies the migrations before any step replaces the programs, so the previous
-# release's daemons, milter, interface and Sent hook run on the new schema until their step:
-# a migration only adds, or says why the previous release is not affected.
-NARROWING = {
-    "a dropped table": "DROP TABLE old_thing;",
-    "a dropped view": "DROP VIEW mailbox_receives;\nCREATE VIEW mailbox_receives AS SELECT 1;\n"
-                      "GRANT SELECT ON mailbox_receives TO maildivvy_pipeline;",
-    "a dropped column": "-- rollback: ALTER TABLE a ADD COLUMN old text;\nALTER TABLE a DROP COLUMN old RESTRICT;",
-    "a dropped function": "DROP FUNCTION end_session(text);",
-    "a renamed column": "ALTER TABLE a RENAME COLUMN old TO new;",
-    "a renamed view": "ALTER VIEW postfix_generic RENAME TO postfix_generic_map;",
-    "a retyped column": "ALTER TABLE a ALTER COLUMN n TYPE bigint;",
-    "a retyped column, short": "ALTER TABLE a ALTER n SET DATA TYPE bigint;",
-    "a column made NOT NULL": "ALTER TABLE a ALTER COLUMN n SET NOT NULL;",
-    "a dropped default": "ALTER TABLE a ALTER COLUMN n DROP DEFAULT;",
-    "an added table CHECK": "ALTER TABLE a ADD CONSTRAINT n_small CHECK (n < 10);",
-    "an added unnamed CHECK": "ALTER TABLE a ADD CHECK (n < 10);",
-    "an added UNIQUE": "ALTER TABLE a ADD UNIQUE (n);",
-    "a unique index": "CREATE UNIQUE INDEX a_n ON a (n);",
-    "a NOT NULL column without a default": "ALTER TABLE a ADD COLUMN n int NOT NULL;",
-    "a second NOT NULL column without a default": "ALTER TABLE a ADD COLUMN m int, ADD n int NOT NULL CHECK (n > 0);",
-    "a grant revoked from a role": "REVOKE SELECT ON postfix_generic FROM maildivvy_postfix;",
-    "row level security": "ALTER TABLE a ENABLE ROW LEVEL SECURITY;",
-}
-WIDENING = {
-    "an added nullable column with its own CHECK":
-        "ALTER TABLE a ADD COLUMN n text CHECK (n ~ '^[a-z]{1,3}$'), ADD COLUMN m int;",
-    "an added NOT NULL column with a default": "ALTER TABLE a ADD COLUMN n boolean NOT NULL DEFAULT false;",
-    "an added view and its grant": "CREATE VIEW v AS SELECT 1 AS one;\nGRANT SELECT ON v TO maildivvy_postfix;",
-    "a replaced view": "CREATE OR REPLACE VIEW postfix_generic AS SELECT 'a' AS mkey, 'b' AS mvalue;",
-    "a replaced function": "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;",
-    "a new function kept from PUBLIC": "CREATE FUNCTION g() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;\n"
-                                       "REVOKE ALL ON FUNCTION g() FROM PUBLIC;\n"
-                                       "GRANT EXECUTE ON FUNCTION g() TO maildivvy_admin;",
-    "a loosened column": "ALTER TABLE a ALTER COLUMN n DROP NOT NULL, ALTER COLUMN n SET DEFAULT 0;",
-    "a dropped CHECK": "ALTER TABLE a DROP CONSTRAINT n_small;",
-    "an added index": "CREATE INDEX a_n ON a (n);",
-    "a dropped trigger and a new one": "DROP TRIGGER t ON a;\nCREATE TRIGGER t BEFORE UPDATE ON a "
-                                       "FOR EACH ROW EXECUTE FUNCTION f();",
-}
+@pytest.mark.parametrize("sql", [
+    "SELECT check_grants();", "select CHECK_GRANTS ();", "DO $$ BEGIN PERFORM check_grants(); END $$;",
+    "CREATE OR REPLACE FUNCTION check_grants() RETURNS boolean LANGUAGE sql AS 'SELECT true';",
+    "DROP FUNCTION check_grants();"])
+def test_a_migration_that_touches_the_grants_function_is_refused_but_for_those_released_so(tmp_path, sql):
+    """It is made after them all, from one file: a copy a migration made would be replaced a
+    moment later, and a call in one would read the grants half way."""
+    d = write(tmp_path / "m", {"0020_grants.sql": f"CREATE TABLE a ();\n{sql}\n"})
+    with pytest.raises(SchemaError, match="0020_grants.sql .*check_grants.sql"):
+        schema.migrations(d)
+    # the control: told of in a comment, and in the migrations a release carried
+    write(d, {"0020_grants.sql": f"-- {sql}\nCREATE TABLE a ();\n", "0012_released.sql": sql})
+    assert [m.version for m in schema.migrations(d)] == ["0012", "0020"]
+    carry = [m.version for m in schema.migrations(SCHEMA_DIR) if "check_grants(" in
+             schema.statements_only(m.path.read_text())]
+    assert max(carry) == schema.LAST_WITH_GRANTS
 
 
-@pytest.mark.parametrize("sql", NARROWING.values(), ids=NARROWING.keys())
-def test_a_migration_the_previous_release_could_not_run_on_says_why_it_is_unaffected(tmp_path, sql):
+@pytest.mark.parametrize("sql", [
+    "DROP TABLE old_thing;", "DROP FUNCTION end_session(text);", "ALTER TABLE a RENAME COLUMN old TO new;",
+    "ALTER TABLE a ALTER COLUMN n TYPE bigint;", "ALTER TABLE a ADD CONSTRAINT n_small CHECK (n < 10);",
+    "REVOKE SELECT ON postfix_generic FROM maildivvy_postfix;"])
+def test_a_migration_may_take_away_what_the_previous_release_read(tmp_path, sql):
+    """Nothing of it runs while an upgrade applies the migrations."""
     d = write(tmp_path / "m", {"0002_narrow.sql": sql + "\n"})
-    with pytest.raises(SchemaError, match=r"0002_narrow\.sql: .*previous release"):
-        schema.migrations(d)
-    write(d, {"0002_narrow.sql": "-- previous release:\n" + sql + "\n"})   # a reason is required
-    with pytest.raises(SchemaError, match="previous release"):
-        schema.migrations(d)
-    write(d, {"0002_narrow.sql": "-- previous release: 0.2 no longer reads it (0.1 stopped)\n" + sql + "\n"})
     assert [m.version for m in schema.migrations(d)] == ["0002"]
-
-
-@pytest.mark.parametrize("sql", WIDENING.values(), ids=WIDENING.keys())
-def test_a_migration_that_only_adds_needs_no_reason(tmp_path, sql):
-    d = write(tmp_path / "m", {"0002_widen.sql": sql + "\n"})
-    assert [m.version for m in schema.migrations(d)] == ["0002"]
-
-
-def test_the_initial_schema_has_no_previous_release_to_spare(tmp_path):
-    d = write(tmp_path / "m", {"0001_initial.sql": "CREATE TABLE a (n int);\nREVOKE ALL ON a FROM someone;\n"})
-    assert [m.version for m in schema.migrations(d)] == ["0001"]
 
 
 def test_the_rules_ignore_what_a_comment_says(tmp_path):
@@ -321,9 +280,9 @@ def test_the_applier_connects_as_the_owner_through_the_one_helper(tmp_path, monk
     d = write(tmp_path / "m", {"0001_initial.sql": "SELECT 1;"})
     conn = Connection()
     asked = []
-    monkeypatch.setattr(schema.db, "connect", lambda consumer: asked.append(consumer) or conn)
+    monkeypatch.setattr(schema.db, "connect", lambda consumer, **kwargs: asked.append((consumer, kwargs)) or conn)
     assert schema.main(["--dir", str(d)]) == 0
-    assert asked == ["owner"]
+    assert asked == [("owner", {"settings": {"lock_timeout": schema.LOCK_TIMEOUT}})]
     assert ("close",) in conn.log
     assert "applied 0001_initial.sql" in capsys.readouterr().out
     assert schema.main(["--dir", str(d)]) == 0
@@ -332,7 +291,7 @@ def test_the_applier_connects_as_the_owner_through_the_one_helper(tmp_path, monk
 
 def test_a_refusal_exits_nonzero_and_names_the_file(tmp_path, monkeypatch, capsys):
     d = write(tmp_path / "m", {"0001_initial.sql": "BROKEN;"})
-    monkeypatch.setattr(schema.db, "connect", lambda consumer: Connection(fail_on="BROKEN"))
+    monkeypatch.setattr(schema.db, "connect", lambda consumer, **kwargs: Connection(fail_on="BROKEN"))
     assert schema.main(["--dir", str(d)]) == 1
     assert "0001_initial.sql" in capsys.readouterr().err
 
@@ -342,6 +301,79 @@ def test_the_program_runs_the_applier():
     assert text.startswith("#!/usr/bin/python3\n")
     assert "from maildivvy.lib.schema import main" in text
     assert PROGRAM.stat().st_mode & 0o111
+
+
+# --- on a real database ---------------------------------------------------------------------
+
+def shipped_and(directory, files):
+    """The shipped migrations, already applied to the test's database, and `files` after them."""
+    shutil.copytree(SCHEMA_DIR, directory, dirs_exist_ok=True)
+    return write(directory, files)
+
+
+@pytest.fixture
+def owner(database):
+    conn = database.connect("owner")
+    yield conn
+    conn.close()
+
+
+def test_when_the_second_of_two_migrations_fails_the_first_is_not_there_either(database, owner, tmp_path):
+    """An upgrade that fails starts the previous release again on the database it knows."""
+    d = shipped_and(tmp_path / "m", {"0901_first.sql": "CREATE TABLE first_of_two (n int);\n",
+                                     "0902_second.sql": "SELECT 1 / 0;\n"})
+    before = database.sql("SELECT version FROM schema_version ORDER BY version")
+    with pytest.raises(SchemaError, match="0902_second.sql failed, and nothing was applied: division by zero"):
+        schema.apply(owner, d)
+    assert database.value("SELECT to_regclass('first_of_two')") is None
+    assert database.sql("SELECT version FROM schema_version ORDER BY version") == before
+    write(d, {"0902_second.sql": "DROP TABLE first_of_two;\n"})   # the control: mended, both are applied
+    assert schema.apply(owner, d) == ["0901", "0902"]
+
+
+def test_the_grants_function_in_the_database_is_the_files_whatever_was_there(database, owner):
+    def body():
+        return database.value("SELECT prosrc FROM pg_proc WHERE proname = 'check_grants'")
+    text = schema.GRANTS.read_text()
+    assert body() == text.split("$$")[1]
+    database.sql("CREATE OR REPLACE FUNCTION check_grants() RETURNS boolean LANGUAGE sql AS 'SELECT true'")
+    assert schema.apply(owner) == []   # nothing to apply, and the function is the file's again
+    assert body() == text.split("$$")[1]
+    assert not database.value("SELECT has_function_privilege('maildivvy_admin', 'check_grants()', 'EXECUTE')")
+
+
+def test_a_grant_changed_by_hand_fails_a_run_that_has_nothing_to_apply(database, owner):
+    database.sql("GRANT DELETE ON session TO maildivvy_admin")
+    with pytest.raises(SchemaError, match="check_grants.sql failed, and nothing was applied: .*DELETE session"):
+        schema.apply(owner)
+
+
+def test_a_migration_that_forgets_a_grant_is_not_applied(database, owner, tmp_path):
+    d = shipped_and(tmp_path / "m", {"0901_forgets.sql": "ALTER TABLE external_mailbox ADD COLUMN signature text;\n"})
+    with pytest.raises(SchemaError, match="check_grants.sql failed, .*external_mailbox.signature"):
+        schema.apply(owner, d)
+    assert database.value("SELECT count(*) FROM information_schema.columns WHERE column_name = 'signature'") == 0
+
+
+def test_a_table_someone_still_holds_fails_the_run_instead_of_holding_mail_stopped(
+        database, tmp_path, monkeypatch, capsys):
+    """A backup run by hand or an open psql holds its lock for as long as it likes, and an
+    upgrade applies the migrations with mail stopped."""
+    d = shipped_and(tmp_path / "m", {"0901_alters.sql": "ALTER TABLE message ADD COLUMN extra int;\n"})
+    monkeypatch.setattr(schema, "LOCK_TIMEOUT", "50ms")
+    connect = schema.db.connect
+    monkeypatch.setattr(schema.db, "connect",
+                        lambda consumer, **kwargs: connect(consumer, **{"etc": database.etc, **kwargs}))
+    reader = database.connect("pipeline")
+    try:
+        with reader.cursor() as cur:
+            cur.execute("SELECT count(*) FROM message")   # its transaction stays open
+        assert schema.main(["--dir", str(d)]) == 1
+        assert "0901_alters.sql failed, and nothing was applied: canceling statement due to lock timeout" \
+            in capsys.readouterr().err
+    finally:
+        reader.close()
+    assert schema.main(["--dir", str(d)]) == 0   # the control: let go, it is applied
 
 
 # --- ties between the schema and the code that shares its names ----------------------
@@ -364,12 +396,12 @@ def test_an_imported_rows_insert_moment_is_its_own_column_null_for_every_other_r
     try:
         with conn.cursor() as cur:
             # the pipeline writes both moments of an imported row ...
-            cur.execute("INSERT INTO message (domain_id, archive_uid, received_at, imported_at) "
-                        "VALUES (%s, 1, '2016-03-01T10:00:00Z', clock_timestamp()) RETURNING id",
+            cur.execute("INSERT INTO message (domain_id, received_at, imported_at) "
+                        "VALUES (%s, '2016-03-01T10:00:00Z', clock_timestamp()) RETURNING id",
                         (domain,))
             imported = cur.fetchone()[0]
             # ... and a row written as before keeps the default and no import moment
-            cur.execute("INSERT INTO message (domain_id, archive_uid) VALUES (%s, 2) RETURNING id",
+            cur.execute("INSERT INTO message (domain_id) VALUES (%s) RETURNING id",
                         (domain,))
             live = cur.fetchone()[0]
         conn.commit()

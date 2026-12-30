@@ -75,12 +75,14 @@ def test_the_pipelines_act_names_are_the_request_kinds_the_schema_declares():
     for path in sorted(SCHEMA.parent.glob("[0-9][0-9][0-9][0-9]_*.sql")):  # the newest list
         for listed in re.findall(r"CHECK \(kind IN \((.*?)\)\)", path.read_text(), re.S):
             kinds = set(re.findall(r"'([a-z_]+)'", listed))
-    assert "carry_uid_list" in kinds  # the control: the newest list, 0013's (`0101`)
+    assert "carry_uid_list" in kinds  # the control: the newest list, 0013's
     assert kinds == set(journal.PIPELINE_ACTS)
 
 
 @pytest.mark.parametrize("module,writer,index,declared", [
-    ("fanout/requests.py", "journal", 2, "PIPELINE_ACTS"),
+    ("fanout/linking.py", "journal", 2, "PIPELINE_ACTS"),
+    ("fanout/deletions.py", "journal", 2, "PIPELINE_ACTS"),
+    ("fanout/provider.py", "journal", 2, "PIPELINE_ACTS"),
     ("fetch/runner.py", "audit", 1, "FETCHER_ACTS"),
 ])
 def test_what_the_other_two_writers_name_their_acts_is_declared_here(module, writer, index,
@@ -122,7 +124,8 @@ def test_every_act_the_interface_writes_by_name_is_declared():
 # act's name, the files that call it).
 WRITERS = (
     ("record", 1, sorted((PACKAGE / "screens").glob("*.py"))),         # screens: record(conn, act)
-    ("journal", 2, [ROOT / "src" / "maildivvy" / "fanout" / "requests.py"]),
+    ("journal", 2, [ROOT / "src" / "maildivvy" / "fanout" / f
+                    for f in ("linking.py", "deletions.py", "provider.py")]),
     ("audit", 1, [ROOT / "src" / "maildivvy" / "fetch" / f for f in ("runner.py", "imap_collect.py")]),
 )
 
@@ -230,7 +233,7 @@ def test_what_is_written_is_what_the_filter_returned():
     assert json.loads(params[3]) == {"credential_set": True, "typed": journal.WITHHELD}
 
 
-# --- a login under the field that carries one is written as itself (0051) -----------------
+# --- a login under the field that carries one is written as itself -----------------
 
 LOGIN_FIELDS = [("transfer", "to_login"), ("create_mailbox", "login"),
                 ("set_pop3_login", "before"), ("set_pop3_login", "after"),
@@ -280,7 +283,7 @@ def test_anything_else_is_not_a_host(value):
 
 
 def test_real_provider_hosts_pass_the_filter_and_dotted_passwords_are_still_withheld():
-    """The source's filter withheld a provider host with a digit in it, for some providers
+    """The predecessor's filter withheld a provider host with a digit in it, for some providers
     and not others; the exemption is judged by value. It must fail in both directions."""
     hosts = ["pop2.example.net", "outlook.office365.com", "pop3.mail.example.org",
              "imap.1und1.example", "smtp2go.example.com"]
@@ -314,8 +317,9 @@ def test_every_filter_value_is_a_bound_parameter_and_nothing_is_built_into_the_s
                  since=date(2026, 9, 1), until=date(2026, 9, 30), limit=500)
     (sql, params), = conn.calls
     assert "ivan" not in sql and "create_account" not in sql
-    assert list(params) == ["ivan';--", "create_account", "<m@x>", date(2026, 9, 1),
-                            date(2026, 9, 30), 500]
+    assert params == {"who": "ivan';--", "action": "create_account", "target": "<m@x>",
+                      "since": date(2026, 9, 1), "until": date(2026, 9, 30), "before": None,
+                      "limit": 500}
 
 
 def test_the_range_takes_the_whole_of_its_last_day():
@@ -347,7 +351,7 @@ def test_at_most_five_hundred_rows_are_read_newest_first():
     conn = FakeConnection()
     journal.rows(conn)
     (sql, params), = conn.calls
-    assert "ORDER BY a.at DESC" in sql and params[-1] == 500
+    assert "ORDER BY a.at DESC" in sql and params["limit"] == 500
 
 
 # --- the fixed-scale number ------------------------------------------------

@@ -31,7 +31,6 @@ def test_the_page_is_light_and_the_stylesheet_fetches_nothing():
 def test_every_page_carries_the_stylesheet_as_it_is():
     made = Flask("maildivvy-test")
     application.register(made)
-    application.guard_every_endpoint(made)
     html = made.test_client().get("/sign-in").get_data(as_text=True)
     # the font stacks' quotes and the selectors' `>` reach the browser unescaped
     assert f"<style>{style.STYLESHEET}</style>" in html

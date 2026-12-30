@@ -65,8 +65,10 @@ def watch(environ=None, expected=False):
 
 
 def unchecked(text):
-    """The lines of a retrieval's output that say a delivery was not checked."""
-    return [line.strip() for line in text.splitlines() if UNCHECKED in line]
+    """What a retrieval's output says of a delivery that was not checked, each from the
+    filter's own first word: mpop's progress line may stand in front of it."""
+    said = f"maildivvy: {UNCHECKED}: "
+    return [said + line.partition(said)[2].strip() for line in text.splitlines() if said in line]
 
 
 def waiting(read):

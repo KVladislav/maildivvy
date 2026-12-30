@@ -5,8 +5,10 @@
     # total <n>
     # imported <n>
     # duplicate <n>
+    # duplicate of this run <n>          those of them with other bytes, joined to another file
+                                         of this run by its Message-ID alone
     # refused <n>
-    # held before <n>
+    # held before <n>                    absent when the run stopped before it was read
     # unrecorded <n>                     only when the pass recorded no row for some of them
     # stopped <why>                      only when the run stopped before the source's end
 
@@ -53,11 +55,12 @@ def open_new(path):
 class Result:
     """Counts each status and writes each line as it comes."""
 
-    def __init__(self, out, held_before=0):
+    def __init__(self, out, held_before=None):
         self.out = out
         self.counts = dict.fromkeys(STATUSES, 0)
         self.held_before = held_before
         self.unrecorded = 0
+        self.repeated = 0
 
     def line(self, record, status, reason=""):
         self.counts[status] += 1
@@ -71,9 +74,13 @@ class Result:
         return sum(self.counts.values())
 
     def totals(self, stopped=None):
-        lines = [f"# total {self.total}"] + [f"# {status} {self.counts[status]}"
-                                             for status in STATUSES]
-        lines.append(f"# held before {self.held_before}")
+        lines = [f"# total {self.total}"]
+        for status in STATUSES:
+            lines.append(f"# {status} {self.counts[status]}")
+            if status == DUPLICATE:
+                lines.append(f"# {DUPLICATE} of this run {self.repeated}")
+        if self.held_before is not None:
+            lines.append(f"# held before {self.held_before}")
         if self.unrecorded:
             lines.append(f"# unrecorded {self.unrecorded}")
         if stopped:

@@ -44,11 +44,13 @@ ansible/roles/disks/tasks/separate.yml risky-file-permissions skip
 # words the tasks after them judge; the stops act on the transient revert units that
 # systemd-run made, which exist only while a change is unproved; the renewal is started
 # the way its timer starts it, and its result is read back after. Every unit the product
-# installs is changed with the systemd module.
+# installs is changed with the systemd module. The apt module has no download alone, which
+# is all preflight's `apt-get` does.
 ansible/roles/ban/tasks/main.yml command-instead-of-module skip
 ansible/roles/certificate/tasks/main.yml command-instead-of-module skip
 ansible/roles/docker_block/tasks/main.yml command-instead-of-module skip
 ansible/roles/firewall/tasks/main.yml command-instead-of-module skip
+ansible/roles/preflight/tasks/main.yml command-instead-of-module skip
 
 # name[casing]: these names begin with a program's, a file's, a group's or an account's
 # own lowercase name (fail2ban, lego, ufw, after.rules, maildivvy-rspamd, vmail).

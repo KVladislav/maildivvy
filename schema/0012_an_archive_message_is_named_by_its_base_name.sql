@@ -1,5 +1,5 @@
 -- 0012: an archive message is named by its file's base name, and the cursor by its file's
--- too (`0100`).
+-- too.
 --
 -- The ledger named a message of a domain archive's INBOX or quarantine by its Dovecot
 -- UID, a number Dovecot gives again when a folder loses its `dovecot-uidlist` or its

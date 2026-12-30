@@ -79,8 +79,8 @@ Newest withheld messages</a>{% endset %}{% endif %}{% block body %}
 <tr>
   <td>{{ row.received_at|moment }}</td>
   <td><a href="{{ url_for('domain', domain_id=row.domain_id) }}"><code>{{ row.label }}</code></a></td>
-  <td><code>{{ row.sender or '(no sender)' }}</code></td>
-  <td>{{ row.subject or '(no subject)' }}</td>
+  <td class="wrap"><code>{{ row.sender or '(no sender)' }}</code></td>
+  <td class="wrap">{{ row.subject or '(no subject)' }}</td>
   <td class="wrap">{{ row.why or no_report }}
   {%- if said.waiting %}<span class="row-sub state-attn"><svg class="icon attn"><use href="#i-clock"/></svg> {{ said.waiting }}</span>\
 <span class="row-sub">{{ said.look_again }}</span>

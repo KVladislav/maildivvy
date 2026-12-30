@@ -41,7 +41,7 @@ that always does so would stop the INBOX behind it on every run for ever; counte
 skipped once the run has stopped on that same UID for the whole stuck period, which
 absorbs a drop that happens once: a run that moved the mark before it stopped began the
 episode afresh (`advance`), so drops spread over a backlog skip nothing. The period is
-one of runs that reached the message, and at least `runner.IMAP_STUCK_RUNS` of them: the
+one of runs that reached the message, and at least `runner.STUCK_RUNS` of them: the
 bounded retry counts no time in which none did.
 
 ⛔ BUT A CONNECTION THAT FAILS BEFORE THE `UID FETCH` WAS WRITTEN IS THE SESSION'S
@@ -49,15 +49,19 @@ bounded retry counts no time in which none did.
 `unreachable` and no message is charged with it. A connection lost while the message
 before was being filed would otherwise count against the next one.
 
-⛔ THE MESSAGE IS WHOLE BEFORE THE FILTER STARTS. The session reads a literal to its
-size, so the filter is never handed half a message and is not told it reads a
-retrieval: that hazard is mpop's.
+⛔ THE MESSAGE IS WHOLE BEFORE THE FILTER STARTS, AND THE FILTER IS TOLD ITS SIZE. The
+session reads a literal to its size, so the filter is not told it reads a retrieval: that
+hazard is mpop's. But it outlives a runner that is killed while handing it
+the message, and reads end-of-file on what the pipe held by then: with another number of
+bytes than `--bytes` says it stores nothing, and the next run brings the message whole.
 
 ⛔ AT THE DEADLINE THE RUN STOPS BETWEEN MESSAGES. Every read
 of the session is bounded by it; a filter already running is waited for up to the stop
 grace past it, and then its whole process group is killed, as mpop's is. A run that filed
 something is `ok`, with what still waits in its detail; one that filed nothing is
-`error`/`timeout`. The next run goes on above the mark either way.
+`error`/`timeout`. The next run goes on above the mark either way. ⛔ One that filed nothing
+and stopped INSIDE a message is that message's failure, counted by the bounded retry: the
+next run asks for it from its first byte, and it would hold the INBOX for good.
 
 ⛔ A MARK ABOVE THE INBOX'S LAST UID IS NO MARK TO TRUST. A provider that restored
 a mailbox under the same UIDVALIDITY with lower UIDs (against the RFC, and seen) answers a
@@ -90,6 +94,7 @@ import os
 import signal
 import subprocess
 import time
+from dataclasses import replace
 
 from maildivvy.deliver import filter as deliver_filter
 from maildivvy.fetch import imap, outcome, render
@@ -101,7 +106,8 @@ FROZEN_EVERY = 3600  # seconds between two runs of a frozen mailbox
 FROZEN = "frozen"    # what `collect` returns for a frozen mailbox left for its hour
 # the row's last cause, and whether it is frozen and was tried within FROZEN_EVERY
 LAST_RUN = ("SELECT last_fetch_cause, frozen_since IS NOT NULL AND last_fetch_at > "
-            "now() - make_interval(secs => %s) FROM external_mailbox WHERE id = %s")
+            "now() - make_interval(secs => %s) FROM external_mailbox_run "
+            "WHERE external_mailbox_id = %s")
 
 
 def advance(cursor, mailbox, uid):
@@ -109,8 +115,9 @@ def advance(cursor, mailbox, uid):
     with it: the next message to stop the INBOX starts its own. None, or why it was not."""
     try:
         cursor.execute(
-            "UPDATE external_mailbox SET imap_last_uid = %s, stuck_since = NULL, "
-            "stuck_runs = 0 WHERE id = %s AND imap_uidvalidity = %s AND imap_last_uid < %s "
+            "UPDATE external_mailbox_run SET imap_last_uid = %s, stuck_since = NULL, "
+            "stuck_runs = 0 WHERE external_mailbox_id = %s AND imap_uidvalidity = %s "
+            "AND imap_last_uid < %s "
             "RETURNING 1",
             (uid, mailbox.id, mailbox.imap_uidvalidity, uid))
         if cursor.fetchone() is None:
@@ -127,9 +134,10 @@ def skip(cursor, mailbox, uid):
     the run started. The caller holds the transaction, with its journal row."""
     name = f"{mailbox.imap_uidvalidity}/{uid}"
     cursor.execute(
-        "UPDATE external_mailbox SET imap_last_uid = %s, last_skip_at = now(), "
+        "UPDATE external_mailbox_run SET imap_last_uid = %s, last_skip_at = now(), "
         "last_skip_uidl = %s, skip_streak = skip_streak + 1, stuck_since = NULL, "
-        "stuck_runs = 0 WHERE id = %s AND imap_uidvalidity = %s AND imap_last_uid < %s "
+        "stuck_runs = 0 WHERE external_mailbox_id = %s AND imap_uidvalidity = %s "
+            "AND imap_last_uid < %s "
         "RETURNING last_skip_at",
         (uid, name, mailbox.id, mailbox.imap_uidvalidity, uid))
     row = cursor.fetchone()
@@ -147,10 +155,11 @@ def pass_over(cursor, mailbox, uid, size):
     try:
         cursor.execute("BEGIN")
         cursor.execute(
-            "UPDATE external_mailbox SET imap_last_uid = %s, last_skip_at = now(), "
+            "UPDATE external_mailbox_run SET imap_last_uid = %s, last_skip_at = now(), "
             "last_skip_uidl = %s, oversize_skipped = jsonb_build_object('uid', %s, "
             "'uidvalidity', imap_uidvalidity, 'size', %s, 'at', now()), stuck_since = NULL, "
-            "stuck_runs = 0 WHERE id = %s AND imap_uidvalidity = %s AND imap_last_uid < %s "
+            "stuck_runs = 0 WHERE external_mailbox_id = %s AND imap_uidvalidity = %s "
+            "AND imap_last_uid < %s "
             "RETURNING last_skip_at",
             (uid, name, uid, size, mailbox.id, mailbox.imap_uidvalidity, uid))
         row = cursor.fetchone()
@@ -169,17 +178,27 @@ def pass_over(cursor, mailbox, uid, size):
 
 
 def set_mark(cursor, mailbox, uidvalidity, last_uid):
-    """An activation's mark, written only onto the row the check logged in to and only over
-    the mark it read: the same protocol, server and login, so a mark is never carried to
+    """An activation's mark, written only onto the mailbox the check logged in to and only
+    over the mark it read: the same protocol, server and login, so a mark is never carried to
     another numbering. The row's last fetch (its time and status), or None when the
-    row changed since it was read. The caller holds the transaction, with its journal row."""
+    mailbox changed since it was read. The caller holds the transaction, with its journal row.
+
+    ⛔ THE SETTINGS ROW IS LOCKED FIRST. The server and the mark are two rows: a
+    mark written on a plain reading of the server, while the interface is saving a new one,
+    stands on the new server after that save has cleared the old mark (measured). Locked, a
+    save under way is waited for and its server is what is compared, and one that comes
+    later clears this mark."""
     cursor.execute(
-        "UPDATE external_mailbox SET imap_uidvalidity = %s, imap_last_uid = %s "
-        "WHERE id = %s AND protocol = %s AND pop3_host = %s "
-        "AND pop3_login IS NOT DISTINCT FROM %s AND imap_uidvalidity IS NOT DISTINCT FROM %s "
+        "SELECT 1 FROM external_mailbox WHERE id = %s AND protocol = %s AND pop3_host = %s "
+        "AND pop3_login IS NOT DISTINCT FROM %s FOR SHARE",
+        (mailbox.id, render.IMAP, mailbox.pop3_host, mailbox.pop3_login))
+    if cursor.fetchone() is None:
+        return None
+    cursor.execute(
+        "UPDATE external_mailbox_run SET imap_uidvalidity = %s, imap_last_uid = %s "
+        "WHERE external_mailbox_id = %s AND imap_uidvalidity IS NOT DISTINCT FROM %s "
         "AND imap_last_uid IS NOT DISTINCT FROM %s RETURNING last_fetch_at, last_fetch_status",
-        (uidvalidity, last_uid, mailbox.id, render.IMAP, mailbox.pop3_host, mailbox.pop3_login,
-         mailbox.imap_uidvalidity, mailbox.imap_last_uid))
+        (uidvalidity, last_uid, mailbox.id, mailbox.imap_uidvalidity, mailbox.imap_last_uid))
     return cursor.fetchone()
 
 
@@ -231,9 +250,10 @@ def check(conn, mailbox, args, start_mark=False):
 
 
 def deliver(argv, body, deadline, grace):
-    """The delivery filter on one message: (its exit code, its stderr), or None when it ran
-    past the deadline by the grace and its process group was killed."""
-    process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+    """The delivery filter on one message, told how many bytes it is: (its exit code, its
+    stderr), or None when it ran past the deadline by the grace and its process group was
+    killed."""
+    process = subprocess.Popen([*argv, "--bytes", str(len(body))], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                stderr=subprocess.PIPE, start_new_session=True)
     with process:
         try:
@@ -253,8 +273,7 @@ def filter_said(argv, err):
     return [line.strip() for line in err.splitlines() if line.startswith(own)]
 
 
-def joined(*clauses):
-    return "; ".join(c for c in clauses if c)[:outcome.DETAIL_MAX] or None
+joined = outcome.joined  # a detail's clauses, cut to what the row holds
 
 
 class Run:
@@ -264,6 +283,7 @@ class Run:
         self.conn, self.mailbox, self.argv = conn, mailbox, argv
         self.deadline, self.grace, self.seconds = deadline, grace, seconds
         self.filed = self.passed = 0
+        self.scanned = False  # the antivirus answered on a message of this run
         self.waiting = 0  # messages above the mark not yet filed when the run stopped
         self.oversized = []  # (uid, size) of each message passed over the cap
 
@@ -281,30 +301,49 @@ class Run:
         return said
 
     def failed(self, words, cause, **fields):
-        return outcome.Outcome(outcome.ERROR, cause, joined(words, *self.tally()), **fields)
+        return outcome.Outcome(outcome.ERROR, cause, joined(words, *self.tally()),
+                               scanner_answered=self.scanned, **fields)
 
-    def out_of_time(self, killed=None):
+    def heard(self, err):
+        """The filter ended on a message with an answer of its own: the antivirus's too,
+        unless it says it did without (`filter.PAST_BOUND_SAID`)."""
+        self.scanned = self.scanned or deliver_filter.PAST_BOUND_SAID not in err
+
+    def out_of_time(self, killed=None, unfinished=None):
+        """The run's time is up: over the filter `killed` on a message, over a message still
+        on its way (`unfinished`), which nothing filed before it makes that one's failure, or
+        between two."""
         bound = f"the run's bound of {int(self.seconds)} s"
         stopped = (f"the delivery filter had not finished message {killed} by {bound} and the "
                    "grace after it, and was killed" if killed is not None else
+                   f"message {unfinished} was not whole by {bound}" if unfinished is not None else
                    f"stopped between messages at {bound}")
         if self.filed:
             return outcome.Outcome(outcome.OK, None, joined(stopped, *self.tally(),
-                                                            "the next run takes the rest"))
+                                                            "the next run takes the rest"),
+                                   scanner_answered=self.scanned)
         return self.failed(f"timed out after {int(self.seconds)} s with nothing filed: "
-                           f"{stopped}", outcome.TIMEOUT)
+                           f"{stopped}", outcome.TIMEOUT,
+                           message_level=unfinished is not None, retr_number=unfinished)
 
     def refused(self, uid, code, err):
         """The filter's answer on one message, other than filed."""
-        words = joined(f"message {uid}: the delivery filter exited {code}",
+        ended = f"was ended by {signal.Signals(-code).name}" if code < 0 else f"exited {code}"
+        words = joined(f"message {uid}: the delivery filter {ended}",
                        *filter_said(self.argv, err))
+        if code < 0 or code in outcome.NOT_ITS_OWN:
+            # no answer at all, so whose failure it is, its own check says
+            judged = outcome.without_answer(outcome.Outcome(outcome.ERROR, None, words,
+                                                            retr_number=uid,
+                                                            scanner_answered=self.scanned),
+                                            deliver_filter.own_check(self.argv))
+            return replace(judged, detail=joined(judged.detail, *self.tally()))
         if code == outcome.EX_TEMPFAIL:
             return self.failed(words, outcome.TRANSIENT, held=True)
+        self.heard(err)
         if code == outcome.EX_CANTCREAT:
-            return self.failed(words, outcome.STORE, store_held=True,
-                               scanner_answered=True)
-        return self.failed(words, outcome.STUCK_MESSAGE, message_level=True, retr_number=uid,
-                           scanner_answered=True)
+            return self.failed(words, outcome.STORE, store_held=True)
+        return self.failed(words, outcome.STUCK_MESSAGE, message_level=True, retr_number=uid)
 
     def collect(self, session, secret):
         mailbox = self.mailbox
@@ -342,6 +381,8 @@ class Run:
                 message = session.fetch(uid)
             except imap.NotSent:
                 raise  # the session's failure: nothing was asked about this message
+            except imap.Deadline:
+                return self.out_of_time(unfinished=uid)
             except (imap.MessageRefused, imap.Unreachable) as err:
                 # the provider's refusal of this message, whatever its code, a BYE while it
                 # answered, or a connection that failed over it: the scanner was never
@@ -357,6 +398,7 @@ class Run:
                 if done[0] != 0:
                     return self.refused(uid, *done)
                 self.filed += 1
+                self.heard(done[1])
             with self.conn.cursor() as cur:
                 why = advance(cur, mailbox, uid)
             if why is not None:
@@ -365,7 +407,8 @@ class Run:
                                    f"past it: {why}", outcome.UNRECORDED)
         self.waiting = 0
         return outcome.Outcome(outcome.OK if self.filed else outcome.NO_NEW_MAIL, None,
-                               joined(*self.tally()) if self.passed or self.oversized else None)
+                               joined(*self.tally()) if self.passed or self.oversized else None,
+                               scanner_answered=self.scanned)
 
 
 def collect(conn, mailbox, args, grace):

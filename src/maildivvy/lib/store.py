@@ -146,7 +146,7 @@ def resolve_own(folder_maildir, base):
     ⚠️ NOT THE ARCHIVE'S RESOLVER, and not to be merged into it. A client sets any flag
     or keyword on its own folder, on the APPEND itself: `APPEND Sent (\\Seen \\Flagged)`
     is `cur/<base>:2,FS`, a keyword adds a lowercase letter after the flags, and no fixed
-    set of names covers that. So after the exact names, `cur/` and `new/` of this one folder
+    set of names covers that. So after the exact names, `new/` and `cur/` of this one folder
     are listed for the base name followed by `:2,`. The base name is still Dovecot's
     answer, and a file Dovecot reports has left `tmp/`, so this never picks a file by
     listing and never sees one still being written. The listing races a rename as the
@@ -156,7 +156,7 @@ def resolve_own(folder_maildir, base):
     if found is not None:
         return found
     prefix = f"{base}:2,"
-    for sub in ("cur", "new"):
+    for sub in PARTS:
         try:
             with os.scandir(Path(folder_maildir) / sub) as entries:
                 for entry in entries:
@@ -249,11 +249,15 @@ def base_name(path):
 
 # A maildir's message directories; its bookkeeping files are elsewhere, and `tmp/` holds
 # files still being written.
-PARTS = ("cur", "new")
+#
+# ⛔ `new/` IS LISTED FIRST. A client that opens the folder makes Dovecot move a message from
+# `new/` to `cur/`, never back: listed in this order it is seen, at worst twice, and in the
+# other one it can be in neither listing. So a reader tells names apart by inode or base name.
+PARTS = ("new", "cur")
 
 
 def message_files(box):
-    """Every message file of one maildir directory: `cur/` and `new/`, nothing else."""
+    """Every message file of one maildir directory: `new/` and `cur/`, nothing else."""
     for part in PARTS:
         directory = Path(box) / part
         if not directory.is_dir():
@@ -264,7 +268,7 @@ def message_files(box):
 
 
 def message_dirs(box_home):
-    """Every message directory of a mailbox: `cur/` and `new/` of its INBOX and of each
+    """Every message directory of a mailbox: `new/` and `cur/` of its INBOX and of each
     of its folders."""
     box = maildir(box_home)
     if not box.is_dir():

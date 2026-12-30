@@ -2,6 +2,17 @@
 # The one site this machine's proxy serves: TLS for the administration interface, and
 # the application behind it on a unix socket. The distribution's own
 # default site, which listens on port 80, is removed by the step.
+
+# ⛔ `$uri` in place of nginx's own `$request`, and `-` where it writes the Referer: the
+# archive's search is a GET, so its query, and the Referer of what the browser asks for
+# after it, is a sender or a subject somebody looked for. The rest is the `combined` format.
+# ⚠️ The error log below cannot be told the same. When the application does not answer,
+# nginx writes the whole request line, the upstream's address and the Referer into it, the
+# query in each, and has no setting for that: a search made at that moment is kept there.
+log_format maildivvy_admin '$remote_addr - $remote_user [$time_local] '
+                           '"$request_method $uri $server_protocol" $status $body_bytes_sent '
+                           '"-" "$http_user_agent"';
+
 server {
     # ⛔ 443 alone, and no port 80 anywhere: the firewall opens this port to the
     # administrator networks only (step 3), and the interface is never published.
@@ -26,7 +37,7 @@ server {
     server_tokens off;
     client_max_body_size 1m;
 
-    access_log /var/log/nginx/{{ maildivvy_interface_site }}.access.log;
+    access_log /var/log/nginx/{{ maildivvy_interface_site }}.access.log maildivvy_admin;
     error_log /var/log/nginx/{{ maildivvy_interface_site }}.error.log;
 
     location / {

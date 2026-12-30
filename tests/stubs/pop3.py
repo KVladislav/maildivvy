@@ -12,15 +12,19 @@ Control file (JSON, read again at every session):
   which offers only the messages that arrived in the last N days, on every session,
   whatever was retrieved before. A plain `<user>` login offers every
   message until it is deleted.
+- `sizes`: `{uidl: bytes}`, what LIST says of a message in place of its own size.
 - `login_delay`: advertised in CAPA as `LOGIN-DELAY n`. Only with
   `enforce_login_delay` is a login within n seconds of the last accepted one refused,
   with `-ERR [LOGIN-DELAY]`; a provider was measured declaring it and not enforcing it.
+- `no_uidl`: CAPA does not name UIDL, and the server refuses it, as one that lacks it does.
 - `faults`: a list of `{"command", "uidl" (optional), "action"}`. The first one whose
   command matches, and whose uidl is the message the command's number names, acts:
-  `err` answers `-ERR` (on PASS the same `-ERR [AUTH]` as a wrong password), `drop`
+  `err` answers `-ERR` (on PASS the same `-ERR [AUTH]` as a wrong password), its words
+  `says` in `charset` when the fault has them, as a provider answers in its own; `drop`
   closes without answering, `truncate` sends `+OK` and half the message then closes,
   `hang` does the same as truncate for RETR and sends nothing for any other command,
-  then keeps the connection open, silent, until the client leaves or the stub stops.
+  then keeps the connection open, silent, until the client leaves or the stub stops,
+  `trickle` sends the message a byte every `delay` seconds (0.5), whole in the end.
 
 DELE is done as RFC 1939 says: marked, undone by RSET, and the file removed only when
 the client sends QUIT; a session that ends any other way deletes nothing. The log has
@@ -91,8 +95,8 @@ class _Session:
         self.maildrop = None  # [(uidl, bytes)] once logged in
         self.deleted = set()
 
-    def reply(self, line):
-        self.conn.send(line.encode() + CRLF)
+    def reply(self, line, charset="utf-8"):
+        self.conn.send(line.encode(charset) + CRLF)
 
     def message(self, argument):
         """The (index, uidl, bytes) a message number names, or None."""
@@ -112,22 +116,32 @@ class _Session:
                 found = self.message(argument)
                 if found is None or found[1] != fault["uidl"]:
                     continue
-            return fault["action"]
+            return fault
         return None
 
     def handle(self, verb, argument):
         """Answer one command; False ends the session."""
-        action = self.fault(verb, argument)
-        if action is not None:
+        fault = self.fault(verb, argument)
+        if fault is not None:
+            action = fault["action"]
             self.stub.log.write(stub="pop3", session=self.number, event="fault",
                                 on=verb, action=action)
             if action == "err":
-                self.reply("-ERR [AUTH] authentication failed" if verb == "PASS"
-                           else "-ERR fault scripted by the stub")
+                code, words = (("[AUTH] ", "authentication failed") if verb == "PASS"
+                               else ("", "fault scripted by the stub"))
+                self.reply(f"-ERR {code}{fault.get('says', words)}", fault.get("charset", "utf-8"))
                 return True
             if action == "drop":
                 return False
             found = self.message(argument) if verb == "RETR" else None
+            if action == "trickle" and found is not None:
+                self.reply(f"+OK {len(found[2])} octets")
+                whole = stuffed(found[2]) + b"." + CRLF
+                for i in range(len(whole)):
+                    self.conn.send(whole[i:i + 1])
+                    if self.stub.stopping.wait(fault.get("delay", 0.5)):
+                        return False
+                return True
             if found is not None:
                 body = found[2]
                 self.reply(f"+OK {len(body)} octets")
@@ -150,6 +164,8 @@ class _Session:
 
     def do_capa(self, argument):
         lines = ["+OK capability list follows", "USER", "UIDL", "RESP-CODES"]
+        if self.control.get("no_uidl"):
+            lines.remove("UIDL")
         if self.control.get("login_delay") is not None:
             lines.append(f"LOGIN-DELAY {self.control['login_delay']}")
         for line in [*lines, "."]:
@@ -204,9 +220,13 @@ class _Session:
         self.reply(".")
 
     def do_list(self, argument):
-        self.listing(argument, lambda found: len(found[2]))
+        said = self.control.get("sizes", {})
+        self.listing(argument, lambda found: said.get(found[1], len(found[2])))
 
     def do_uidl(self, argument):
+        if self.control.get("no_uidl"):
+            self.reply("-ERR unknown command")
+            return
         self.listing(argument, lambda found: found[1])
 
     def do_retr(self, argument):

@@ -20,7 +20,22 @@ Placeholders are written `<like this>`. No value in this guide belongs to a real
   is enabled or running, since that service flushes every firewall rule on the machine.
   Installation masks it.
 - Memory: 4 GiB carries the product. ClamAV with its signature databases peaks at about
-  1.4 GB, and rspamd holds about 70 MiB.
+  1.4 GB, and rspamd holds about 70 MiB. Collection may take 1.5 GiB at most, above
+  what the largest message it collects takes, a snapshot 512 MiB and the submission milter
+  1 GiB, about twice what theirs takes, the run that performs requests 1600 MiB, and the pass
+  that hands mail out 2 GiB, which only an archive of a million messages numbered anew comes
+  near. Each
+  open IMAP connection takes about 4 MB more, and a mail client opens several: a hundred
+  people with four connections each need about 1.6 GB on top. The machine holds 400
+  connections at once.
+- Ubuntu installs its security updates by itself, but Canonical promises them without a
+  subscription only for the packages of its `main` repository. fail2ban, Docker with its
+  Compose plugin, `python3-milter`, `fangfrisch` and two packages of Dovecot
+  (`dovecot-pgsql` and `dovecot-flatcurve`) come from `universe`, where the promise is part
+  of [Ubuntu Pro](https://ubuntu.com/security/esm); without it a fix there may come late or
+  not at all. Pro is [free for personal use](https://ubuntu.com/pro) on up to five machines,
+  and once the machine is attached to it (`sudo pro attach`) the same automatic updates
+  install those fixes too.
 - If the root filesystem is LVM made with `sizing-policy: all`, leave at least 256 MiB
   free in the volume group.
 
@@ -54,6 +69,12 @@ installation records each filesystem's UUID in `/etc/maildivvy/disks.json`, and 
 later run finds the disks by that UUID alone. Device names that change after a reboot
 change nothing, and a run with other device paths in its settings changes nothing
 either.
+
+A store or index disk that is missing or damaged does not stop the machine from starting.
+SSH, the administration interface and health answer, and health's `host` reads FAIL and
+names the filesystem that is not mounted. Until the disk is back nobody can read mail or
+sign in to send, and nothing is collected: new mail waits at the providers. Attach the
+disk, then restart the machine.
 
 **One disk** (`single`). The store and the index are directories on the filesystem
 that holds `/srv/maildivvy`, normally the root filesystem. Nothing is formatted or
@@ -122,8 +143,9 @@ Mail clients, Postfix and the administration interface all use one certificate f
 `<mail hostname>`. Choose where it comes from with `maildivvy_cert_mode`.
 
 **ACME** (`acme`, the default). The certificate is issued by Let's Encrypt over DNS-01
-through [lego](https://go-acme.github.io/lego/), and renewed by a daily timer 30 days
-before it expires. lego writes the challenge record through your DNS provider's API, at
+through [lego](https://go-acme.github.io/lego/), and renewed by a daily timer with about
+a third of its lifetime left: 30 days of today's 90, about 21 of the 64 Let's Encrypt
+gives from 10 February 2027. lego writes the challenge record through your DNS provider's API, at
 the first issuance and at every renewal, so the machine keeps the provider's credentials.
 
 - Set `maildivvy_acme_dns_provider` to lego's code for your provider, such as `desec`,
@@ -143,6 +165,10 @@ the first issuance and at every renewal, so the machine keeps the provider's cre
   that you gave every credential your provider needs, since some providers list
   alternatives (a token, or a key with an address): a missing one fails step 5 inside
   lego, with lego's own message.
+- Some providers take the path of a file as a credential (TransIP's private key, Akamai's
+  `.edgerc`, Azure's client certificate). Keep such a file in `/etc/lego/`, owned by root.
+  The renewal runs in a service that sees nothing of `/root`, `/home`, `/run/user`, `/tmp` or `/var/tmp`, so step 5
+  refuses a path there, and a file that only another account may read.
 - **deSEC is the provider Maildivvy is tested with.** Any other provider is reported as
   untested in step 5's output. It works the same way, but read the first issuance, and
   the first renewal a couple of months later (health's `tls` subsystem), yourself.
@@ -157,6 +183,10 @@ the first issuance and at every renewal, so the machine keeps the provider's cre
   provider may need another wait: `maildivvy_acme_dns_propagation_timeout` and
   `maildivvy_acme_dns_polling_interval`, role defaults you may override in the settings
   file (§ 2).
+- A renewed certificate is published, and Dovecot, Postfix and the interface's proxy read
+  it, in the same run. When that does not succeed (a proxy whose configuration no longer
+  loads, say), the run fails, health reads `tls/renewal` FAIL, and each daily run tries
+  again until it does. `sudo maildivvy-cert deploy` tries at once.
 - An issuance takes several minutes, most of it waiting for propagation. Step 5 sitting
   on "Issue the certificate" is normal.
 - **If the first issuance fails**, lego says why, and the run stops at step 5. The usual
@@ -226,10 +256,10 @@ their sections above.
 | `maildivvy_hostname` | yes | the short hostname of the machine these settings are for. Step 1 compares it with the machine's own hostname and refuses a mismatch, so settings aimed at the wrong machine change nothing. The install never sets the hostname | `[a-z0-9-]`, one label |
 | `maildivvy_cert_name` | yes | the mail name: the name clients connect to, which the certificate carries. Postfix also uses it as its own name | `<mail hostname>`, lower case, two labels or more |
 | `maildivvy_vmail_uid`, `maildivvy_vmail_gid` | yes | the fixed ids of `vmail`, the store's owner. Keep them the same on every rebuild of one deployment, or a restored store belongs to nobody. A re-run with other ids is refused | a number from 100 to 999 |
-| `maildivvy_admin_networks` | yes | the only sources SSH and the interface accept, and the networks the ban and the rate limits never touch | a list of CIDR networks with no host bits set, such as `["<network>/<prefix>"]`; one wider than /16 (IPv4) or /48 (IPv6) must be a private range, and none wider than /8 (IPv4) or /7 (IPv6), the widest private ranges |
+| `maildivvy_admin_networks` | yes | the only sources SSH and the interface accept, and the networks the ban and the rate limits never touch | a list of CIDR networks with no host bits set, each once, such as `["<network>/<prefix>"]`; one wider than /16 (IPv4) or /48 (IPv6) must be a private range, and none wider than /8 (IPv4) or /7 (IPv6), the widest private ranges |
 | `maildivvy_firewall_confirmation` | no, default `new-session` | how the firewall steps learn you can still log in before they cancel the timer that would put the old rules back: `new-session` opens a new SSH session through the new rules (an install from another machine); `ssh-login` waits for your new SSH login from `maildivvy_admin_ssh_source`; `console` confirms nothing and says so, if you work from the console only. An install run on the machine itself cannot use `new-session` | `new-session`, `ssh-login` or `console` |
 | `maildivvy_admin_ssh_source` | with `ssh-login` | the address you log in from over SSH. It must be inside an administrator network | one IP address |
-| `maildivvy_container_pool` | no, default `172.16.0.0/12` | the range the container firewall block treats as containers. It must not overlap an administrator network | one CIDR network |
+| `maildivvy_container_pool` | no, default `172.16.0.0/12` | the range the container firewall block treats as containers. It must hold the network Docker gives the spam scanner, and overlap no administrator network: if yours is inside the default, give that one network (`docker network inspect maildivvy_default` on an installed machine, `172.18.0.0/16` as a rule); the installer names it when the range misses it | one CIDR network |
 | `maildivvy_breakglass_password` | yes | the break-glass password (§ 4). Stored only as a hash | 15 characters or more |
 | `maildivvy_backup_keep` | no, default 8 | how many backup runs are kept, counted and never aged | 1 to 1000 |
 | `maildivvy_backup_store_copy` | no, default none | your command that copies the mail store and the backup run off the machine, run as root inside each backup ([administration guide § 1](administration.md#1-backup-and-restore)) | one line of shell |
@@ -338,7 +368,9 @@ It works in this order, and stops at the first thing that is wrong:
    same version again or upgrades ([upgrades](administration.md#upgrades)). A refusal
    here changes nothing.
 2. **Ansible.** It installs `ansible-core` from the Ubuntu archive, the version the
-   installation is tested with.
+   installation is tested with. From here to its end Ubuntu's own automatic upgrades are
+   held, since one would restart the database under a step: one that is running already is
+   waited for, half an hour at most, and they go on when the run ends, however it ends.
 3. **Settings.** It reads `/etc/maildivvy/install.yml` (§ 2). When there is none, it asks
    for the settings in turn: the mail name, one number for both `vmail` ids, the disks
    (with each disk's size and model shown), the administrator networks, how the firewall
@@ -351,7 +383,8 @@ It works in this order, and stops at the first thing that is wrong:
 4. **Secrets.** It asks for the break-glass password, twice, and in `acme` mode for your
    DNS provider's credential names and each value. Nothing you type is shown. The secrets
    are handed to the run in a root-only file in memory, under `/run`, which is removed as
-   soon as the run has read it. The break-glass password is stored only as its hash, and
+   soon as the run has read it, and no step writes them to the disk while it runs. The
+   break-glass password is stored only as its hash, and
    the DNS credentials only as [the certificate section](#the-certificate) says.
 5. **The steps.** It runs the nineteen steps on the machine and prints a line per step,
    what a step says to you, and a failure's message. The whole output is kept in
@@ -363,6 +396,8 @@ It works in this order, and stops at the first thing that is wrong:
    mailbox is enabled.
 
 Run it again at any time: a step that finds its work done proves it and changes nothing.
+Each run reads the distribution's package lists anew first. Should a package still answer
+`404 Not Found`, a security update replaced it during the run: run the installer again.
 
 **The firewall steps wait for you.** A run on the machine has no session of its own that
 crosses the firewall, so `maildivvy_firewall_confirmation` cannot be `new-session` there.
@@ -453,6 +488,13 @@ which re-runs those steps alone ([the roles' README](../ansible/README.md)), rec
 nothing. `--tags` exists only for a control-machine run; `maildivvy-install` always runs
 every step.
 
+One run at a time has the machine: a control-machine run is refused while
+`maildivvy-install` or another control-machine run goes, and they are refused beside it. A
+run that you interrupt, or that loses the machine, keeps holding it for up to six hours. The
+next run then says so and names the command that ends the hold, to be run on the mail
+machine once you know that the first run is over:
+`sudo systemctl stop maildivvy-install-hold.service`.
+
 ### Reading the step proofs
 
 The run is the nineteen steps of [the architecture § Installation](architecture.md#installation),
@@ -470,7 +512,9 @@ in order. Every step reads its own result back before the next starts.
   no mail to search). It prints each WARN it accepted. A newer rspamd release than the
   one this version pins is printed too and does not stop the run: health reads it FAIL
   afterwards, which says to repin
-  ([administration guide § 3](administration.md#3-health)).
+  ([administration guide § 3](administration.md#3-health)). Nor does Docker Hub when it
+  cannot be asked for one, or DNS when it does not answer for ClamAV's current release:
+  both scanners are already on the machine.
 - **Steps 18 and 19** prove the ban and then open 993 and 465. If any of their proofs
   fails, both ports are closed again and the run stops naming the proof. Step 19 ends
   with `PUBLISHED: NOW PROVE IT FROM OUTSIDE` and the command that runs the outside probe
@@ -485,8 +529,9 @@ The installation ends empty: no domain, person or external mailbox.
 
 Open `https://<mail hostname>/` from an administrator network. Sign in as `break-glass`
 with `maildivvy_breakglass_password`. Every act of a break-glass session is journaled as
-break-glass. Break-glass is for the day the accounts table cannot be used; use it now to
-create the first administrator, then sign out.
+break-glass. Break-glass is for the day no administrator can sign in, today included: use
+it now to create the first administrator, then sign out. It is no way around a broken
+database, which every page of the interface reads.
 
 To change the break-glass password, run the installation again with a new value. That
 ends every open break-glass session.
@@ -518,6 +563,13 @@ within about a minute.
 The person's mail client uses `<mail hostname>` for both IMAP (993) and submission
 (465), implicit TLS on both, with the login `<login>@<label>` and the one password.
 
+**Blocking** a person (their page, **State**) refuses their login at once and ends the mail
+sessions they have open at the pipeline's next run, within about a minute; mail keeps
+arriving for them. A new password does the same to the sessions open under the old one. If
+the page says the pipeline could not do it, block the person, or set the password, again.
+Sending stops at once in both cases: a mail client already connected on 465 is refused at its
+next message, and after a new password it is disconnected and has to sign in with that one.
+
 ### An external mailbox
 
 **External mailboxes → Add external mailbox.** This is the provider mailbox the domain's
@@ -537,7 +589,12 @@ refuse an IP address for either host.
 - The POP3 or IMAP port is implicit TLS, never STARTTLS. Left empty, it is the protocol's
   own: 995 for POP3, 993 for IMAP. An SMTP port of 465 is sent with implicit TLS; any
   other SMTP port, such as 587, uses STARTTLS.
-- Changing either host clears the stored password: type it again.
+- Changing either host clears the stored password: type it again. The mailbox reads "not
+  checked yet" until you do.
+- When somebody else saved the same form after you opened the page, your save is refused,
+  names what changed and writes nothing. The form then holds both changes: look it over
+  and save again. A new password has to be typed again. A domain's spam policy does the
+  same.
 - Changing the POP3 login makes the fetcher treat the mailbox as new and collect its
   whole window again.
 - The relay logs in with the SMTP login, or with the POP3 or IMAP login when the SMTP
@@ -609,6 +666,14 @@ openssl s_client -connect <smtp host>:587 -starttls smtp </dev/null 2>/dev/null 
 Use `:465` without `-starttls smtp` for a provider on 465. The form takes the line as
 openssl prints it.
 
+Look at the certificate itself first (`openssl x509 -noout -subject -dates -ext
+subjectAltName` in place of the last command): if it names the server and is in date, the
+server needs no pin. The machine asks every server for its certificate by name, as this
+command does. Releases up to 0.5 did not when sending, so a shared-hosting provider
+answered with its own default certificate and mail to it waited with `Server certificate
+not verified`. If you pinned that default certificate, remove the SMTP pin after the
+upgrade: the server now answers with another, and the pin refuses it.
+
 - Setting or changing a pin clears the stored password, as changing a host does: type
   it again in Settings. A pin trusts a certificate in place of the usual checks, so the
   password must never follow a pin someone else put there. Removing a pin keeps it.
@@ -644,7 +709,7 @@ first enable:
    sudo systemctl start maildivvy-backup.service
    cat /var/lib/maildivvy/backup/status.json
    ```
-3. In what it prints, `store_copy` must be `ok`, not `none configured` and not
+3. In what it prints, `store_copy` must be `ok`, not `none configured`, `not finished` or
    `failed, exit <n>`.
 4. Check the copy itself where your command wrote it, off the machine: every file there,
    owners kept, hardlinks kept, and the run's directory beside it

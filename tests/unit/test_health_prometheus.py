@@ -16,7 +16,7 @@ import jinja2
 import pytest
 import yaml
 
-from maildivvy.health import checks, report, run
+from maildivvy.health import checks, data, report, run
 from maildivvy.health.report import FAIL, PASS, UNKNOWN, WARN, Check, Subsystem
 from maildivvy_preflight import HEALTH_USER, setting_errors, textfile_dir_errors
 from play_vars import play_vars
@@ -90,6 +90,25 @@ def test_every_subsystem_and_check_carries_the_state_the_json_gives_it():
                                for s in data["subsystems"]}
 
 
+def test_an_external_mailbox_is_named_by_its_id_in_the_metrics_and_by_its_address_elsewhere(tmp_path):
+    """The metrics are what leaves the machine: a `remote_write` would keep every address in
+    a store nobody here cleans. The label comes with the file too, for `--cached`."""
+    rows = [{"id": 7, "address": "ivan@example.org", "domain": "a", "state": "active", "frozen_since": NOW},
+            {"id": 12, "address": "olga@example.org", "domain": None, "state": "active"}]
+    whole = report.Report(NOW, [Subsystem("collection", data.judge_mailboxes(
+        rows, NOW, datetime.timedelta(minutes=30), quiet=False))])
+    path = tmp_path / "health.json"
+    report.write_json(path, whole)
+    for read in (whole, report.read_json(path, NOW, datetime.timedelta(minutes=15))):
+        metrics = report.to_prometheus(read)
+        assert "@" not in metrics and "example.org" not in metrics
+        assert parse(metrics)["maildivvy_check_state"] == {
+            (("check", "external mailbox 7"), ("subsystem", "collection")): VALUE[FAIL],
+            (("check", "external mailbox 12"), ("subsystem", "collection")): VALUE[PASS]}
+        assert [check.name for check in read.subsystems[0].checks] == ["ivan@example.org", "olga@example.org"]
+        assert "FAIL ivan@example.org: frozen" in report.text(read)
+
+
 def test_the_values_are_the_plugin_exit_codes_of_the_same_states():
     assert {state: report.exit_code(state) for state in VALUE} == VALUE
     whole = report.Report(NOW, [subsystem(f"s{v}", state) for state, v in VALUE.items()])
@@ -108,7 +127,8 @@ def test_label_values_are_escaped_as_the_exposition_format_requires(name):
     text = report.to_prometheus(whole)
     assert "\n\n" not in text.strip("\n")   # a newline in a label never breaks a line
     found = parse(text)
-    assert found["maildivvy_check_state"] == {(("check", name), ("subsystem", name)): 1}
+    # a check's name is one line before it is a label
+    assert found["maildivvy_check_state"] == {(("check", report.one_line(name)), ("subsystem", name)): 1}
     assert found["maildivvy_subsystem_state"] == {(("subsystem", name),): 1}
 
 

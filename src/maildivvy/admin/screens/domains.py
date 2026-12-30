@@ -26,7 +26,7 @@ would leave the domain in a state nobody chose in between; and what
 happens to outgoing mail too large to scan.
 """
 
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from flask import abort, g, request
 
@@ -78,10 +78,13 @@ SELECT (SELECT count(*) FROM message WHERE domain_id = %(id)s)  AS messages,
 # `(received_at, id)`, as the withheld list pages), and narrows by the day it arrived by
 # and by a piece of its sender or subject. `message_domain_received_idx` serves it: the
 # start of a page is an index bound, not a count of the rows before it.
+#
+# ⚠️ A date an older release stored past the last year Python holds is read as none: one such
+# row made every page that held it an error page.
 LIMIT = 200
 LISTING = """
-SELECT id, received_at, message_date, sender, subject, state, is_spam, spam_score,
-       archive_uid
+SELECT id, received_at,
+       CASE WHEN message_date < '9999-01-01Z' THEN message_date END AS message_date, sender, subject, state, is_spam, spam_score
   FROM message
  WHERE domain_id = %(domain)s
    AND received_at < %(until)s
@@ -112,9 +115,7 @@ UNTIL_HELP = "YYYY-MM-DD, in UTC: that day and every day before it."
 IN_FRONT = """
 {%- macro in_front(row) -%}
 {%- if row.external_id -%}
-  {%- if has_route('external_mailbox') -%}
   <a href="{{ url_for('external_mailbox', external_id=row.external_id) }}"><code>{{ row.external_address }}</code></a>
-  {%- else -%}<code>{{ row.external_address }}</code>{%- endif -%}
   {%- if row.external_state != 'active' %} <span class="badge off">disabled</span>{% endif -%}
 {%- elif row.waiting -%}
   asked to create
@@ -128,8 +129,7 @@ IN_FRONT = """
 {%- endif -%}
 {%- endmacro -%}
 {%- macro journal_link(label, text, class_) -%}
-{%- if has_route('events') -%}<a class="{{ class_ }}" href="{{ url_for('events', target=label, back='domains') }}">{{ text }}</a>
-{%- else -%}{{ text }}{%- endif -%}
+<a class="{{ class_ }}" href="{{ url_for('events', target=label, back='domains') }}">{{ text }}</a>
 {%- endmacro -%}
 {%- macro way(row) -%}
 <a href="{{ url_for('domains') }}">Domains</a> / \
@@ -151,7 +151,7 @@ LIST_PAGE = """{% extends "app.SHELL" %}
   <td>{{ in_front(row) }}</td>
   <td class="num">{{ row.mailboxes }}</td>
   <td class="num">{{ row.messages }}</td>
-  <td class="acts">{% if has_route('mailboxes') %}<a class="btn btn-sm" href="{{ url_for('mailboxes', domain=row.id) }}">Mailboxes</a>{% else %}Mailboxes{% endif %}
+  <td class="acts"><a class="btn btn-sm" href="{{ url_for('mailboxes', domain=row.id) }}">Mailboxes</a>
       {{ listing_link(row, 'btn btn-sm') }}
       {{ journal_link(row.label, 'Journal', 'btn btn-sm btn-link') }}</td>
 </tr>
@@ -247,11 +247,11 @@ Delete this domain&hellip;</a>{% endset %}
 </div>{% endblock %}"""
 
 SPAM_PAGE = """{% extends "app.SHELL" %}
-{%- from "common.SHAPES" import csrf, refused, field %}
+{%- from "common.SHAPES" import csrf, refused, field, as_shown %}
 {%- from "domains.IN_FRONT" import way %}
 {%- set heading %}Spam at <code>{{ row.label }}</code>{% endset %}
 {%- set crumbs %}{{ way(row) }} / Spam{% endset %}{% block body %}
-<form class="narrow" method="post" action="{{ url_for('domain_spam', domain_id=row.id) }}">{{ csrf() }}
+<form class="narrow" method="post" action="{{ url_for('domain_spam', domain_id=row.id) }}">{{ csrf() }}{{ as_shown(stored) }}
 {{ refused(refusal) }}
 <section class="box"><div class="box-body">
 <label class="choice"><input type="checkbox" name="reaches" value="yes"{{ ' checked' if typed.reaches }}>\
@@ -271,7 +271,7 @@ and a stored message is never rewritten.{% endset %}
 </form>{% endblock %}"""
 
 ARCHIVE_PAGE = """{% extends "app.SHELL" %}
-{%- from "common.SHAPES" import refused, field, setting %}
+{%- from "common.SHAPES" import refused, field, setting, pipeline_flash %}
 {%- from "domains.IN_FRONT" import listing_link, way %}
 {%- set heading %}<code>{{ archive }}@{{ row.label }}</code>{% endset %}
 {%- set lede %}The archive is this domain's canonical copy: every person's mailbox here is a
@@ -279,6 +279,9 @@ hardlink into it. Its login is read-only and is shared by every administrator wh
 domain, so it is what changes when one of them leaves. Nothing reminds anyone to rotate it.{% endset %}
 {%- set actions %}{{ listing_link(row, 'btn') }}{% endset %}
 {%- set crumbs %}{{ way(row) }} / Archive{% endset %}{% block body %}
+{%- if reading.failed %}
+{{ pipeline_flash(reading) }}
+{%- endif %}
 <div class="stack">
 <section class="box"><div class="box-body">
 <p>Status: {% if reading.waiting %}{{ reading.waiting }}. {{ reading.look_again }}
@@ -339,7 +342,7 @@ Newest messages</a>{% endif %}{% endset %}{% block body %}
 <tr><td>{% if message.message_date %}{{ message.message_date|moment }}
     {%- else %}<span class="muted">arrived</span> {{ message.received_at|moment }}
     <span class="row-sub"><span class="badge off">no date in the message</span></span>{% endif %}</td>
-    <td><code>{{ message.sender or '' }}</code></td><td class="wrap">{{ message.subject or '' }}</td>
+    <td class="wrap"><code>{{ message.sender or '' }}</code></td><td class="wrap">{{ message.subject or '' }}</td>
     <td class="num"><code class="message-id">{{ message.id }}</code></td>
     <td>{{ message.state }}{% if message.is_spam %} <span class="badge">spam</span>{% endif %}</td>
     <td class="num">{{ message.spam_score if message.spam_score is not none else '' }}</td></tr>
@@ -373,10 +376,9 @@ DELETE_PAGE = """{% extends "app.SHELL" %}
 {%- if row.external_id %}
 {%- set occupied %}<b>Refused: \
 <code>{{ row.external_address }}</code> sits in front of this domain.</b> Deleting the domain
-under it would take away the archive its mail is in. Delete that external mailbox first
-{%- if has_route('delete_external_mailbox') %} &mdash;
+under it would take away the archive its mail is in. Delete that external mailbox first &mdash;
 <a href="{{ url_for('delete_external_mailbox', external_id=row.external_id) }}">its deletion
-page</a> offers to take this domain along{% endif %}.{% endset %}
+page</a> offers to take this domain along.{% endset %}
 {{ refused(occupied) }}
 {%- else %}
 {%- set before %}<p>This is the largest destructive act in the interface. It removes:</p>{% endset %}
@@ -405,6 +407,32 @@ def needed(conn, domain_id):
     if row is None:
         abort(404)
     return row
+
+
+def locked(conn, domain_id):
+    """The domain to save onto (`common.lock`)."""
+    common.lock(conn, "domain", domain_id)
+    return needed(conn, domain_id)
+
+
+def policy_of(row):
+    """What the spam policy's form shows."""
+    return {"reaches": row["spam_reaches_people"], "threshold": f"{row['spam_threshold']:.2f}"}
+
+
+def policy_words(undone, stored):
+    """The refusal of a save over a policy changed since the page was read."""
+    now = {"reaches": ("spam now reaches every mailbox here" if stored["reaches"]
+                       else "spam now reaches nobody here"),
+           "threshold": f"the threshold is now {stored['threshold']}"}
+    return common.CHANGED.format(whose="The spam policy",
+                                 what=", ".join(now[name] for name in undone))
+
+
+def spam_page(row, typed, status=200, refusal=None, fault=None):
+    return app.render(f"Spam at {row['label']}", "domains.SPAM_PAGE", section="domains",
+                      status=status, row=row, typed=typed, stored=policy_of(row),
+                      refusal=refusal, fault=fault)
 
 
 # --- the screens --------------------------------------------------------------------------------
@@ -458,23 +486,23 @@ def register(app_):
     @app_.route("/domains/<int:domain_id>/spam", methods=["GET", "POST"])
     def domain_spam(domain_id):
         conn = app.connection()
-        row = needed(conn, domain_id)
         if request.method == "GET":
-            typed = {"reaches": row["spam_reaches_people"],
-                     "threshold": f"{row['spam_threshold']:.2f}"}
-            return app.render(f"Spam at {row['label']}", "domains.SPAM_PAGE", section="domains",
-                              row=row, typed=typed, refusal=None, fault=None)
+            row = needed(conn, domain_id)
+            return spam_page(row, policy_of(row))
 
+        row = locked(conn, domain_id)
         # ⚠️ the switch comes back in the position it was LEFT IN, not as the column
         # stands: a refusal must not silently undo the half of the form that parsed
         typed = {"reaches": common.checked(request.form, "reaches"),
                  "threshold": request.form.get("threshold", "")}
+        undone, both = common.changed_since(request.form, policy_of(row),
+                                            {"threshold": validate.spam_threshold})
+        if undone:
+            return spam_page(row, both, 400, policy_words(undone, policy_of(row)))
         try:
             threshold = validate.spam_threshold(typed["threshold"])
         except validate.Refused as refused:
-            return app.render(f"Spam at {row['label']}", "domains.SPAM_PAGE", section="domains",
-                              status=400, row=row, typed=typed,
-                              refusal=str(refused), fault="threshold")
+            return spam_page(row, typed, 400, str(refused), "threshold")
 
         before = {"spam_reaches_people": row["spam_reaches_people"],
                   "spam_threshold": row["spam_threshold"]}
@@ -494,7 +522,7 @@ def register(app_):
     def domain_outbound(domain_id):
         """what happens to outgoing mail too large for the antivirus to scan."""
         conn = app.connection()
-        row = needed(conn, domain_id)
+        row = locked(conn, domain_id)
         chosen = request.form.get("outbound_unscanned")
         if chosen not in ("send", "refuse"):
             return app.render(row["label"], "domains.DOMAIN_PAGE", section="domains", status=400,
@@ -521,7 +549,7 @@ def register(app_):
     def archive_password(domain_id):
         """the rotation, on the archive's own card, typed twice."""
         conn = app.connection()
-        row = needed(conn, domain_id)
+        row = locked(conn, domain_id)
         try:
             password = validate.password_twice(request.form.get("password"),
                                                request.form.get("password2"),
@@ -531,7 +559,11 @@ def register(app_):
         with conn.cursor() as cursor:
             cursor.execute("UPDATE domain SET archive_password_hash = %s WHERE id = %s",
                            (auth.make_hash(password), domain_id))
-        record(conn, "set_archive_password", row["label"], {"archive_password_set": True})
+        # a client logged in under the old password would stay in the archive otherwise
+        asked = common.ask(conn, "close_sessions", row["label"], {"domain_id": domain_id},
+                           g.identity)
+        record(conn, "set_archive_password", row["label"], {"archive_password_set": True},
+               request_id=asked)
         return common.acted("archive_card", "archive_password_set", domain_id=domain_id)
 
     @app_.get("/domains/<int:domain_id>/archive/listing")
@@ -589,8 +621,10 @@ def listing_page(conn, row):
         except validate.Refused as refused:
             fault, refusal = "until", str(refused)
         else:
-            # the next day's start in UTC, as every moment on the screens is read
-            until = datetime.combine(day + timedelta(days=1), time(), timezone.utc)
+            # the next day's start in UTC, as every moment on the screens is read; the
+            # calendar's last day has none, and nothing is after it
+            if day < date.max:
+                until = datetime.combine(day + timedelta(days=1), time(), timezone.utc)
     found = [] if refusal else common.rows(conn, LISTING, {
         "domain": row["id"], "until": until, "before": before,
         "like": like_pattern(typed["q"]), "limit": LIMIT + 1})

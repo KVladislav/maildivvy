@@ -28,11 +28,12 @@ archive's ACL itself, since a folder with no ACL file of its own keeps every rig
 (measured on 2.4.2).
 """
 
+import io
 import json
 import re
 import subprocess
 
-from maildivvy.lib import store
+from maildivvy.lib import headers, store
 
 DOVEADM = "/usr/bin/doveadm"
 TIMEOUT = 300  # seconds
@@ -42,6 +43,7 @@ ALREADY_EXISTS = "Mailbox already exists"
 ACL_OFF = ("-o", "mail_plugins/acl=no")
 ARCHIVE_ACL = ("owner", "lookup", "read", "write-seen")
 FIELD = re.compile(r"^[a-z0-9][a-z0-9.<>_-]*$")
+HEADER_FIELD = re.compile(r"^hdr\.[a-z0-9_-]+$")  # a header as it came, nothing decoded
 
 
 class DoveadmError(Exception):
@@ -139,8 +141,9 @@ def mailbox_status(login, mailbox, *fields):
     return answer[0]
 
 
-def fetch(login, mailbox, fields, *search):
-    """The records of the messages matching `search` in one mailbox, one dict each.
+def fetch(login, mailbox, fields, *search, root=store.STORE_ROOT, exists=False):
+    """The records of the messages matching `search` in one mailbox, one dict each. A caller
+    that has just read the mailbox's status says it `exists`, and it is not asked again.
 
     ⛔ A CUT ANSWER TO A UID SEARCH IS FETCHED AGAIN IN HALVES. Dovecot 2.4.2 (and 2.4.3,
     whose formatter is the same) can end a fetch's JSON in the middle of a string, exit 0
@@ -149,32 +152,65 @@ def fetch(login, mailbox, fields, *search):
     `uid <cursor+1>:*` cut the same way every minute and held a domain's pass for good,
     while every message fetched alone read whole. A half starting where the cut range
     started is cut again until it ends before the message, and the rest then start
-    elsewhere. Only a single UID still cut raises; it is the first fetch to fail on the
-    way down, so a doveadm that never answers whole costs a few dozen runs, not one per UID.
+    elsewhere.
+
+    ⛔ A MESSAGE CUT ON ITS OWN IS READ FROM ITS FILE. One message whose headers are 8 KB,
+    a quote at their end, does that however it is asked for, and any sender can make one
+    (measured on 2.4.2): it held its domain's pass for good. Its UID and storage id, in
+    which nothing is escaped, are asked for alone, and its headers read from the file under
+    `root`, as doveadm would have handed them back. A field that is no header of the file,
+    or a UID and storage id cut too, raises: that is the first fetch to fail on the way
+    down, so a doveadm that never answers whole costs a few dozen runs, not one per UID.
     """
     for field in fields:
         if not isinstance(field, str) or not FIELD.match(field):
             raise ValueError(f"fetch field {field!r} is not one lowercase word")
-    mailbox_status(login, mailbox)  # raises for a mailbox that does not exist
+    if not exists:
+        mailbox_status(login, mailbox)  # raises for a mailbox that does not exist
+    # a header searched for is somebody's text and may begin with `-`, and doveadm takes an
+    # option anywhere in its arguments
+    end = ("--",) if search[0] == "header" else ()
     try:
-        return run(("fetch",), login, " ".join(fields), "mailbox", mailbox, *search)
-    except Cut:
+        return run(("fetch",), login, *end, " ".join(fields), "mailbox", mailbox, *search)
+    except Cut as cut:
         if len(search) != 2 or search[0] != "uid":
             raise
         runs = _runs(search[1], lambda: int(mailbox_status(login, mailbox, "uidnext")["uidnext"]) - 1)
-        if _single(runs):
-            raise
-    return [record for half in _halves(runs) for record in _fetch_runs(login, mailbox, fields, half)]
+        return _uncut(login, mailbox, fields, runs, root, cut)
 
 
-def _fetch_runs(login, mailbox, fields, runs):
-    """`fetch` of the UIDs in `runs`, already known to exist; a cut answer split again."""
+def _uncut(login, mailbox, fields, runs, root, cut):
+    """The records of the UIDs in `runs`, whose one answer was `cut`: its halves fetched on
+    their own, and a single UID's read from its file."""
+    if _single(runs):
+        return [from_file(login, mailbox, fields, runs[0][0], root, cut)]
+    records = []
+    for half in _halves(runs):
+        try:
+            records += run(("fetch",), login, " ".join(fields), "mailbox", mailbox, "uid", _uid_set(half))
+        except Cut as err:
+            records += _uncut(login, mailbox, fields, half, root, err)
+    return records
+
+
+def from_file(login, mailbox, fields, uid, root=store.STORE_ROOT, cut=None, most=-1):
+    """One message's record with its headers read from its own file, as `fetch` hands them
+    back; for `cut`, a whole answer that was, raised where a field is no header of the file.
+    Of a file's first `most` bytes alone, where the caller bounds what it holds."""
+    wanted = [field for field in fields if field not in ("uid", "storageid")]
+    if not wanted or not all(HEADER_FIELD.match(field) for field in wanted):
+        raise cut or ValueError(f"not every field of {wanted} is a header")
+    account, _, domain = login.partition("@")
+    path = message_file(domain, account, mailbox, uid, root)
     try:
-        return run(("fetch",), login, " ".join(fields), "mailbox", mailbox, "uid", _uid_set(runs))
-    except Cut:
-        if _single(runs):
-            raise
-    return [record for half in _halves(runs) for record in _fetch_runs(login, mailbox, fields, half)]
+        with open(path, "rb") as file:
+            read = headers.values(headers.lines_of(file if most < 0 else io.BytesIO(file.read(most))),
+                                  [field.removeprefix("hdr.") for field in wanted])
+    except OSError as err:  # renamed since, or unreadable: the caller asks again later
+        raise DoveadmError(f"{login} {mailbox}: UID {uid}'s file: {err}") from None
+    known = {"uid": str(uid), "storageid": store.base_name(path)}
+    return {field: known[field] if field in known else read[field.removeprefix("hdr.")]
+            for field in fields}
 
 
 def _runs(uid_set, newest):

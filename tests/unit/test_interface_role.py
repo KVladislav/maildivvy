@@ -120,6 +120,20 @@ def test_the_proxy_forwards_the_host_the_browser_sent_port_included():
     assert hosts == ["Host $http_host"]
 
 
+def test_the_access_log_keeps_neither_a_query_nor_the_page_a_request_came_from():
+    # the archive's search is a GET: its query is a sender or a subject, and the browser
+    # sends the same address as the Referer of what it asks for next
+    (log,) = directives(site(), "access_log")
+    path, name = log.split()
+    assert path == f"/var/log/nginx/{variables()['maildivvy_interface_site']}.access.log"
+    text = "\n".join(line for line in site().splitlines() if not line.lstrip().startswith("#"))
+    (written,) = re.findall(rf"^log_format {re.escape(name)}\s(.*?);$", text, re.MULTILINE | re.DOTALL)
+    assert text.index("log_format") < text.index("server {")     # the http block's, not the server's
+    assert set(re.findall(r"\$\w+", written)) == {
+        "$remote_addr", "$remote_user", "$time_local", "$request_method", "$uri",
+        "$server_protocol", "$status", "$body_bytes_sent", "$http_user_agent"}
+
+
 # --- the interface's unit ---------------------------------------------------------------------
 
 

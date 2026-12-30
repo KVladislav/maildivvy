@@ -1,6 +1,7 @@
 """The delivery filter: runs BEFORE Dovecot's delivery agent, on bytes that are not a file yet.
 
     maildivvy-deliver --domain <label> [--spam-threshold 8.00] [--held-since <when>]
+    maildivvy-deliver --domain <label> --check   # reads and files nothing: could one be filed?
 
 ⛔ THE VERDICT HEADERS GO INTO THE BYTES BEFORE THE DELIVERY AGENT STORES THEM.
 Once Dovecot has stored the file, writing a header into it corrupts
@@ -42,18 +43,33 @@ through the same path up to its storage (both scanners, the marks, the store's p
 delivery agent there to run). When that fails too the fault is the machine's: the store's
 own exit 73, which holds collection, keeps the mail at the provider and is health's FAIL,
 with the fault in its line. Only when it goes through is the fault this message's,
-`EX_SOFTWARE`. A fault before the message was read is the machine's at once.
+`EX_SOFTWARE`. A fault before the message was read is the machine's at once. A filter that
+was killed cannot do any of it, nor one Python could not load: the fetch then starts another
+with `--check`, which is that same check alone (`own_check`).
+
+⛔ NO MESSAGE HOLDS THE FILTER PAST `FILTER_BOUND`. A filter still at work when the fetch's
+own grace ends is killed, and that run is a timeout, counted against no message: the next
+run asks for the same one again, for good, and over POP3 the kill loses mpop's record of
+every message delivered before it. The library's parse is bounded on its own
+(`marks.PARSE_BOUND`), and the message is then filed as one that could not be parsed; past
+the bound on the whole the filter ends as on any other fault of its own, and the bounded
+retry counts it.
 
 ⛔ THE AGENT RUNS WITH `-e`. Without it the agent answers a rejection - a
 full quota, measured - by mailing a bounce itself and exiting 0, and mpop then records
 a message nobody stored. With it a rejection is exit 77 and the message stays at the
 provider.
 
+⛔ THE AGENT IS HANDED A FILE THAT HOLDS THE WHOLE MESSAGE, NEVER A PIPE (`run_lda`).
+Down a pipe, a filter that was killed was an end of file to the agent, which stored the part
+it had read as a whole message; and a held one's next retrieval found that copy by its id and
+took it for the message.
+
 ⛔ WHILE THE ANTIVIRUS IS UNREACHABLE THE MESSAGE WAITS AT THE PROVIDER. The
 filter exits 75 (`EX_TEMPFAIL`), which mpop names in a line of its own and the fetch
 runner tells apart from every refusal; the message is not recorded as retrieved and the
 session stops. Nothing else in this program exits 75. Health goes FAIL from the first
-such refusal, and the runner records `external_mailbox.held_since`, which it renders
+such refusal, and the runner records `external_mailbox_run.held_since`, which it renders
 back here as `--held-since`: once the hold has lasted longer than the bound (an hour by
 default) the message is delivered marked *unavailable* instead, as it was before, so a
 long outage delays mail by the bound rather than stopping it.
@@ -62,7 +78,9 @@ long outage delays mail by the bound rather than stopping it.
 connection ends inside a body, mpop 1.4.23 exits without closing the pipe it was writing
 into, and this program reads end-of-file on half a message. Before it stores anything it
 asks whether mpop still waits for it (`lib/retrieval.py`); if not, it stores nothing and
-the next run brings the message whole, since mpop recorded nothing.
+the next run brings the message whole, since mpop recorded nothing. The IMAP run holds the
+message whole and says its size (`--bytes`): one of another length was cut by that
+run being killed, and is not scanned or stored either.
 
 ⛔ THE REPORT THIS MACHINE WRITES IS NEITHER SCANNED NOR GIVEN A HEADER BLOCK OF OURS.
 Scoring our own words tells us nothing and costs something specific: a
@@ -74,10 +92,12 @@ is that an absent mark reads as not spam; neither half is safe alone.
 """
 
 import argparse
+import contextlib
 import email
 import email.message
 import email.policy
 import hashlib
+import io
 import os
 import subprocess
 import sys
@@ -85,10 +105,19 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from maildivvy.deliver import marks, report
-from maildivvy.lib import doveadm, headers, retrieval, scan, store
+from maildivvy.lib import bound, doveadm, headers, retrieval, scan, store
 
 LDA = "/usr/lib/dovecot/dovecot-lda"
 LDA_TIMEOUT = 300  # seconds
+
+# Seconds one message may take, from the first scan to its last save: both scans at their
+# own bounds and the delivery agent at its own.
+FILTER_BOUND = scan.CLAMD_BOUND + scan.RSPAMD_TIMEOUT + LDA_TIMEOUT
+# Seconds for the filter's own message after a fault (`broken`), a second's work on a
+# machine that can take mail. The fetch's grace is these two and a margin.
+CHECK_BOUND = 60
+# Seconds the fetch waits for the same check in a filter of its own (`own_check`)
+OWN_CHECK_TIMEOUT = CHECK_BOUND + 30
 
 EX_TEMPFAIL = 75  # sysexits: the one exit that means "the antivirus is unreachable"
 EX_USAGE = 64
@@ -102,6 +131,9 @@ STORE_ROOM = 1 << 20  # bytes
 PROBE_TIMEOUT = 30  # seconds for the trivial doveadm call
 # the start of the line that says why; the fetch runner copies it into its journal
 STORE_SAID = "maildivvy-deliver: the archive's store cannot take mail"
+# How the filter says it files a message without the antivirus, the hold's bound past:
+# the fetch reads it, since that message's filing is no answer of the scanner's
+PAST_BOUND_SAID = "maildivvy-deliver: the antivirus has been unreachable since "
 
 DEFAULT_SPAM_THRESHOLD = 8.00  # `domain.spam_threshold`'s own default; the fetch
 # runner renders the domain's value onto the delivery line, so this is
@@ -129,6 +161,10 @@ def parse_args(argv):
                         help="how long a hold may last before mail is delivered unavailable")
     parser.add_argument("--retrieval", action="store_true",
                         help="started by the fetch for a retrieval: its pipe must be there")
+    parser.add_argument("--bytes", type=int, default=None,
+                        help="how many bytes the message is: read as another number, it was cut")
+    parser.add_argument("--check", action="store_true",
+                        help="read no message and file none: say whether one could be filed")
     parser.add_argument("--envelope-sender", "-f", default=None)
     parser.add_argument("--lda", default=LDA)
     parser.add_argument("--clamd-socket", default=str(scan.CLAMD_SOCKET))
@@ -150,8 +186,28 @@ def parsed(raw):
     """The message, for the report to quote; an empty one if it will not parse at all."""
     try:
         return email.message_from_bytes(raw, policy=email.policy.default)
+    except MemoryError:
+        raise  # the bound's to answer, not the message's
     except Exception:  # noqa: BLE001 - the report is worth more than any parse
         return email.message.EmailMessage()
+
+
+def reported(virus, marked, withheld_id, domain):
+    """The report on a withheld message, which quotes it if it can be read in time: whole, or
+    its header block alone when the whole takes more memory than a parse may."""
+    def composed(original, whole=True):
+        return report.compose(virus.verdict, original, withheld_id, domain,
+                              failed=virus.failed, whole=whole)
+
+    try:
+        with bound.deadline(marks.PARSE_BOUND, bound.OWN_WORK):
+            for whole in (True, False):
+                read = marked if whole else marks.split_header_block(marked)[0]
+                with contextlib.suppress(bound.Outgrown), bound.memory(marks.PARSE_MEMORY):
+                    return composed(parsed(read), whole)
+    except bound.Overran:
+        pass
+    return composed(None)
 
 
 def run_lda(lda, login, body, folder=None, envelope_sender=None):
@@ -160,13 +216,43 @@ def run_lda(lda, login, body, folder=None, envelope_sender=None):
     The archive is read-only to its own login (`owner lookup read write-seen`), which
     binds the delivery agent too, so the product's own writes run with the ACL plugin
     off - the same door the doveadm wrapper uses.
+
+    ⛔ IT READS THEM FROM A FILE, WRITTEN BEFORE IT IS STARTED: the agent then has the
+    whole message whatever becomes of this process, where a pipe ends with it. It uses such a
+    file as it is, and copied a pipe into /tmp to read it twice, so this is no second copy. A
+    message that cannot be written there is the agent's own temporary failure.
     """
     argv = [lda, "-e", *doveadm.ACL_OFF, "-d", login]
     if envelope_sender:
         argv += ["-f", envelope_sender]
     if folder:
         argv += ["-m", folder]
-    return subprocess.run(argv, input=body, capture_output=True, timeout=LDA_TIMEOUT)
+    try:
+        whole = held_whole(body)
+    except OSError as err:
+        said = f"the message could not be written for it: {named(err)}"
+        return subprocess.CompletedProcess(argv, EX_TEMPFAIL, b"", said.encode())
+    with whole:
+        return subprocess.run(argv, stdin=whole, capture_output=True, timeout=LDA_TIMEOUT)
+
+
+def held_whole(body):
+    """A file in memory holding `body`, to be read from its start.
+
+    ⛔ Not a file in /tmp: with no room there the agent kept a message of up to 10 MiB in
+    memory and stored it (measured), and a file there would have refused it.
+    """
+    # Unbuffered: a buffered one tries again on closing to write what did not fit, and raises
+    whole = open(os.memfd_create("message"), "w+b", buffering=0)
+    try:
+        left = memoryview(body)
+        while left:
+            left = left[whole.write(left):]
+        whole.seek(0)
+    except BaseException:
+        whole.close()
+        raise
+    return whole
 
 
 def existing(path):
@@ -254,19 +340,25 @@ def withheld_id_of(raw):
     the copy it already stored. Two retrievals that differ only in their Received
     fields are one message.
     """
-    head, separator, rest = marks.split_header_block(raw)
-    kept, received = [], False
-    for line in head.splitlines(keepends=True):
+    head = marks.split_header_block(raw)[0]
+    digest, received = hashlib.sha256(), False
+    for line in io.BytesIO(head):  # ⛔ none of them kept (`marks.mark_subject`)
         if line[:1] not in (b" ", b"\t"):
-            received = line.lower().startswith(b"received:")
+            received = headers.name_of(line) == b"received"
         if not received:
-            kept.append(line)
-    return hashlib.sha256(b"".join(kept) + separator + rest).hexdigest()[:32]
+            digest.update(line)
+    digest.update(memoryview(raw)[len(head):])
+    return digest.hexdigest()[:32]
 
 
-def already_withheld(archive, withheld_id):
-    """Does the archive's quarantine already hold the copy with this id?"""
-    records = doveadm.fetch(archive, store.QUARANTINE, ["uid", headers.WITHHELD_FIELD], "all")
+def already_withheld(archive, withheld_id, root=store.STORE_ROOT):
+    """Does the archive's quarantine already hold the copy with this id?
+
+    ⛔ Asked by UID, never `all`: a cut answer is fetched again only when it was asked for
+    by UID (`lib/doveadm.py`), and one held message can cut every answer it is in.
+    """
+    records = doveadm.fetch(archive, store.QUARANTINE, ["uid", headers.WITHHELD_FIELD],
+                            "uid", "1:*", root=root)
     return any(headers.first_line(record.get(headers.WITHHELD_FIELD)) == withheld_id
                for record in records)
 
@@ -283,6 +375,16 @@ def abandoned(watched):
         return False
     sys.stderr.write("maildivvy-deliver: the retrieval ended before this message did; "
                      "nothing was stored, and the next fetch brings it whole\n")
+    return True
+
+
+def cut(raw, size):
+    """True when the message read is not of the size the IMAP run said: that run
+    was killed while handing it over, and its mark did not move, so nothing is lost."""
+    if size is None or len(raw) == size:
+        return False
+    sys.stderr.write(f"maildivvy-deliver: {len(raw)} of the {size} bytes of this message "
+                     "came; nothing was stored, and the next fetch brings it whole\n")
     return True
 
 
@@ -306,8 +408,7 @@ def marked_up(raw, virus, args):
     # quotes the marked bytes, so a message that is both infected and spam is named in
     # its report with the mark its held copy carries.
     withheld_id = withheld_id_of(raw) if virus.withheld else None
-    text = report.compose(virus.verdict, parsed(marked), withheld_id, args.domain,
-                          failed=virus.failed) if withheld_id else None
+    text = reported(virus, marked, withheld_id, args.domain) if withheld_id else None
 
     body = marks.insert_headers(marked, marks.verdict_headers(
         verdict=virus.verdict, detail=virus.detail, score=score.score, action=score.action,
@@ -319,9 +420,10 @@ def broken(args):
     """Why no message could be filed now, or None: CANNED through the message's path up to
     its storage, which it never reaches."""
     try:
-        marked_up(CANNED, scan.scan_virus(CANNED, path=args.clamd_socket), args)
-        held = store_failure(args.domain, None, len(CANNED))
-    except Exception as err:  # noqa: BLE001 - what fails on any message is the machine's
+        with bound.deadline(CHECK_BOUND):
+            marked_up(CANNED, scan.scan_virus(CANNED, path=args.clamd_socket), args)
+            held = store_failure(args.domain, None, len(CANNED))
+    except (Exception, bound.Overran) as err:  # noqa: BLE001 - what fails on any message is the machine's
         return named(err)
     if held is not None:
         return held
@@ -331,8 +433,9 @@ def broken(args):
 
 
 def fault(args, err):
-    """The exit for an exception nothing here expected: the machine's hold when a
-    message of the filter's own fails too, and this message's refusal when it does not."""
+    """The exit for an exception nothing here expected, the bound on the whole
+    included: the machine's hold when a message of the filter's own fails too, and this
+    message's refusal when it does not."""
     said = named(err)
     sys.stderr.write(f"maildivvy-deliver: the filter failed on this message ({said})\n")
     why = broken(args)
@@ -343,17 +446,42 @@ def fault(args, err):
     return holding(f"the delivery filter fails on any message: {said}; its own check: {why}")
 
 
+def own_check(argv):
+    """Why the filter started as `argv` can file no message now, or None when it can: `broken`
+    in a filter of its own, for the fetch to ask after one that ended without an answer."""
+    try:
+        done = subprocess.run([*argv, "--check"], stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=OWN_CHECK_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return f"its own check gave no answer in {OWN_CHECK_TIMEOUT:g} s"
+    except OSError as err:
+        return f"its own check could not be started: {named(err)}"
+    if done.returncode == 0:
+        return None
+    said = done.stderr.decode("utf-8", "replace").strip().splitlines()
+    return said[-1] if said else f"its own check ended with {done.returncode}"
+
+
 def main(argv=None):
     args = parse_args(argv)
+    if args.check:
+        why = broken(args)
+        if why is None:
+            return 0
+        sys.stderr.write(f"maildivvy-deliver: no message can be filed: {why}\n")
+        return EX_CANTCREAT
     try:
         # before anything else is started, so no child of ours holds the write end either
         watched = retrieval.watch(expected=args.retrieval)
         raw = sys.stdin.buffer.read()
     except Exception as err:  # noqa: BLE001 - no message was read: the fault is the machine's
         return holding(f"the delivery filter failed before reading the message: {named(err)}")
+    if cut(raw, args.bytes):
+        return EX_IOERR
     try:
-        return filed(args, watched, raw)
-    except Exception as err:  # noqa: BLE001 - `fault` tells the machine's from the message's
+        with bound.deadline(FILTER_BOUND):
+            return filed(args, watched, raw)
+    except (Exception, bound.Overran) as err:  # noqa: BLE001 - `fault` tells the machine's from the message's
         return fault(args, err)
 
 
@@ -373,8 +501,7 @@ def filed(args, watched, raw):
             sys.stderr.write(f"maildivvy-deliver: the antivirus is unreachable "
                              f"({virus.detail}); holding this message at the provider\n")
             return EX_TEMPFAIL
-        sys.stderr.write("maildivvy-deliver: the antivirus has been unreachable since "
-                         f"{args.held_since}, past the {args.hold_bound_seconds:.0f}-second "
+        sys.stderr.write(f"{PAST_BOUND_SAID}{args.held_since}, past the {args.hold_bound_seconds:.0f}-second "
                          "bound; delivering this message marked unavailable\n")
 
     body, text, withheld_id = marked_up(raw, virus, args)

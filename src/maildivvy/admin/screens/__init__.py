@@ -1,4 +1,5 @@
-"""The screens: one module per section, each registering its own routes.
+"""The screens: one module per section, each registering its own routes. `common` is what
+they share, and `snapshots` a part of `external`'s page.
 
 ⚠️ **Nothing is imported here.** `app.create_app` imports each screen module and calls
 its `register(app)` after the shell exists. Importing them from this file would make

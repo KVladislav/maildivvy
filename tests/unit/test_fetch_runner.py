@@ -12,12 +12,16 @@ import io
 import json
 import os
 import signal
+import subprocess
+import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from maildivvy.fetch import credential, locks, outcome, render, runner
+from maildivvy.health import data
 from maildivvy.lib import config, retrieval
 
 
@@ -189,10 +193,9 @@ def test_the_snapshots_rows_are_active_imap_rows_with_a_snapshot_under_way_or_as
     for query in (runner.TO_SNAPSHOT, runner.TO_SNAPSHOT_ONE):
         assert query.startswith(runner.COLUMNS)
         predicate = " ".join(query.replace(runner.COLUMNS, "").split())
+        assert predicate.startswith("JOIN external_mailbox_snapshot s ")   # no row, no snapshot
         assert "e.state <> 'deactivated'" in predicate and "e.protocol = 'imap'" in predicate
-        assert "snapshot_status IN ('pending', 'running', 'paused')" in predicate
-        assert ("snapshot_status IS NULL AND e.snapshot_requested_at > "
-                "coalesce(e.snapshot_finished_at, '-infinity')") in predicate
+        assert "s.status IN ('asked', 'pending', 'running', 'paused')" in predicate
     assert runner.TO_SNAPSHOT_ONE.endswith("AND e.id = %s")
 
 
@@ -302,6 +305,22 @@ class Connection:
         self.closed = True
 
 
+def test_a_mailbox_that_failed_is_one_line_of_the_journal_whatever_its_provider_said(
+        monkeypatch, capsys):
+    """The next run writes over the row, so why a fetch failed could be read nowhere. The
+    detail quotes the provider: what it says begins no line and reaches no terminal."""
+    mailbox = SimpleNamespace(target="Ivan.P@example.org")
+    refused = outcome.Outcome("auth_failed", None, "mpop: no\r\nmaildivvy-fetch: a@b: maildivvy: \x1b[2J")
+    for result in (outcome.Outcome("error", "timeout", "timed out after 900 s"), refused,
+                   outcome.Outcome("ok", None, None), outcome.Outcome("no_new_mail", None, "no messages")):
+        monkeypatch.setattr(runner, "bounded_retry", lambda *a, said=result: said.status)
+        assert runner.record(None, mailbox, None, None, None, result) == result.status
+    assert capsys.readouterr().err == (
+        "maildivvy-fetch: Ivan.P@example.org: error: timeout: timed out after 900 s\n"
+        "maildivvy-fetch: Ivan.P@example.org: auth_failed: mpop: no  maildivvy-fetch: a@b: "
+        "maildivvy:  [2J\n")
+
+
 def test_a_run_with_no_external_mailboxes_exits_zero_and_prints_nothing(monkeypatch, capsys):
     monkeypatch.setattr(runner.db, "connect", lambda *a, **k: Connection([]))
     assert runner.main([]) == 0
@@ -315,9 +334,10 @@ def test_a_run_with_no_external_mailboxes_exits_zero_and_prints_nothing(monkeypa
     (["no_new_mail"], 0),
     ([runner.BUSY], 0),                # every mailbox was locked by another runner
     ([None], 0),                       # its row went while the run read the others
-    (["ok", "error"], 1),
-    (["ok", "auth_failed"], 1),        # counting only `error` survived every earlier test
-    (["auth_failed", "no_new_mail"], 1),
+    # not 1, which is a crash's: health reads from the code that the run came to its end
+    (["ok", "error"], runner.EX_UNAVAILABLE),
+    (["ok", "auth_failed"], runner.EX_UNAVAILABLE),   # counting only `error` survived every earlier test
+    (["auth_failed", "no_new_mail"], runner.EX_UNAVAILABLE),
 ])
 def test_a_run_exits_non_zero_when_any_mailbox_failed(monkeypatch, statuses, code):
     rows = [(i, None, f"a{i}@x.test", "p.x.test", 995, "alpha", 14, f"a{i}@x.test", 8.00, None,
@@ -334,7 +354,6 @@ def test_slow_mailboxes_are_all_collected_across_runs_the_least_recently_collect
     """Five mailboxes that each take 1,200 s: a run starts none that could end past its
     bound, and the next run starts with the ones left, as the query's order gives them,
     never at the lowest id again."""
-    assert runner.TO_FETCH.endswith(" ORDER BY e.last_fetch_at NULLS FIRST, e.id")
     clock = [0.0]
     monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
     last = dict.fromkeys(range(1, 6))   # never collected
@@ -357,9 +376,82 @@ def test_slow_mailboxes_are_all_collected_across_runs_the_least_recently_collect
         clock[0] += 60
         assert runner.main([]) == 0
         runs.append(list(taken))
-    # 1,200 s, then 2,400 s: a third could end at 3,600 + 1,480 s, past the run's 3,300
+    # 1,200 s, then 2,400 s: a third could end at 3,600 + 1,540 s, past the run's 3,300
     assert runs == [[1, 2], [3, 4], [5, 1]]
     assert "no time is left in this run for 3 mailbox(es)" in capsys.readouterr().err
+
+
+class Died(BaseException):
+    """The process killed where it stood, by the unit's memory bound or its timeout."""
+
+
+def three_mailboxes(database, protocol="pop3"):
+    """Three mailboxes with a domain each, collected in the order of their ids an hour ago."""
+    ids = []
+    for n, name in enumerate(("anna", "boris", "clara")):
+        address = f"{name}@{name}.example"
+        ids.append(database.value(
+            "INSERT INTO external_mailbox (address, address_canonical, pop3_host, smtp_host, "
+            "protocol, keep_at_provider, state) "
+            "VALUES (%s, %s, 'mail.example', 'mail.example', %s, %s, 'active') RETURNING id",
+            (address, address, protocol, protocol == "imap")))
+        database.sql("INSERT INTO domain (label, external_mailbox_id, archive_password_hash) "
+                     "VALUES (%s, %s, '{SHA512-CRYPT}$6$x')", (name, ids[-1]))
+        database.left(ids[-1], "last_fetch_at = now() - make_interval(hours => 1, secs => %s)", (-n,))
+    return ids
+
+
+def test_a_mailbox_that_killed_the_run_is_not_the_one_the_next_run_begins_with(
+        database, monkeypatch, tmp_path):
+    """⛔ Two of the three kill every run they are collected in, and write nothing on their row:
+    by their last fetch alone the first of them began every run, and nobody else was collected."""
+    anna, boris, clara = three_mailboxes(database)
+    taken, kills = [], {anna, boris}
+
+    def collect(mailbox, args, folder, hidden=()):
+        taken.append(mailbox.id)
+        if mailbox.id in kills:
+            raise Died
+        return outcome.Outcome(outcome.NO_NEW_MAIL, None, "nothing new")
+
+    monkeypatch.setattr(runner, "collect_pop3", collect)
+    monkeypatch.setattr(runner.pause, "writing", lambda **_: contextlib.nullcontext())
+    argv = ["--etc", str(database.etc), "--state-dir", str(tmp_path)]
+    runs = []
+    for _ in range(4):
+        taken.clear()
+        with pytest.raises(Died):
+            runner.main(argv)
+        runs.append(list(taken))
+    assert runs == [[anna], [boris], [clara, anna], [boris]]
+    kills.clear()
+    taken.clear()
+    (tmp_path / ".began" / "4.swp").touch()        # somebody else's file stops nothing
+    assert runner.main(argv) == 0
+    assert sorted(taken) == [anna, boris, clara] and taken[-1] == boris
+
+
+def test_a_snapshot_whose_slice_killed_the_run_is_not_the_first_of_the_next(
+        database, monkeypatch, tmp_path):
+    anna, boris, clara = three_mailboxes(database, "imap")
+    for mailbox in (anna, boris, clara):
+        database.snapshot(mailbox)
+    taken = []
+
+    def take(conn, mailbox, args):
+        taken.append(mailbox.id)
+        if mailbox.id == anna:
+            raise Died
+        return runner.snapshot.PENDING
+
+    monkeypatch.setattr(runner.snapshot, "take", take)
+    monkeypatch.setattr(runner.store, "SNAPSHOT_ROOT", tmp_path)
+    monkeypatch.setattr(runner.pause, "writing", lambda **_: contextlib.nullcontext())
+    for run in ([anna], [boris, clara, anna]):
+        taken.clear()
+        with pytest.raises(Died):
+            runner.main(["--snapshot", "--etc", str(database.etc)])
+        assert taken == run
 
 
 def test_only_the_named_mailbox_is_fetched_with_only(monkeypatch):
@@ -459,9 +551,9 @@ IMAP_ROW = (7, None, "Ivan.P@example.org", "imap.example.org", 993, "alpha", 14,
 SINCE = datetime.datetime(2026, 11, 17, 6, 0)
 SKIPPED_AT = datetime.datetime(2026, 11, 17, 7, 0)
 REFUSED_3 = outcome.Outcome(outcome.ERROR, outcome.STUCK_MESSAGE,
-                            "message 3: the delivery filter exited 74", message_level=True,
-                            retr_number=3, scanner_answered=True)
-ENOUGH = runner.IMAP_STUCK_RUNS  # the runs stopped on one message under which nothing is skipped
+                            "the server refused message 3: NO", message_level=True,
+                            retr_number=3)
+ENOUGH = runner.STUCK_RUNS  # the runs stopped on one message under which nothing is skipped
 
 
 def imap_retry(monkeypatch, tmp_path, cur, result):
@@ -494,7 +586,7 @@ def test_an_imap_message_refused_for_the_stuck_period_is_skipped_once_past_the_m
     assert imap_retry(monkeypatch, tmp_path, cur, REFUSED_3) == outcome.ERROR
     begin, (sql, params), journal, commit = cur.statements[1:]
     assert (begin, commit) == (("BEGIN", None), ("COMMIT", None))
-    assert sql.startswith("UPDATE external_mailbox SET imap_last_uid = %s, last_skip_at = now()")
+    assert sql.startswith("UPDATE external_mailbox_run SET imap_last_uid = %s, last_skip_at = now()")
     assert "skip_streak = skip_streak + 1, stuck_since = NULL, stuck_runs = 0" in sql
     assert sql.endswith("AND imap_uidvalidity = %s AND imap_last_uid < %s RETURNING last_skip_at")
     assert params == (3, "42/3", 7, 42, 3)
@@ -510,8 +602,8 @@ def test_a_second_imap_episode_with_no_success_between_freezes_and_moves_no_mark
     cur = Cursor([(SINCE, ENOUGH, 1, None, True), (SKIPPED_AT,)])
     assert imap_retry(monkeypatch, tmp_path, cur, REFUSED_3) == outcome.ERROR
     sqls = [sql for sql, _ in cur.statements]
-    assert sqls[1:3] == ["BEGIN", "UPDATE external_mailbox SET frozen_since = now() WHERE id = %s "
-                                  "RETURNING frozen_since"]
+    assert sqls[1:3] == ["BEGIN", "UPDATE external_mailbox_run SET frozen_since = now() WHERE "
+                                  "external_mailbox_id = %s RETURNING frozen_since"]
     assert journaled(cur.statements[3])[0] == "fetch_frozen" and sqls[4:] == ["COMMIT"]
     assert not any("imap_last_uid" in sql for sql in sqls)
     # and a frozen mailbox skips nothing more, however long it stays stuck
@@ -531,15 +623,17 @@ def test_an_imap_hold_never_counts_toward_the_stuck_period(database, tmp_path, c
     began two hours ago and a refusal would have skipped the message."""
     rid = database.value(
         "INSERT INTO external_mailbox (address, address_canonical, pop3_host, smtp_host, "
-        "protocol, keep_at_provider, state, imap_uidvalidity, imap_last_uid, stuck_since, "
-        "stuck_runs, last_fetch_at) VALUES ('held@example.org', 'held@example.org', "
-        "'imap.example.org', 'smtp.example.org', 'imap', true, 'active', 42, 2, "
-        "now() - interval '2 hours', 3, now() - interval '10 minutes') RETURNING id")
+        "protocol, keep_at_provider, state) VALUES ('held@example.org', 'held@example.org', "
+        "'imap.example.org', 'smtp.example.org', 'imap', true, 'active') RETURNING id")
+    database.left(rid, "imap_uidvalidity = 42, imap_last_uid = 2, stuck_runs = 3, "
+                       "stuck_since = now() - interval '2 hours', "
+                       "last_fetch_at = now() - interval '10 minutes'")
     database.sql("INSERT INTO domain (label, archive_password_hash, external_mailbox_id) "
                  "VALUES ('held', '{SHA512-CRYPT}$6$salt$hash', %s)", (rid,))
     columns = ("stuck_since, stuck_runs, skip_streak, last_skip_uidl, imap_last_uid, "
                "last_fetch_status, last_fetch_cause")
-    before = database.one(f"SELECT {columns} FROM external_mailbox WHERE id = %s", (rid,))
+    before = database.one(f"SELECT {columns} FROM external_mailbox_run WHERE external_mailbox_id = %s",
+                          (rid,))
     conn = database.connect("pipeline")
     conn.autocommit = True
     try:
@@ -551,7 +645,8 @@ def test_an_imap_hold_never_counts_toward_the_stuck_period(database, tmp_path, c
                                     result) == outcome.ERROR
     finally:
         conn.close()
-    after = database.one(f"SELECT {columns} FROM external_mailbox WHERE id = %s", (rid,))
+    after = database.one(f"SELECT {columns} FROM external_mailbox_run WHERE external_mailbox_id = %s",
+                          (rid,))
     paused_by = after[0] - before[0]
     assert datetime.timedelta(minutes=9) < paused_by < datetime.timedelta(minutes=11)
     assert after[1:5] == before[1:5] == (3, 0, None, 2)
@@ -577,8 +672,9 @@ def test_an_imap_skip_that_cannot_be_written_moves_no_mark(monkeypatch, tmp_path
     sqls = [sql for sql, _ in changed.statements]
     assert sqls[1] == "BEGIN" and sqls[3] == "ROLLBACK" and len(sqls) == 5
     assert changed.statements[4] == (
-        "UPDATE external_mailbox SET last_fetch_detail = left(coalesce(last_fetch_detail || '; ', "
-        "'') || %s, %s), last_fetch_cause = coalesce(%s, last_fetch_cause) WHERE id = %s",
+        "UPDATE external_mailbox_run SET last_fetch_detail = left(coalesce(last_fetch_detail || "
+        "'; ', '') || %s, %s), last_fetch_cause = coalesce(%s, last_fetch_cause) "
+        "WHERE external_mailbox_id = %s",
         ("message 3 not skipped: the row's mark changed during the run", outcome.DETAIL_MAX,
          None, 7))
 
@@ -605,26 +701,27 @@ NEVER_REACHED = [
 
 
 class Stuck:
-    """An IMAP row on the real schema, its mark UID 2 under UIDVALIDITY 42, and the bounded
-    retry on it as the pipeline's role runs it. `later` is the timer's wait between two
+    """An external mailbox on the real schema, an IMAP one's mark UID 2 under UIDVALIDITY 42,
+    and the bounded retry on it as the pipeline's role runs it. `later` is the timer's wait between two
     runs: it moves the row's times back, which is the same row that much later."""
 
-    def __init__(self, database, tmp_path):
+    def __init__(self, database, tmp_path, protocol="imap"):
         self.database, self.folder = database, tmp_path
         self.id = database.value(
             "INSERT INTO external_mailbox (address, address_canonical, pop3_host, smtp_host, "
-            "protocol, keep_at_provider, state, imap_uidvalidity, imap_last_uid) VALUES "
+            "protocol, keep_at_provider, state) VALUES "
             "('stuck@example.org', 'stuck@example.org', 'imap.example.org', "
-            "'smtp.example.org', 'imap', true, 'active', 42, 2) RETURNING id")
+            "'smtp.example.org', %s, true, 'active') RETURNING id", (protocol,))
+        database.left(self.id, "imap_uidvalidity = 42, imap_last_uid = 2")
         database.sql("INSERT INTO domain (label, archive_password_hash, external_mailbox_id) "
                      "VALUES ('stuck', '{SHA512-CRYPT}$6$salt$hash', %s)", (self.id,))
         self.args = runner.parse_args(["--state-dir", str(tmp_path)])
 
     def later(self, minutes):
-        self.database.sql(
-            "UPDATE external_mailbox SET stuck_since = stuck_since - make_interval(mins => %s), "
-            "last_fetch_at = last_fetch_at - make_interval(mins => %s) WHERE id = %s",
-            (minutes, minutes, self.id))
+        self.database.left(
+            self.id, "stuck_since = stuck_since - make_interval(mins => %s), "
+                     "last_fetch_at = last_fetch_at - make_interval(mins => %s)",
+            (minutes, minutes))
 
     def run(self, result):
         conn = self.database.connect("pipeline")
@@ -648,8 +745,8 @@ class Stuck:
         stuck clock has counted)."""
         return self.database.one(
             "SELECT imap_last_uid, stuck_runs, skip_streak, last_skip_uidl, "
-            "round(extract(epoch FROM now() - stuck_since) / 60)::int FROM external_mailbox "
-            "WHERE id = %s", (self.id,))
+            "round(extract(epoch FROM now() - stuck_since) / 60)::int FROM external_mailbox_run "
+            "WHERE external_mailbox_id = %s", (self.id,))
 
     def journal(self):
         return [(action, detail["stuck_runs"]) for action, detail in
@@ -730,16 +827,14 @@ def test_under_the_floor_an_imap_mailbox_is_neither_skipped_nor_frozen(monkeypat
         [(sql, params)] = cur.statements
         assert ("stuck_since = coalesce(stuck_since + greatest(now() - coalesce(last_fetch_at, "
                 "now()) - make_interval(secs => %s), interval '0'), now()), "
-                "stuck_runs = stuck_runs + 1 WHERE id = %s") in sql
-        assert params[4:] == (runner.DEFAULT_TIMEOUT, 7, runner.DEFAULT_STUCK_AFTER)
+                "stuck_runs = stuck_runs + 1 WHERE external_mailbox_id = %s") in sql
+        assert params[3:] == (runner.DEFAULT_TIMEOUT, 7, runner.DEFAULT_STUCK_AFTER)
 
 
-def test_a_pop3_mailboxs_stuck_hour_is_the_clocks_from_the_first_refusal_as_it_was(
-        monkeypatch, tmp_path):
-    """What is decided for IMAP changes nothing of a POP3 mailbox's retry: a refusal starts
-    the clock or leaves it, with no bound on the time since the last run; any other outcome
-    leaves the episode alone; and past the hour the listing session is due after any number
-    of runs."""
+def test_a_pop3_mailboxs_stuck_hour_is_the_clocks_from_the_first_refusal(monkeypatch, tmp_path):
+    """A refusal starts the clock or leaves it, with no bound on the time since the last run;
+    any other outcome leaves the episode alone; and past the hour the listing session is due
+    at the floor of runs."""
     listed = []
     monkeypatch.setattr(runner, "stuck_identifier",
                         lambda *a: listed.append(a[-1]) or (None, "the listing answered nothing"))
@@ -751,25 +846,275 @@ def test_a_pop3_mailboxs_stuck_hour_is_the_clocks_from_the_first_refusal_as_it_w
 
     refused = outcome.Outcome(outcome.ERROR, outcome.STUCK_MESSAGE, "mpop: command RETR 2 failed",
                               message_level=True, retr_number=2)
-    cur = Cursor([(SINCE, 2, 0, None, True), (1,)])
+    cur = Cursor([(SINCE, ENOUGH, 0, None, True), (1,)])
     assert retry(cur, refused) == outcome.ERROR
     assert cur.statements[0] == (
-        "UPDATE external_mailbox SET last_fetch_at = now(), last_fetch_status = %s, "
+        "UPDATE external_mailbox_run SET last_fetch_at = now(), last_fetch_status = %s, "
         "last_fetch_cause = %s, last_fetch_detail = %s, "
-        "held_since = CASE WHEN %s THEN NULL ELSE held_since END, "
         "stuck_since = coalesce(stuck_since, now()), stuck_runs = stuck_runs + 1 "
-        "WHERE id = %s RETURNING stuck_since, stuck_runs, skip_streak, frozen_since, "
+        "WHERE external_mailbox_id = %s RETURNING stuck_since, stuck_runs, skip_streak, frozen_since, "
         "now() - stuck_since >= make_interval(secs => %s)",
-        (outcome.ERROR, outcome.STUCK_MESSAGE, "mpop: command RETR 2 failed", False, 7, 3600.0))
+        (outcome.ERROR, outcome.STUCK_MESSAGE, "mpop: command RETR 2 failed", 7, 3600.0))
     assert listed == [2] and "last_listing_at = now()" in cur.statements[1][0]
 
     cur = Cursor()
     unreachable = outcome.Outcome(outcome.ERROR, outcome.UNREACHABLE, "mpop: cannot connect")
     assert retry(cur, unreachable) == outcome.ERROR
     assert cur.statements == [(
-        "UPDATE external_mailbox SET last_fetch_at = now(), last_fetch_status = %s, "
-        "last_fetch_cause = %s, last_fetch_detail = %s WHERE id = %s",
+        "UPDATE external_mailbox_run SET last_fetch_at = now(), last_fetch_status = %s, "
+        "last_fetch_cause = %s, last_fetch_detail = %s WHERE external_mailbox_id = %s",
         (outcome.ERROR, outcome.UNREACHABLE, "mpop: cannot connect", 7))]
+
+
+def test_a_pop3_message_refused_twice_with_an_outage_between_is_not_skipped(
+        database, tmp_path, monkeypatch):
+    """Refused once, seventy minutes in which the provider was away, refused once more: that
+    was the hour, and the message was skipped, and deleted at the provider in time, though
+    the next run would have had it."""
+    listed = []
+    monkeypatch.setattr(runner, "stuck_identifier", lambda *a: listed.append(a[-1]) or ("u2", None))
+    monkeypatch.setattr(runner.state_file, "record_skip", lambda *a: True)
+    refused = outcome.Outcome(outcome.ERROR, outcome.STUCK_MESSAGE, "mpop: command RETR 2 failed",
+                              message_level=True, retr_number=2)
+    box = Stuck(database, tmp_path, "pop3")
+    box.run(refused)
+    box.runs(7, outcome.Outcome(outcome.ERROR, outcome.UNREACHABLE, "mpop: cannot connect"), minutes=10)
+    box.runs(ENOUGH - 2, refused)
+    assert box.state()[1] == ENOUGH - 1 and listed == box.journal() == []
+    box.runs(1, refused)                       # the control: the tenth refusal skips it
+    assert listed == [2] and box.journal() == [("auto_skip_message", ENOUGH)]
+
+
+OUTLASTED = outcome.Outcome(outcome.ERROR, outcome.TIMEOUT, "message 3 was not whole by then",
+                            message_level=True, retr_number=3)
+
+
+def test_a_pop3_message_the_connection_always_dies_inside_is_skipped_after_the_floor_of_runs(
+        database, tmp_path, monkeypatch):
+    """No refusal in words, and a connection dies for reasons that are not the message's: past
+    the hour it is ten runs that died inside it that skip it, and no fewer. Runs that never
+    came to a message count nothing."""
+    listed = []
+    monkeypatch.setattr(runner, "stuck_identifier",
+                        lambda *a: listed.append(a[-1]) or (None, "the listing answered nothing"))
+    dropped = outcome.Outcome(outcome.ERROR, outcome.UNREACHABLE, "mpop: cannot read",
+                              message_level=True, retr_number=3)
+    box = Stuck(database, tmp_path, "pop3")
+    box.run(dropped)
+    box.runs(ENOUGH - 2, dropped, minutes=10)
+    box.runs(3, outcome.Outcome(outcome.ERROR, outcome.UNREACHABLE, "mpop: cannot connect"))
+    assert box.state()[1] == ENOUGH - 1 and listed == box.journal() == []
+    box.runs(1, dropped)
+    assert listed == [3]
+
+
+@pytest.mark.parametrize("protocol", ["imap", "pop3"])
+def test_a_message_that_outlasts_every_run_is_skipped_after_the_floor_of_runs(
+        database, tmp_path, monkeypatch, protocol):
+    """Each run spends its 900 s on message 3 and has it no nearer. That is slow far more
+    often than broken, so over POP3 too the hour alone skips nothing: ten runs that stopped
+    on it do, two and a half hours of trying."""
+    listed = []
+    monkeypatch.setattr(runner, "stuck_identifier",
+                        lambda *a: listed.append(a[-1]) or (None, "the listing answered nothing"))
+    box = Stuck(database, tmp_path, protocol)
+    box.run(OUTLASTED)
+    box.runs(ENOUGH - 2, OUTLASTED, minutes=18)
+    counted = (15 if protocol == "imap" else 18) * (ENOUGH - 2)
+    assert box.state() == (2, ENOUGH - 1, 0, None, counted) and listed == box.journal() == []
+    box.runs(1, OUTLASTED, minutes=18)
+    if protocol == "imap":
+        assert box.state()[:4] == (3, 0, 1, "42/3")
+        assert box.journal() == [("auto_skip_message", ENOUGH)]
+    else:
+        assert listed == [3]
+
+
+@pytest.mark.parametrize("stopped", [
+    outcome.Outcome(outcome.ERROR, outcome.TIMEOUT, "timed out", delivered=True),
+    outcome.Outcome(outcome.ERROR, outcome.UNREACHABLE, "mpop: cannot read", delivered=True),
+    outcome.Outcome(outcome.ERROR, outcome.STUCK_MESSAGE, "mpop: command RETR 4 failed",
+                    message_level=True, retr_number=4, delivered=True)],
+    ids=lambda result: result.cause)
+def test_a_pop3_run_that_filed_mail_ends_the_episode_of_the_message_before(
+        database, tmp_path, monkeypatch, stopped):
+    """A slow day over a backlog: each message takes a few runs and gets through. Their runs
+    are not one message's, so no later one is skipped for the time of those before it."""
+    monkeypatch.setattr(runner, "stuck_identifier", lambda *a: pytest.fail("a listing session"))
+    box = Stuck(database, tmp_path, "pop3")
+    box.run(OUTLASTED)
+    box.runs(ENOUGH - 2, OUTLASTED, minutes=18)
+    box.runs(1, stopped, minutes=18)
+    began = (1, 0) if stopped.message_level else (0, None)
+    assert (box.state()[1], box.state()[4]) == began
+    box.runs(1, OUTLASTED, minutes=18)
+    assert box.state()[1] == began[0] + 1 and box.journal() == []
+
+
+HELD_MINUTES = ("SELECT round(extract(epoch FROM now() - held_since) / 60)::int FROM "
+                "external_mailbox_run WHERE external_mailbox_id = %s")
+
+
+@pytest.fixture
+def antivirus(monkeypatch):
+    """The antivirus as the runner's own PING finds it: `up`, and the sockets it was asked on."""
+    state = SimpleNamespace(up=False, asked=[])
+    monkeypatch.setattr("maildivvy.lib.scan.ping", lambda path: state.asked.append(path) or state.up)
+    return state
+
+
+@pytest.mark.parametrize("protocol", ["imap", "pop3"])
+@pytest.mark.parametrize("fields", [
+    {"cause": outcome.TIMEOUT}, {"cause": outcome.UNREACHABLE},
+    {"cause": outcome.STUCK_MESSAGE, "message_level": True, "retr_number": 3},
+    {"cause": outcome.STORE, "store_held": True}, {"cause": outcome.TRANSIENT, "held": True}],
+    ids=lambda fields: fields["cause"])
+def test_a_hold_ends_with_any_run_the_antivirus_answered_in(database, tmp_path, antivirus,
+                                                            protocol, fields):
+    """A run filed mail and then stopped on a later message, and the row went on saying the
+    antivirus was down, so the next outage began past the hold's bound and its mail was
+    delivered unscanned at once. A hold met after an answer is a new one, from now."""
+    box = Stuck(database, tmp_path, protocol)
+    database.left(box.id, "held_since = now() - interval '50 minutes'")
+    box.run(outcome.Outcome(outcome.ERROR, detail="stopped", **fields))
+    assert database.value(HELD_MINUTES, (box.id,)) == 50  # nothing was heard of the antivirus
+    box.run(outcome.Outcome(outcome.ERROR, detail="stopped", scanner_answered=True, **fields))
+    assert database.value(HELD_MINUTES, (box.id,)) == (0 if "held" in fields else None)
+
+
+@pytest.mark.parametrize("protocol", ["imap", "pop3"])
+@pytest.mark.parametrize("ended", [
+    outcome.Outcome(outcome.OK, None, None), outcome.Outcome(outcome.NO_NEW_MAIL, None, None),
+    outcome.Outcome(outcome.ERROR, outcome.UNREACHABLE, "mpop: cannot connect"),
+    outcome.Outcome(outcome.AUTH_FAILED, None, "mpop: authentication failed")],
+    ids=lambda result: result.cause or result.status)
+def test_a_hold_outlasts_a_run_the_antivirus_was_not_asked_in_until_it_answers(
+        database, tmp_path, antivirus, protocol, ended):
+    """The held message was filed without the antivirus, past the bound, or nothing came at
+    all: neither says it is back. Cleared all the same, health passed in the middle of the
+    outage and the next message waited the whole hour again. And a mailbox with no more
+    mail says the hold is over as soon as it is: the run asks the antivirus itself."""
+    box = Stuck(database, tmp_path, protocol)
+    database.left(box.id, "held_since = now() - interval '70 minutes'")
+    box.run(ended)
+    assert database.value(HELD_MINUTES, (box.id,)) == 70
+    antivirus.up = True
+    box.run(ended)
+    assert database.value(HELD_MINUTES, (box.id,)) is None
+    assert antivirus.asked == [box.args.clamd_socket] * 2
+    box.run(ended)
+    assert len(antivirus.asked) == 2      # with no hold on the row nobody is asked
+
+
+def test_a_hold_met_now_is_not_ended_by_a_daemon_back_a_moment_later(database, tmp_path, antivirus):
+    """The filter found the antivirus down, and a PING right after may find it up: the message
+    waits at the provider all the same, and the next run files it and ends the hold."""
+    antivirus.up = True
+    box = Stuck(database, tmp_path, "pop3")
+    database.left(box.id, "held_since = now() - interval '50 minutes'")
+    box.run(outcome.Outcome(outcome.ERROR, outcome.TRANSIENT, "held", held=True))
+    assert database.value(HELD_MINUTES, (box.id,)) == 50 and antivirus.asked == []
+
+
+def test_the_timeout_hands_back_what_mpop_said_and_the_run_names_the_message(tmp_path):
+    """What mpop printed names the message; the detail keeps none of it."""
+    script = (b"trap 'echo; echo \"mpop: operation aborted\" >&2; exit 74' TERM\n"
+              b"printf 'retrieving message 2 of 3 (1.2 GiB):   0%%\\b\\b\\b\\b'\n"
+              b"while :; do sleep 0.1; done\n")
+    args = runner.parse_args(["--state-dir", str(tmp_path / "state"), "--timeout", "1",
+                              "--mpop", stand_in_mpop(tmp_path, script)])
+    result = runner.collect_pop3(render.Mailbox(*ROW), args, tmp_path / "state" / "7")
+    assert (result.cause, result.message_level, result.retr_number) == (outcome.TIMEOUT, True, 2)
+    assert "GiB" not in result.detail and "aborted" not in result.detail
+
+
+@pytest.mark.parametrize("ends", ["exit 0", "exit 74", "exec sleep 60"])
+def test_what_a_run_lost_of_its_list_is_there_for_the_next_however_it_ended(tmp_path, capsys, ends):
+    """mpop writes its list from what the session offered: here nothing."""
+    mailbox = render.Mailbox(*ROW)
+    pair = (mailbox.pop3_host, render.login_of(mailbox))
+    folder = tmp_path / "state" / "7"
+    folder.mkdir(parents=True)
+    now = int(time.time())
+    held = f"# mpop\n 2 {' '.join(pair)}\nu1 {now - 60}\nu2 {now - 60}\n"
+    (folder / "uidls").write_text(held)
+    script = f"echo '# mpop' > {folder}/uidls\necho 'no messages'\n{ends}\n".encode()
+    args = runner.parse_args(["--state-dir", str(tmp_path / "state"), "--timeout", "1",
+                              "--mpop", stand_in_mpop(tmp_path, script)])
+    runner.collect_pop3(mailbox, args, folder)
+    assert (folder / "uidls").read_text() == held
+    # a list nobody can mend is said, and the run is what it was
+    (folder / "uidls").write_text(held)
+    script = f"echo 'not a list' > {folder}/uidls\necho 'no messages'\n".encode()
+    args.mpop = stand_in_mpop(tmp_path, script)
+    assert runner.collect_pop3(mailbox, args, folder).status == outcome.NO_NEW_MAIL
+    assert "could not be mended" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("ends", ["exit 0", "exit 74", "exec sleep 60"])
+def test_the_list_mpop_renamed_is_on_disk_when_its_run_is_over(tmp_path, monkeypatch, ends):
+    """mpop syncs the file it writes and not its directory: a power loss brought the older list
+    back, and the run's messages were filed once more."""
+    folder = tmp_path / "state" / "7"
+    folder.mkdir(parents=True)
+    script = f"echo '# new' > {folder}/new\nmv {folder}/new {folder}/uidls\n{ends}\n".encode()
+    args = runner.parse_args(["--state-dir", str(tmp_path / "state"), "--timeout", "1",
+                              "--mpop", stand_in_mpop(tmp_path, script)])
+    synced, fsync = [], os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (
+        synced.append((os.readlink(f"/proc/self/fd/{fd}"), (folder / "uidls").exists())), fsync(fd))[1])
+    runner.collect_pop3(render.Mailbox(*ROW), args, folder)
+    assert synced[-1:] == [(str(folder), True)]
+
+
+@pytest.mark.parametrize("stop, heard", [(signal.SIGTERM, True), (signal.SIGINT, True), (signal.SIGINT, False)])
+def test_a_run_stopped_by_its_unit_or_from_the_terminal_mends_the_list_before_it_ends(tmp_path, stop, heard):
+    """`systemctl stop` signals mpop with the runner, and mpop saves what the session offered
+    so far: here nothing. The runner ends by the signal, as systemd expects of a stop. An
+    interrupt never reaches mpop, in a session of its own: the runner passes it on, and a
+    person who presses it again while mpop ends changes nothing; nor does it matter that
+    nobody reads what the runner says any more (`| head`, a terminal that is gone)."""
+    mailbox = render.Mailbox(*ROW)
+    folder = tmp_path / "state" / "7"
+    folder.mkdir(parents=True)
+    held = f"# mpop\n 1 {mailbox.pop3_host} {render.login_of(mailbox)}\nu1 {int(time.time()) - 60}\n"
+    (folder / "uidls").write_text(held)
+    script = (f"trap 'echo \"# mpop\" > {folder}/uidls; exit 74' TERM\necho $$ > {tmp_path}/pid\n"
+              "while :; do sleep 0.1; done\n").encode()
+    argv = ["--state-dir", str(tmp_path / "state"), "--mpop", stand_in_mpop(tmp_path, script)]
+    run = subprocess.Popen(
+        [sys.executable, "-c", "from pathlib import Path\nfrom maildivvy.fetch import render, runner\n"
+         # ignored in whatever a shell started in the background, a test run too
+         "import signal\nsignal.signal(signal.SIGINT, signal.default_int_handler)\n"
+         f"runner.collect_pop3(render.Mailbox(*{ROW!r}), runner.parse_args({argv!r}), Path({str(folder)!r}))\n"
+         "print('went on')"],
+        env={**os.environ, "PYTHONPATH": str(Path(runner.__file__).parents[2])}, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE)
+    pid = tmp_path / "pid"
+    give_up = time.monotonic() + 10
+    while not (pid.exists() and pid.read_text().strip()):
+        assert time.monotonic() < give_up and run.poll() is None
+        time.sleep(0.05)
+    mpop = Path("/proc") / pid.read_text().strip()
+    if not heard:
+        run.stderr.close()
+    run.send_signal(stop)
+    if stop == signal.SIGTERM:
+        os.kill(int(mpop.name), signal.SIGTERM)
+    else:
+        time.sleep(0.05)
+        run.send_signal(stop)
+    try:
+        said, complained = run.communicate(timeout=30)
+        assert said == b"" and run.returncode == -stop
+        assert not heard or (b"waiting for mpop" in complained) == (stop == signal.SIGINT)
+        while mpop.exists():   # it outlives a runner that did not wait, and writes its list then
+            assert time.monotonic() < give_up, "mpop goes on, and nobody waits for it"
+            time.sleep(0.05)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(int(mpop.name), signal.SIGKILL)
+    assert (folder / "uidls").read_text() == held
 
 
 # --- the credential helper ---------------------------------------------------
@@ -862,6 +1207,62 @@ def test_a_listing_that_offers_nothing_is_a_complaint_and_never_an_empty_mailbox
     identifier, complaint = runner.stuck_identifier(
         args, tmp_path / "mpoprc", render.Mailbox(*ROW), tmp_path, None)
     assert identifier is None and "nothing" in complaint
+
+
+@pytest.mark.parametrize("number", [None, 2])
+def test_the_stuck_message_is_found_though_the_old_servers_list_holds_it(
+        monkeypatch, tmp_path, number):
+    """A mailbox collected anew from a new server that offers the old one's identifiers.
+    `u2` is refused at every run; taken for known, it was passed over for `u3`, a healthy
+    message, which the skip recorded as retrieved: never delivered, and deleted at the
+    provider after the window."""
+    mailbox = render.Mailbox(*ROW)
+    header = f" 1 {mailbox.pop3_host} {render.login_of(mailbox)}"
+    (tmp_path / "uidls").write_text(
+        f"# mpop\n 2 pop.old.example {render.login_of(mailbox)}\nu1 1700000000\nu2 1700000000\n"
+        f"{header}\nu1 1765000000\n")
+
+    class Done:
+        returncode = 0
+        stdout = "--> UIDL\n<-- +OK\n<-- 1 u1\n<-- 2 u2\n<-- 3 u3\n<-- .\n"
+        stderr = ""
+
+    monkeypatch.setattr(runner.subprocess, "run", lambda *a, **k: Done())
+    args = runner.parse_args(["--state-dir", str(tmp_path)])
+    assert runner.stuck_identifier(args, tmp_path / "mpoprc", mailbox, tmp_path, number) \
+        == ("u2", None)
+
+
+@pytest.mark.parametrize("number", [None, 3])
+def test_a_message_over_the_cap_is_never_taken_for_the_stuck_one(monkeypatch, tmp_path, number):
+    """mpop passes over u2 at every run and never records it, so it stays the first message not
+    held. Taken for the stuck one, it was written down as collected, for the provider to
+    delete after the window; and where mpop named the failing message, u3, the listing never
+    agreed with it and the mailbox stopped there for good."""
+    mailbox = render.Mailbox(*ROW)
+    (tmp_path / "uidls").write_text(
+        f"# mpop\n 1 {mailbox.pop3_host} {render.login_of(mailbox)}\nu1 1765000000\n")
+
+    class Done:
+        returncode = 0
+        stdout = (f"--> LIST\n<-- +OK\n<-- 1 20\n<-- 2 {render.POP3_CAP + 1}\n"
+                  f"<-- 3 {render.POP3_CAP}\n<-- .\n"
+                  "--> UIDL\n<-- +OK\n<-- 1 u1\n<-- 2 u2\n<-- 3 u3\n<-- .\n")
+        stderr = ""
+
+    monkeypatch.setattr(runner.subprocess, "run", lambda *a, **k: Done())
+    args = runner.parse_args(["--state-dir", str(tmp_path)])
+    assert runner.stuck_identifier(args, tmp_path / "mpoprc", mailbox, tmp_path, number) \
+        == ("u3", None)
+
+
+def test_a_state_file_that_cannot_be_read_is_the_listings_complaint(monkeypatch, tmp_path):
+    (tmp_path / "uidls").write_text("# mpop\n two words more pop.example.org\nabc 1\n")
+    monkeypatch.setattr(runner.subprocess, "run", lambda *a, **k: pytest.fail("a listing session"))
+    args = runner.parse_args(["--state-dir", str(tmp_path)])
+    identifier, complaint = runner.stuck_identifier(
+        args, tmp_path / "mpoprc", render.Mailbox(*ROW), tmp_path, None)
+    assert identifier is None and "does not parse" in complaint
 
 
 def test_the_listing_session_always_passes_keep_on(monkeypatch, tmp_path):
@@ -963,6 +1364,302 @@ def test_a_run_that_finishes_in_time_is_read_as_before(tmp_path):
     assert (done.returncode, done.stdout, done.stderr) == (74, "mpop: out\n", "mpop: err\n")
 
 
+def stand_in_mpop(tmp_path, script):
+    """A program run in mpop's place: a shell script, bytes in any charset included."""
+    mpop = tmp_path / "mpop"
+    mpop.write_bytes(b"#!/bin/sh\n" + script)
+    mpop.chmod(0o755)
+    return str(mpop)
+
+
+REFUSED_IN_CP1251 = "mpop: server message: [AUTH] Неверный пароль".encode("cp1251")
+
+
+def two_mailboxes(monkeypatch, tmp_path, script):
+    """A timed run over two POP3 mailboxes, one after the other: (the exit code, what was
+    written on each row)."""
+    rows = [(i, *ROW[1:]) for i in (1, 2)]
+    # the listing, then for each: try-lock taken, its row again, no carry waits, its password; unlock
+    cur = Cursor([rows, *(answer for row in rows
+                          for answer in ((True,), row, None, ("hunter2",), (True,)))])
+    conn = Connection([])
+    conn.cursor_ = cur
+    monkeypatch.setattr(runner.db, "connect", lambda *a, **k: conn)
+    code = runner.main(["--state-dir", str(tmp_path / "state"),
+                        "--mpop", stand_in_mpop(tmp_path, script)])
+    return code, {params[-1]: params[:-1] for sql, params in cur.statements
+                  if sql.startswith("UPDATE external_mailbox")}
+
+
+def test_a_provider_that_answers_in_another_charset_fails_its_own_mailbox_alone(
+        monkeypatch, tmp_path):
+    """A refusal worded in cp1251 was read as strict UTF-8: the run ended in a traceback
+    with nothing written on the row, so that mailbox was the first of every run after and no
+    other was collected again."""
+    code, written = two_mailboxes(monkeypatch, tmp_path, b'case "$3" in *1) echo "'
+                                  + REFUSED_IN_CP1251 + b'" >&2; exit 77;; esac\n')
+    assert code == runner.EX_UNAVAILABLE
+    status, cause, detail = written[1]
+    assert (status, cause) == ("auth_failed", None)
+    assert detail.startswith("mpop: server message: [AUTH] ") and "\N{REPLACEMENT CHARACTER}" in detail
+    assert written[2][0] == "ok"
+
+
+def test_a_pop3_server_that_repeats_the_password_has_its_words_kept_nowhere(
+        monkeypatch, tmp_path, capsys):
+    """The row's detail is on a screen and in every backup, and the run's own words are in the
+    journal. The IMAP client looked for the password in an answer, and this side did not."""
+    code, written = two_mailboxes(
+        monkeypatch, tmp_path, b"""case "$3" in *1)
+        echo 'mpop: authentication failed (method USER)' >&2
+        echo 'mpop: POP3 server message: -ERR unknown command: PASS hunter2' >&2; exit 77;; esac\n""")
+    assert code == runner.EX_UNAVAILABLE and written[2][0] == "ok"
+    assert written[1] == ("auth_failed", None, "mpop: authentication failed (method USER); mpop: "
+                          "(its answer repeated the password and is not kept)")
+    said = capsys.readouterr()
+    assert "auth_failed" in said.err and "hunter2" not in said.err + said.out
+
+
+def test_a_pop3_mailboxs_own_fault_is_on_its_row_and_the_next_is_still_collected(
+        monkeypatch, tmp_path):
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "1").write_text("a file where its state directory should be")
+    code, written = two_mailboxes(monkeypatch, tmp_path, b"exit 0\n")
+    assert code == runner.EX_UNAVAILABLE
+    status, cause, detail = written[1]
+    assert (status, cause) == ("error", "transient") and "FileExistsError" in detail
+    assert written[2][0] == "ok"
+
+
+# --- a POP3 message over the cap is passed over and named ------------------------------
+
+
+class Large:
+    """A POP3 mailbox on the real schema whose provider holds what `offers` says, [(identifier,
+    size)], and a stand-in for mpop that passes over what is above its `skipsize`, prints what
+    1.4.23 prints and records nothing of it. `sessions` is one letter each: `l` for a
+    listing, `f` for a fetch."""
+
+    def __init__(self, database, tmp_path):
+        self.database, self.folder = database, tmp_path
+        self.id = database.value(
+            "INSERT INTO external_mailbox (address, address_canonical, pop3_host, smtp_host, state) "
+            "VALUES ('Large@example.org', 'large@example.org', 'pop.example.org', "
+            "'smtp.example.org', 'active') RETURNING id")
+        database.sql("INSERT INTO domain (label, archive_password_hash, external_mailbox_id) "
+                     "VALUES ('large', '{SHA512-CRYPT}$6$salt$hash', %s)", (self.id,))
+
+    def fetch(self, *offers, ends="exit 0", listing=0):
+        over = [n for n, (_, size) in enumerate(offers, 1) if size > render.POP3_CAP]
+        said = "".join(f"skipping message {n} of {len(offers)} (reason: skipsize)\\n" for n in over)
+        block = "".join(f"<-- {n} {{}}\\n" for n, _ in enumerate(offers, 1))
+        sizes, uids = (block.format(*column) for column in zip(*((s, u) for u, s in offers)))
+        script = (f"case \"$*\" in\n*--debug*) printf l >> {self.folder}/sessions\n"
+                  f"[ {listing} = 0 ] || {{ echo 'mpop: authentication failed' >&2; exit {listing}; }}\n"
+                  f"printf -- '--> LIST\\n<-- +OK\\n{sizes}<-- .\\n--> UIDL\\n<-- +OK\\n{uids}<-- .\\n' ;;\n"
+                  f"*) printf f >> {self.folder}/sessions\n"
+                  f"printf 'new: 1 message, total: 1 message\\n{said}'\n{ends} ;;\nesac\n")
+        return runner.main(["--etc", str(self.database.etc), "--only", str(self.id),
+                            "--state-dir", str(self.folder / "state"),
+                            "--mpop", stand_in_mpop(self.folder, script.encode())])
+
+    def sessions(self):
+        said = (self.folder / "sessions").read_text()
+        (self.folder / "sessions").unlink()
+        return said
+
+    def an_hour_later(self):
+        self.database.left(self.id, "last_listing_at = last_listing_at - interval '1 hour'")
+
+    def row(self, *columns):
+        return self.database.one(f"SELECT {', '.join(columns)} FROM external_mailbox_run "
+                                 "WHERE external_mailbox_id = %s", (self.id,))
+
+    def named(self):
+        return [(d["uidl"], d["size"], d["cap"]) for (d,) in self.database.sql(
+            "SELECT detail FROM audit WHERE action = 'oversize_skip_message' "
+            "AND target = 'large@example.org' ORDER BY id")]
+
+
+HUGE = render.POP3_CAP + 1
+
+
+@pytest.fixture
+def large(database, tmp_path):
+    return Large(database, tmp_path)
+
+
+def test_a_pop3_message_over_the_cap_is_named_once_and_is_no_stuck_message(large):
+    """mpop says its number alone, so a listing session finds what it is. The row and the
+    journal name it and its size; no episode is counted, no skip is recorded, since
+    nothing deletes it, and mpop's list gains nothing."""
+    assert large.fetch(("u1", 20), ("u2", HUGE)) == 0
+    assert large.sessions() == "fl"
+    assert large.row("last_fetch_status", "last_fetch_cause", "last_skip_uidl", "last_skip_at",
+                     "stuck_since", "stuck_runs", "skip_streak") == (
+        outcome.NO_NEW_MAIL, None, None, None, None, 0, 0)
+    assert large.row("oversize_skipped - 'at'", "now() - (oversize_skipped ->> 'at')::timestamptz "
+                     "< interval '1 minute'") == (
+        {"uid": "u2", "uidvalidity": None, "size": HUGE, "named": ["u2"]}, True)
+    assert large.named() == [("u2", HUGE, render.POP3_CAP)]
+    assert not (large.folder / "state" / str(large.id) / "uidls").exists()
+    # as health's own role reads it
+    conn = large.database.connect("health")
+    try:
+        with conn.cursor() as cur:
+            cur.execute(data.MAILBOXES)
+            (found,) = data.rows_of(cur.fetchall())
+    finally:
+        conn.close()
+    now, bound = datetime.datetime.now(datetime.UTC), datetime.timedelta(minutes=30)
+    warned = data.judge_mailbox(found, now, bound, False)
+    assert warned.state == "WARN" and f"message u2 of {HUGE} bytes" in warned.reading
+    # it stays "new" to mpop at every run: said on the row each time, and named once
+    for _ in range(3):
+        assert large.fetch(("u1", 20), ("u2", HUGE)) == 0
+    assert large.sessions() == "fff" and len(large.named()) == 1
+    assert "1 message(s) over the" in large.row("last_fetch_detail")[0]
+
+
+def test_each_message_over_the_cap_is_named_and_the_provider_is_listed_once_an_hour(large):
+    large.fetch(("u2", HUGE))
+    large.fetch(("u2", HUGE), ("u7", HUGE + 5), ("u9", HUGE + 7))
+    assert large.sessions() == "flf" and [u for u, _, _ in large.named()] == ["u2"]
+    large.an_hour_later()
+    first = large.row("oversize_skipped ->> 'at'")
+    large.fetch(("u2", HUGE), ("u7", HUGE + 5), ("u9", HUGE + 7))
+    assert large.sessions() == "fl"
+    assert large.named() == [("u2", HUGE, render.POP3_CAP), ("u7", HUGE + 5, render.POP3_CAP),
+                             ("u9", HUGE + 7, render.POP3_CAP)]
+    assert large.row("oversize_skipped ->> 'uid'", "oversize_skipped -> 'named'") == (
+        "u9", ["u2", "u7", "u9"])
+    assert large.row("oversize_skipped ->> 'at'") > first
+    # one gone from the provider, and nothing new: the last one's time does not move
+    last = large.row("oversize_skipped ->> 'at'")
+    large.an_hour_later()
+    large.fetch(("u7", HUGE + 5), ("u9", HUGE + 7))
+    assert large.row("oversize_skipped ->> 'at'", "oversize_skipped -> 'named'") == (
+        *last, ["u7", "u9"]) and len(large.named()) == 3
+
+
+def test_a_message_that_could_not_be_named_is_said_on_the_row_and_named_the_next_hour(large):
+    assert large.fetch(("u2", HUGE), listing=77) == 0
+    detail, skipped = large.row("last_fetch_detail", "oversize_skipped")
+    assert "not named: the listing session's login was refused" in detail and skipped is None
+    large.fetch(("u2", HUGE))
+    assert large.sessions() == "flf" and large.named() == []
+    large.an_hour_later()
+    large.fetch(("u2", HUGE))
+    assert [u for u, _, _ in large.named()] == ["u2"]
+
+
+def test_a_stuck_message_beside_a_large_one_keeps_its_hour_and_its_listing(large):
+    """Naming the large one waits while a run stops on a message: it would take the one
+    listing an hour that the skip of the stuck message needs."""
+    refused = "echo 'mpop: command RETR 3 failed' >&2; exit 76"
+    offers = (("u1", 20), ("u2", HUGE), ("u3", 20))
+    state = large.folder / "state" / str(large.id)
+    assert large.fetch(*offers, ends=refused) == 1
+    assert large.sessions() == "f" and large.named() == []
+    (state / "uidls").write_text("# mpop\n 1 pop.example.org Large@example.org\nu1 1765000000\n")
+    large.database.left(large.id, "stuck_since = now() - interval '2 hours', "
+                                  f"stuck_runs = {ENOUGH - 1}")
+    assert large.fetch(*offers, ends=refused) == 1
+    assert large.sessions() == "fl" and large.row("last_skip_uidl") == ("u3",)
+    held = (state / "uidls").read_text()
+    assert "u3 " in held and "u2" not in held
+    assert large.fetch(*offers) == 0 and large.named() == []
+    large.an_hour_later()
+    assert large.fetch(*offers) == 0
+    assert [u for u, _, _ in large.named()] == ["u2"] and large.row("last_skip_uidl") == ("u3",)
+
+
+def test_a_name_that_cannot_be_written_leaves_nothing_half_written(large, monkeypatch):
+    monkeypatch.setattr(runner, "audit", lambda *a: 1 / 0)
+    assert large.fetch(("u2", HUGE)) == 0
+    detail, skipped = large.row("last_fetch_detail", "oversize_skipped")
+    assert "not named: ZeroDivisionError" in detail and skipped is None
+    monkeypatch.undo()
+    # nor does a listing that cannot be run end the run for the mailboxes after this one
+    large.an_hour_later()
+    monkeypatch.setattr(runner, "uncollected", lambda *a: open("/nonexistent/mpop"))
+    assert large.fetch(("u2", HUGE)) == 0
+    assert "not named: FileNotFoundError" in large.row("last_fetch_detail")[0]
+    monkeypatch.undo()
+    large.an_hour_later()
+    large.fetch(("u2", HUGE))
+    assert [u for u, _, _ in large.named()] == ["u2"]
+
+
+FILTER_STARTED = "exec /opt/maildivvy/bin/maildivvy-deliver --domain alpha"
+# mpop 1.4.23's two streams when the filter is killed: read together, and half way
+KILLED_AFTER = (b"printf 'retrieving message 1 of 1 (9 bytes): 100\\n'\n"
+                b"echo 'mpop: %s failed to execute' >&2; exit 74\n" % FILTER_STARTED.encode())
+KILLED_HALF_WAY = (b"printf 'retrieving message 1 of 1 (5000000 bytes):   0'\n"
+                   b"echo 'mpop: cannot write mail: output error' >&2; exit 74\n")
+
+
+@pytest.mark.parametrize("script, says", [(KILLED_AFTER, "failed to execute; "),
+                                          (KILLED_HALF_WAY, "output error; ")])
+def test_a_filter_killed_under_mpop_counts_against_its_message_and_a_missing_one_does_not(
+        tmp_path, capsys, script, says):
+    """Killed by a signal, the filter named no exit status and the run counted against
+    nothing: the mailbox asked for the same message at every run for good. The filter's own
+    check, run after it, tells the message's from the machine's."""
+    bindir = tmp_path / "bin"
+    args = runner.parse_args(["--state-dir", str(tmp_path / "state"), "--bindir", str(bindir),
+                              "--mpop", stand_in_mpop(tmp_path, script)])
+    missing = runner.collect_pop3(render.Mailbox(*ROW), args, tmp_path / "state" / "7")
+    assert (missing.status, missing.cause) == (outcome.ERROR, outcome.STORE)
+    assert missing.store_held and not missing.message_level
+    assert "cannot take mail (its own check could not be started" in capsys.readouterr().err
+
+    bindir.mkdir()
+    deliver = bindir / "maildivvy-deliver"
+    deliver.write_text(f"#!/bin/sh\necho \"$@\" > {tmp_path}/asked\n")
+    deliver.chmod(0o755)
+    killed = runner.collect_pop3(render.Mailbox(*ROW), args, tmp_path / "state" / "7")
+    assert (killed.status, killed.cause) == (outcome.ERROR, outcome.STUCK_MESSAGE)
+    assert killed.message_level and not killed.store_held and not killed.scanner_answered
+    assert killed.detail.startswith("mpop: ") and says in killed.detail
+    assert (tmp_path / "asked").read_text() == "--domain alpha --spam-threshold 8.00 --check\n"
+
+
+def test_a_listing_and_a_check_read_an_answer_in_another_charset(monkeypatch, tmp_path):
+    """The listing that names a stuck message, and the password check."""
+    args = runner.parse_args([
+        "--state-dir", str(tmp_path), "--only", "7", "--auth-only", "--mpop",
+        stand_in_mpop(tmp_path, b'case "$*" in *--auth-only*) echo "' + REFUSED_IN_CP1251
+                      + b'"; exit 77;; esac\nprintf "%s\\n" "<-- +OK \xcf\xf0\xe8\xe2\xe5\xf2" '
+                      b'"--> UIDL" "<-- +OK" "<-- 1 abc" "<-- ."\n')])
+    assert runner.stuck_identifier(args, tmp_path / "mpoprc", render.Mailbox(*ROW), tmp_path,
+                                   1) == ("abc", None)
+    held = render.Mailbox(*ROW)
+    logs_in_with = ("the-password", held.pop3_login, held.pop3_host, held.pop3_port, held.pin, "pop3")
+    cur = Cursor([(True,), ("the-password",), logs_in_with, (True,)])
+    assert runner.run_auth_only(Conn(cur), held, args) == "auth_failed"
+    (status, detail, _), = (params for sql, params in cur.statements if sql.startswith("UPDATE"))
+    assert status == "auth_failed" and detail.startswith("mpop: server message: [AUTH] ")
+
+
+def test_a_check_of_a_silent_server_ends_with_its_verdict_though_mpop_ignores_the_stop(
+        monkeypatch, tmp_path):
+    """mpop inside a TLS handshake ends on nothing but a kill, and a check delivers
+    nothing a kill could lose: it does not wait as long for it as a collection does."""
+    monkeypatch.setattr(runner, "CHECK_GRACE", 0.2, raising=False)
+    args = runner.parse_args([
+        "--state-dir", str(tmp_path), "--only", "7", "--auth-only", "--timeout", "0.5", "--mpop",
+        stand_in_mpop(tmp_path, b"trap '' TERM\nwhile :; do sleep 0.1; done\n")])
+    held = render.Mailbox(*ROW)
+    logs_in_with = ("the-password", held.pop3_login, held.pop3_host, held.pop3_port, held.pin, "pop3")
+    cur = Cursor([(True,), ("the-password",), logs_in_with, (True,)])
+    began = time.monotonic()
+    assert runner.run_auth_only(Conn(cur), held, args) == "error"
+    assert time.monotonic() - began < 10
+    (status, detail, _), = (params for sql, params in cur.statements if sql.startswith("UPDATE"))
+    assert (status, detail) == ("error", "timed out after 0 s; mpop killed")
+
+
 def test_mpop_is_handed_both_ends_of_the_retrieval_pipe_and_the_runner_keeps_neither(tmp_path):
     """The filter can tell a message mpop finished from one it abandoned only if mpop
     alone holds the write end: the runner must not keep a copy."""
@@ -990,6 +1687,10 @@ def test_a_delivery_the_filter_could_not_check_is_carried_into_the_runners_journ
     err = capsys.readouterr().err
     assert err == (f"maildivvy-fetch: Ivan.P@example.org: maildivvy: {retrieval.UNCHECKED}: started for "
                    "a retrieval with no MAILDIVVY_RETRIEVAL\n")
+    # behind mpop's own progress line it is said from its first word, which health counts it by
+    runner.say_unchecked("Ivan.P@example.org", "retrieving message 1 of 2 (4 KiB): "
+                         f"maildivvy: {retrieval.UNCHECKED}: started\n")
+    assert capsys.readouterr().err == f"maildivvy-fetch: Ivan.P@example.org: maildivvy: {retrieval.UNCHECKED}: started\n"
     runner.say_unchecked("Ivan.P@example.org", "mpop: new: 2 messages in 4 KiB\n")
     assert capsys.readouterr().err == ""
 

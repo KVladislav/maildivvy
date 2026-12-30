@@ -1,12 +1,10 @@
 # The programs role's hook, run at step 13's place: each program task lists its own
 # configuration in maildivvy_program_files and its units in maildivvy_program_units
-# (vars/main.yml). A unit marked `enabled` is enabled and started, and read back. During
-# an upgrade (maildivvy_collection_paused, set by maildivvy-install) they are enabled and
-# left stopped: the installer paused collection and fan-out, and starts them again once
-# the new version is written. So does any run while a backup's or a restore's pause is
-# recorded: its holder starts them, and a start here would run collection inside
-# the nightly store copy or over a restore that did not complete. An upgrade's record is
-# ended by the run that finishes, which starts them here and removes it after.
+# (vars/main.yml). A unit marked `enabled` is enabled and started, and read back. Started
+# inside a pause too, an upgrade's, a backup's or a restore's: the timers run
+# nothing while its record is there. In an upgrade (maildivvy_collection_paused, set by
+# maildivvy-install) one the machine had already is left as it is, stopped if a person
+# stopped it.
 
 - name: Install each program's configuration
   ansible.builtin.template:
@@ -18,6 +16,15 @@
   loop: "{{ maildivvy_program_files }}"
   loop_control:
     label: "{{ item.dest }}"
+
+- name: Read which of the units that run the machine has already
+  ansible.builtin.stat:
+    path: "/etc/systemd/system/{{ item.src | basename | regex_replace('\\.j2$', '') }}"
+    get_checksum: false
+  loop: "{{ maildivvy_program_units | selectattr('enabled', 'defined') | selectattr('enabled') }}"
+  loop_control:
+    label: "{{ item.src | basename }}"
+  register: maildivvy_units_before
 
 - name: Install each program's systemd unit
   ansible.builtin.template:
@@ -49,28 +56,14 @@
   when: maildivvy_units_written is changed
     or 'yes' in maildivvy_units_stale.results | map(attribute='stdout') | list
 
-- name: Read whether a backup's or a restore's pause is recorded
-  ansible.builtin.stat:
-    path: "{{ maildivvy_backup_pause_record }}"
-    get_checksum: false
-  register: maildivvy_backup_pause
-
-- name: Say that the timers are left to the pause that holds them
-  ansible.builtin.debug:
-    msg: "a pause is recorded in {{ maildivvy_backup_pause_record }}: the units are enabled and
-      left stopped; the backup or the restore that holds it starts them (a restore that did
-      not complete: run `maildivvy-backup --restore <stamp>` again, as it said)"
-  when: maildivvy_backup_pause.stat.exists
-
 - name: Enable and start the units that run
   ansible.builtin.systemd_service:
-    name: "{{ item.src | basename | regex_replace('\\.j2$', '') }}"
+    name: "{{ item.item.src | basename | regex_replace('\\.j2$', '') }}"
     enabled: true
-    state: "{{ omit if maildivvy_collection_paused | default(false) or maildivvy_backup_pause.stat.exists
-      else 'started' }}"
-  loop: "{{ maildivvy_program_units | selectattr('enabled', 'defined') | selectattr('enabled') }}"
+    state: "{{ omit if maildivvy_collection_paused | default(false) and item.stat.exists else 'started' }}"
+  loop: "{{ maildivvy_units_before.results }}"
   loop_control:
-    label: "{{ item.src | basename }}"
+    label: "{{ item.item.src | basename }}"
 
 - name: Read each of them back
   ansible.builtin.command:

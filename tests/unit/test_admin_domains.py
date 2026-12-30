@@ -8,8 +8,8 @@ from decimal import Decimal
 
 import pytest
 
-from admin_db import (ADMIN, counts, journal_rows, left_by_deletion, main_of, redirected,
-                      requests, text, verifies)
+from admin_db import (ADMIN, Fields, counts, journal_rows, left_by_deletion, main_of, opened_form,
+                      redirected, requests, text, verifies)
 import re
 from maildivvy.admin import app as application
 from maildivvy.admin.screens import (mailboxes)
@@ -104,6 +104,56 @@ def test_a_threshold_out_of_bounds_is_refused_and_the_switch_stays_as_it_was_lef
     assert journal_rows(database, "set_spam_policy") == []
 
 
+def policy(database, domain_id):
+    return database.one("SELECT spam_reaches_people, spam_threshold FROM domain WHERE id = %s",
+                        (domain_id,))
+
+
+def test_a_policy_saved_from_a_page_read_before_somebody_elses_save_undoes_nothing(
+        browser, ids, database):
+    path = f"/domains/{ids['sales']}/spam"
+    old = opened_form(browser, path, path)
+    theirs = dict(old, threshold="6.00")
+    assert redirected(browser.post(path, theirs), path, "spam_saved")
+    # mine was to keep spam back, on the threshold the page showed
+    mine = {name: value for name, value in old.items() if name != "reaches"}
+    before = counts(database)
+    answer = browser.post(path, mine)
+    page = main_of(answer)
+    assert answer.status_code == 400 and counts(database) == before
+    assert "The spam policy was changed after you opened the page" in page
+    assert "the threshold is now 6.00" in page and "spam now" not in page
+    assert policy(database, ids["sales"]) == (True, Decimal("6.00"))
+    # the form is theirs with mine in it: saved again as it stands, it keeps both
+    again = Fields(text(answer), path).sent
+    assert "reaches" not in again and again["threshold"] == "6.00"
+    assert redirected(browser.post(path, again), path, "spam_saved")
+    assert policy(database, ids["sales"]) == (False, Decimal("6.00"))
+
+
+def test_the_switch_somebody_else_moved_is_named_and_a_threshold_typed_stays_in_the_form(
+        browser, ids, database):
+    path = f"/domains/{ids['sales']}/spam"
+    old = opened_form(browser, path, path)
+    browser.post(path, {name: value for name, value in old.items() if name != "reaches"})
+    answer = browser.post(path, dict(old, threshold="9"))
+    assert answer.status_code == 400
+    assert "spam now reaches nobody here" in main_of(answer)
+    again = Fields(text(answer), path).sent
+    assert "reaches" not in again and again["threshold"] == "9"
+    assert policy(database, ids["sales"]) == (False, Decimal("8.00"))
+
+
+@pytest.mark.parametrize("typed", ["6.455", " 7 ", "12.5"])
+def test_the_same_policy_sent_twice_is_no_change_by_somebody_else(browser, ids, database, typed):
+    """What is compared is the score that would be stored, however it was typed."""
+    path = f"/domains/{ids['sales']}/spam"
+    form = dict(opened_form(browser, path, path), threshold=typed)
+    assert redirected(browser.post(path, form), path, "spam_saved")
+    assert redirected(browser.post(path, form), path, "spam_same")
+    assert len(journal_rows(database, "set_spam_policy")) == 1
+
+
 def test_outbound_mail_too_large_to_scan_is_sent_or_refused_and_nothing_else(
         browser, ids, database):
     path = f"/domains/{ids['sales']}"
@@ -133,6 +183,53 @@ def test_the_archive_password_is_rotated_from_its_card_typed_twice(browser, ids,
                                    (ids["sales"],)), LONG)
     assert journal_rows(database, "set_archive_password") == [
         (ADMIN, "set_archive_password", "sales", {"archive_password_set": True})]
+    # the sessions open in the archive under the old password end with it
+    assert database.sql("SELECT r.kind, r.target, r.payload FROM audit a JOIN request r ON "
+                        "r.id = a.request_id WHERE a.action = 'set_archive_password'") == [
+        ("close_sessions", "sales", {"domain_id": ids["sales"]})]
+
+
+def test_a_deletion_asked_and_not_done_stays_on_the_lists_whatever_is_asked_after_it(browser, ids, database):
+    """A new password asks for the end of the open sessions, a newer request of the same row:
+    the person and the archive about to be deleted read as active again, with their acts."""
+    people, sales = "/people", f"/domains/{ids['sales']}"
+    passwords = {"password": LONG, "password2": LONG}
+
+    def said(path, name):
+        row = main_of(browser.get(path)).split(name, 1)[1].split("</tr>", 1)[0]
+        return "asked to delete" in row, ">Open<" in row or "Archive listing" in row
+
+    assert browser.post(f"/people/{ids['olga']}/delete").status_code == 303
+    assert browser.post(f"{sales}/delete").status_code == 303
+    assert said(people, ">olga<") == said("/mailboxes", "archive@sales<") == (True, False)
+    assert browser.post(f"/people/{ids['olga']}/password", passwords).status_code == 303
+    assert browser.post(f"{sales}/archive/password", passwords).status_code == 303
+    assert database.value("SELECT count(*) FROM request WHERE kind = 'close_sessions'") == 2
+    for state in ("queued", "done"):   # and once those have ended
+        database.sql("UPDATE request SET state = %s WHERE kind = 'close_sessions'", (state,))
+        assert said(people, ">olga<") == said("/mailboxes", "archive@sales<") == (True, False)
+
+
+def test_sessions_a_new_archive_password_could_not_end_are_said_on_its_pages(browser, ids, database):
+    """A client signed in under the old password may be in the archive still, and only the
+    journal knew. While they are being ended the archive is there, and its acts with it."""
+    card, sales = f"/domains/{ids['sales']}/archive", f"/domains/{ids['sales']}"
+    assert browser.post(f"{card}/password", {"password": LONG, "password2": LONG}).status_code == 303
+    asked = "asked to end the open mail sessions"
+    assert asked in main_of(browser.get(card))
+    for path in ("/mailboxes", sales):
+        row = main_of(browser.get(path)).split("archive@sales</code>", 1)[1].split("</tr>", 1)[0]
+        assert asked in row and "active" in row and "Archive listing" in row, path
+    database.sql("UPDATE request SET state = 'failed', result = 'olga <is> still in', finished_at = now() "
+                 "WHERE kind = 'close_sessions'")
+    for path in (card, "/mailboxes", sales):
+        assert "the pipeline could not do it: olga &lt;is&gt; still in" in main_of(browser.get(path)), path
+    # another domain's archive says nothing of it, and one ended after it nothing more
+    assert "could not do it" not in main_of(browser.get(f"/domains/{ids['office']}/archive"))
+    assert browser.post(f"{card}/password", {"password": LONG, "password2": LONG}).status_code == 303
+    database.sql("UPDATE request SET state = 'done', finished_at = now() WHERE state = 'queued'")
+    page = main_of(browser.get(card))
+    assert "could not do it" not in page and asked not in page
 
 
 def test_the_archive_listing_shows_sender_subject_and_date_and_waits_for_its_creation(
@@ -145,6 +242,19 @@ def test_the_archive_listing_shows_sender_subject_and_date_and_waits_for_its_cre
     database.sql("INSERT INTO request (kind, target, payload, asked_by) VALUES "
                  "('create_domain', 'sales', %s, %s)", (f'{{"domain_id": {ids["sales"]}}}', ADMIN))
     assert browser.get(path).status_code == 400
+
+
+def test_a_date_stored_past_the_last_year_is_listed_as_none(browser, ids, database):
+    """An older release's row: the sender's `31 Dec 9999 23:59:59 -1200`, which the driver
+    refuses to read back."""
+    dated = database.value("INSERT INTO message (domain_id, message_date, sender, subject) VALUES "
+                           "(%s, '9999-12-31 23:59:59-12', 'far@example.net', 'from the future') "
+                           "RETURNING id", (ids["sales"],))
+    answer = browser.get(f"/domains/{ids['sales']}/archive/listing")
+    assert answer.status_code == 200
+    assert dated in listed_ids(answer) and ids["delivered"] in listed_ids(answer)
+    row = main_of(answer).split("from the future", 1)[0].rsplit("<tr>", 1)[1]
+    assert "9999" not in row and "10000" not in row
 
 
 def listed_ids(answer):
@@ -206,6 +316,20 @@ def test_the_archive_listing_narrows_by_sender_or_subject_and_by_the_day(browser
     page = browser.get(path, query_string={"q": "bulk"})
     assert "Only the newest 200 messages that match are shown" in main_of(page)
     assert "q=bulk" in re.search(r'href="([^"]*)">\s*Older messages', text(page)).group(1)
+
+
+def test_the_archive_listing_shows_and_finds_a_subject_in_cyrillic_by_a_word_in_any_case(
+        browser, ids, database):
+    """As the pass keeps it: before, the listing held `=?UTF-8?B?0KHRh9GR0YI=?=`."""
+    from maildivvy.lib import headers
+
+    subject = headers.subject_of("=?UTF-8?B?0KHRh9GR0YIg0LfQsA==?= =?koi8-r?Q?_=E4=C5=CB=C1=C2=D2=D8?=")
+    row = database.value("INSERT INTO message (domain_id, subject) VALUES (%s, %s) RETURNING id",
+                         (ids["sales"], subject))
+    path = f"/domains/{ids['sales']}/archive/listing"
+    page = browser.get(path, query_string={"q": "дЕКАБР"})
+    assert listed_ids(page) == [row] and "Счёт за Декабрь" in main_of(page)
+    assert listed_ids(browser.get(path, query_string={"q": "январь"})) == []
 
 
 @pytest.mark.parametrize("until", ["yesterday", "2026-W45", "2026-02-30"])

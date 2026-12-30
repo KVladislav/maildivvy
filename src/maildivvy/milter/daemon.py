@@ -16,6 +16,7 @@ are negotiated, so the library cannot add, change or delete a header even by mis
 """
 
 import sys
+from datetime import datetime, timezone
 
 import Milter
 
@@ -29,7 +30,7 @@ TIMEOUT = 300  # seconds libmilter waits on the MTA; Postfix's own content timeo
 def text_of(value):
     """A header name or value as text, whichever the library hands over."""
     if isinstance(value, (bytes, bytearray)):
-        return bytes(value).decode("utf-8", "replace")
+        return bytes(value).decode("utf-8", "surrogateescape")
     return "" if value is None else str(value)
 
 
@@ -37,10 +38,10 @@ class SenderBinding(Milter.Base):
     """One connection. Everything it collects is reset for each message it carries."""
 
     def __init__(self):
+        self.began = datetime.now(timezone.utc)   # Postfix connects as its client does, before AUTH
         self.login = None
-        self.headers = []
         self.from_headers = []
-        self.chunks = []
+        self.message = bytearray()
         self.sender = None
 
     @Milter.noreply
@@ -52,16 +53,24 @@ class SenderBinding(Milter.Base):
         # ⛔ one connection carries several messages, and one message's headers must not
         # leak into the next
         self.from_headers = []
-        self.headers = []
-        self.chunks = []
+        self.message = bytearray()
         self.sender = None
         self.login = self.getsymval("{auth_authen}") or ""
         return Milter.CONTINUE
 
     def note_header(self, name, value):
-        """The collection, callable without the library's harness."""
+        """The collection, callable without the library's harness.
+
+        `message` is the bytes the antivirus is handed: the headers as they came, then the
+        body, each added to the one buffer as it arrives. ⚠️ Pieces kept to be joined at the
+        end held the message three times over, up to 50 MiB each time.
+
+        ⛔ A BYTE THAT IS NO UTF-8 GOES THROUGH AS IT IS. pymilter decodes a header with
+        `surrogateescape`, and this gives the byte back: replaced with `?`, a MIME boundary
+        in the header no longer matched the one in the body, whose parts the antivirus then
+        does not tell apart."""
         name, value = text_of(name), text_of(value)
-        self.headers.append((name, value))
+        self.message += f"{name}: {value}\r\n".encode("utf-8", "surrogateescape")
         if name.lower() == "from":
             self.from_headers.append(value)
 
@@ -71,31 +80,28 @@ class SenderBinding(Milter.Base):
         return Milter.CONTINUE
 
     def eoh(self):
-        return self.answer(decide(self.login, self.from_headers, LOOKUP))
+        self.message += b"\r\n"
+        return self.answer(decide(self.login, self.from_headers, LOOKUP, self.began))
 
     @Milter.noreply
     def body(self, chunk):
-        self.chunks.append(bytes(chunk))
+        self.message += chunk
         return Milter.CONTINUE
 
     def eom(self):
         # our own server scans what a person submits, before it is queued
-        verdict = scan.scan_virus(self.message(), path=CLAMD_SOCKET)
+        # let go here: up to 50 MiB, else kept for as long as the client stays
+        message, self.message = self.message, bytearray()
+        verdict = scan.scan_virus(message, path=CLAMD_SOCKET)
         unscanned = self.sender.outbound_unscanned if self.sender else None
         return self.answer(decide_scan(verdict, unscanned))
 
     def abort(self):
+        self.message = bytearray()
         return Milter.CONTINUE
 
     def close(self):
         return Milter.CONTINUE
-
-    # --- the two plain helpers -------------------------------------------------------
-
-    def message(self):
-        """The bytes the antivirus is handed: the headers as they came, then the body."""
-        head = "".join(f"{name}: {value}\r\n" for name, value in self.headers)
-        return head.encode("utf-8", "replace") + b"\r\n" + b"".join(self.chunks)
 
     def answer(self, decided):
         if decided.action == CONTINUE:

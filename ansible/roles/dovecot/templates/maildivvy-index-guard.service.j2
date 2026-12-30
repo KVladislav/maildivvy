@@ -1,0 +1,46 @@
+# Managed by Ansible (roles/dovecot). Install step 8.
+# The guard of the index filesystem: it keeps room for mail beside the text indexes that
+# searches build, and removes the one being built when it would take that room, and
+# those of folders that were deleted.
+[Unit]
+Description=Maildivvy: keep room for mail beside the search indexes
+Documentation=file://{{ maildivvy_opt }}/lib/maildivvy/lib/textindex.py
+# Not without the mail disks: a boot goes on without one, and orders nothing after it.
+RequiresMountsFor={{ maildivvy_index }}
+# ⛔ whatever ends it, it comes back: without it one search can fill the disk
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=vmail
+Group=vmail
+ExecStart={{ maildivvy_opt }}/bin/maildivvy-index-guard
+Restart=always
+RestartSec=1
+# ⛔ it must look in time while the indexers it watches take every processor and the disk
+Nice=-10
+OOMScoreAdjust=-500
+# Its own 15 MB or so and nothing that grows with the mail.
+MemoryMax=128M
+
+# Install step 13's hardening, one set on every program of ours.
+ProtectSystem=strict
+# The indexes and nothing else: the store is not its to write, only to read which folders are there.
+ReadWritePaths={{ maildivvy_index }}
+PrivateTmp=true
+ProtectHome=true
+NoNewPrivileges=true
+UMask=0077
+# ⛔ one capability, and it is held: Dovecot's indexer keeps root's real uid while it works as
+# the mail owner, so the mail owner alone may not end it.
+CapabilityBoundingSet=CAP_KILL
+AmbientCapabilities=CAP_KILL
+# It opens no socket at all.
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

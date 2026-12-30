@@ -2,8 +2,12 @@
 """maildivvy-cert: the machine's certificate, issued by lego over DNS-01 or provided by the operator.
 
     maildivvy-cert store-credentials   the DNS provider's credentials on stdin, kept root-only for renewal
-    maildivvy-cert run                 lego run: issue, or renew when due (the daily timer)
-    maildivvy-cert deploy              lego's deploy hook: republish, reload every consumer
+    maildivvy-cert run                 lego run: issue, or renew when due; then deploy
+    maildivvy-cert renew               the first half of `run`, lego alone, as the daily timer's unit
+                                       runs it: in a sandbox that lets it write its store alone
+    maildivvy-cert deploy              publish what lego holds and reload every consumer, unless both
+                                       are done already; with --after-renewal the second half of
+                                       `run`, which does nothing where lego holds nothing
     maildivvy-cert install-provided    publish the operator's certificate, chain and key, once checked
     maildivvy-cert self-sign           test machines only: a self-signed certificate at the same paths
 
@@ -21,6 +25,7 @@ import json
 import os
 import pwd
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -130,6 +135,26 @@ def read_given(stream):
     return given
 
 
+# What the renewal's service does not see (renew.service: ProtectHome=, PrivateTmp=)
+HIDDEN = ("/root", "/home", "/run/user", "/tmp", "/var/tmp")
+
+
+def _hidden_from_renewal(value):
+    """True for a credential that is the path of a file (TransIP's key, Akamai's .edgerc) which
+    the renewal's service could not read. The first issuance is not run in that service, so
+    it would succeed, and the first renewal fail two months later."""
+    if not value.startswith("/"):
+        return False
+    path = os.path.realpath(value)
+    if any(path.startswith(f"{directory}/") for directory in HIDDEN):
+        return True
+    try:
+        found = os.stat(path)
+    except OSError:
+        return False    # a token that begins with a slash, or a path lego itself refuses
+    return found.st_uid != os.getuid() and not found.st_mode & stat.S_IROTH
+
+
 def resolve(config, given, help_):
     """The credentials by name, checked against what lego says the provider takes."""
     provider = config["dns_provider"]
@@ -148,6 +173,10 @@ def resolve(config, given, help_):
                             f"way; {provider} cannot be used by this install")
         elif not _one_line(value):
             problems.append(f"malformed {name}: expected one line, not empty")
+        elif _hidden_from_renewal(value):
+            problems.append(f"{name} names a file the renewal cannot read: its service sees nothing under "
+                            f"{', '.join(HIDDEN)} and no file that is another account's alone. Keep it in "
+                            f"{os.path.dirname(config['credentials_dir'])}, owned by root, and give that path")
     if problems:
         raise Refusal("\n".join(problems))
     return credentials
@@ -249,8 +278,7 @@ def lego_argv(config):
     # the provider publishes it caches the absence for the zone's negative TTL
     argv += ["--dns", config["dns_provider"], "--dns.resolvers", ",".join(config["resolvers"]),
              "--dns.propagation.disable-rns",
-             "--domains", config["cert_name"], "--path", config["lego_path"],
-             "--deploy-hook", config["deploy_hook"]]
+             "--domains", config["cert_name"], "--path", config["lego_path"]]
     # The key type named, not lego's default: 5.9.0 moved it from EC256 to EC384, and a
     # repin would otherwise change every installed machine's key at its next renewal.
     argv += ["--key-type", KEY_TYPE]
@@ -266,14 +294,30 @@ def lego_env(config, base):
     return env
 
 
-def run(config, out=print):
+def renew(config, out=print):
+    """lego alone; its exit code.
+
+    ⛔ It is given no deploy hook. lego calls one once, after it saved a new certificate: one
+    that failed, or that a power cut kept from running, is never called again. And a hook
+    runs where lego does: it needs systemd's socket, and root with that socket is root
+    without any sandbox."""
     if config["mode"] in ("self-signed", "provided"):
         out(f"{config['mode']} mode: no ACME renewal; {config['published_cert']} is left as it is")
         return 0
     env = lego_env(config, dict(os.environ))
-    sys.stdout.flush()
-    os.execve(config["lego"], lego_argv(config), env)
-    return 1  # not reached
+    return subprocess.run(lego_argv(config), env=env, stdin=subprocess.DEVNULL).returncode
+
+
+def after_renewal(config, runner=None, out=print):
+    """What lego holds is deployed whether or not this run of it succeeded, or renewed anything."""
+    if config["mode"] not in ACME_MODES or not os.path.isfile(source_files(config)[0]):
+        return 0
+    return deploy(config, runner or systemctl, out)
+
+
+def run(config, runner=None, out=print):
+    code = renew(config, out)
+    return after_renewal(config, runner, out) or code
 
 
 # --- publishing ------------------------------------------------------------------------
@@ -316,29 +360,67 @@ def publish(config, crt_bytes, key_bytes):
     _write_atomic(config["published_cert"], crt_bytes, 0o644, owner, cert_group)
 
 
+def in_use(config, crt_bytes, key_bytes):
+    """True when this pair is the published one and no consumer was left on the one before it."""
+    try:
+        with open(config["published_cert"], "rb") as c, open(config["published_key"], "rb") as k:
+            return c.read() == crt_bytes and k.read() == key_bytes and not os.path.exists(_unread(config))
+    except FileNotFoundError:
+        return False
+
+
+def _unread(config):
+    """The mark of a pair not every consumer has read: made before it is published, removed
+    after the last reload, so a run that finds it publishes and reloads again."""
+    return config["published_cert"] + ".unread"
+
+
+def put_in_use(config, crt_bytes, key_bytes, said, runner, out):
+    with open(_unread(config), "w"):
+        pass
+    publish(config, crt_bytes, key_bytes)
+    out(said)
+    return reload_consumers(config, runner, out)
+
+
 def systemctl(argv):
     return subprocess.run(argv, stdin=subprocess.DEVNULL).returncode
 
 
-def reload_consumers(runner, out):
+def reload_consumers(config, runner, out):
     failed = []
     for unit, action in CONSUMERS:
         if runner(["systemctl", "is-enabled", "--quiet", unit]) != 0:
             out(f"skipped {unit}: not installed")
+            continue
+        if runner(["systemctl", "is-active", "--quiet", unit]) != 0:
+            out(f"skipped {unit}: not running, it reads the certificate when it starts")
             continue
         if runner(["systemctl", action, unit]) != 0:
             failed.append(unit)
             out(f"{action} {unit} failed")
         else:
             out(f"{action} {unit}")
-    return 1 if failed else 0
+    if failed:
+        return 1
+    if os.path.exists(_unread(config)):
+        os.unlink(_unread(config))
+    return 0
+
+
+def _belong_together(crt_bytes, key_bytes):
+    try:
+        return (_openssl("x509", "-noout", "-pubkey", data=crt_bytes)
+                == _openssl("pkey", "-pubout", data=key_bytes))
+    except subprocess.CalledProcessError:
+        return False
 
 
 def deploy(config, runner=systemctl, out=print):
     if config["mode"] == "provided":
         # the published pair is the operator's: there is nothing to republish, only to re-read
         out(f"provided mode: {config['published_cert']} is the operator's; reloading its consumers")
-        return reload_consumers(runner, out)
+        return reload_consumers(config, runner, out)
     _only(config, ACME_MODES, "deploy")
     crt, key = source_files(config)
     for path in (crt, key):
@@ -346,9 +428,17 @@ def deploy(config, runner=systemctl, out=print):
             raise Refusal(f"deploy: no such file {path}: the certificate for {config['cert_name']} "
                           "is not issued yet, or the certificate name is wrong", code=1)
     with open(crt, "rb") as c, open(key, "rb") as k:
-        publish(config, c.read(), k.read())
-    out(f"published {config['published_cert']} and {config['published_key']}")
-    return reload_consumers(runner, out)
+        crt_bytes, key_bytes = c.read(), k.read()
+    if in_use(config, crt_bytes, key_bytes):
+        out(f"unchanged: {config['published_cert']} is lego's")
+        return 0
+    # lego writes the certificate, then the key, each in place
+    if not _belong_together(crt_bytes, key_bytes):
+        raise Refusal(f"deploy: {crt} and {key} do not belong together: lego was stopped while it wrote them. "
+                      f"Nothing was published. Move {crt[:-len('.crt')]}.* away and run `maildivvy-cert run`, "
+                      "which issues a new certificate", code=1)
+    return put_in_use(config, crt_bytes, key_bytes,
+                      f"published {config['published_cert']} and {config['published_key']}", runner, out)
 
 
 # --- a provided certificate ----------------------------------------------------
@@ -424,16 +514,11 @@ def install_provided(config, given, runner=systemctl, out=print):
     if problems:
         raise Refusal("the provided certificate is refused, and nothing was published:\n" + "\n".join(problems))
     crt, key = provided_bytes(paths)
-    try:
-        with open(config["published_cert"], "rb") as c, open(config["published_key"], "rb") as k:
-            if c.read() == crt and k.read() == key:
-                out(f"unchanged: {config['published_cert']} is the provided certificate")
-                return 0
-    except FileNotFoundError:
-        pass
-    publish(config, crt, key)
-    out(f"published {config['published_cert']} and {config['published_key']}")
-    return reload_consumers(runner, out)
+    if in_use(config, crt, key):
+        out(f"unchanged: {config['published_cert']} is the provided certificate")
+        return 0
+    return put_in_use(config, crt, key, f"published {config['published_cert']} and {config['published_key']}",
+                      runner, out)
 
 
 # --- self-signed (test machines) ------------------------------------------------------
@@ -462,7 +547,7 @@ def self_sign(config, runner=systemctl, out=print):
     if config["mode"] != "self-signed":
         raise Refusal(f"self-sign is only for mode self-signed, and this machine's mode is {config['mode']}")
     name = config["cert_name"]
-    if _published_is_good(config):
+    if _published_is_good(config) and not os.path.exists(_unread(config)):
         out(f"unchanged: {config['published_cert']} names {name} and matches its key")
         return 0
     with tempfile.TemporaryDirectory() as tmp:  # 0700
@@ -471,10 +556,10 @@ def self_sign(config, runner=systemctl, out=print):
                  "-days", str(SELF_SIGNED_DAYS), "-subj", f"/CN={name}",
                  "-addext", f"subjectAltName=DNS:{name}", "-keyout", key, "-out", crt)
         with open(crt, "rb") as c, open(key, "rb") as k:
-            publish(config, c.read(), k.read())
-    out(f"created a self-signed certificate for {name}: {config['published_cert']}")
+            crt_bytes, key_bytes = c.read(), k.read()
     # a consumer already running still serves the certificate it read before
-    return reload_consumers(runner, out)
+    return put_in_use(config, crt_bytes, key_bytes,
+                      f"created a self-signed certificate for {name}: {config['published_cert']}", runner, out)
 
 
 # --- entry point ----------------------------------------------------------------------
@@ -484,8 +569,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="maildivvy-cert")
     parser.add_argument("--config", default=DEFAULT_CONFIG)
     sub = parser.add_subparsers(dest="command", required=True)
-    for command in ("store-credentials", "run", "deploy", "self-sign"):
+    for command in ("store-credentials", "run", "renew", "self-sign"):
         sub.add_parser(command)
+    sub.add_parser("deploy").add_argument("--after-renewal", action="store_true",
+                                          help="do nothing in a mode without ACME, or before lego holds a certificate")
     provided = sub.add_parser("install-provided", help="check and publish the operator's certificate; "
                                                        "the paths default to the install settings'")
     for what in ("cert", "chain", "key"):
@@ -499,8 +586,10 @@ def main(argv=None):
             return 0
         if args.command == "run":
             return run(config)
+        if args.command == "renew":
+            return renew(config)
         if args.command == "deploy":
-            return deploy(config)
+            return after_renewal(config) if args.after_renewal else deploy(config)
         if args.command == "install-provided":
             return install_provided(config, {"cert": args.cert, "chain": args.chain, "key": args.key})
         return self_sign(config)

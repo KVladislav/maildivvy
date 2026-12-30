@@ -1,8 +1,8 @@
 """A mailbox, an archive and a queue for the tests of a top-up or a connect in batches.
 
-`bulk` is a fixture: `bulk(messages, batch=2, received="2020-01-01")` makes `alpha` with
+`bulk` is a fixture: `bulk(messages, batch=2, received="2020-01-01 00:00Z")` makes `alpha` with
 ivan's mailbox on the unit tier's database, that many archived messages with their rows
-and files, Dovecot answering for their numbers, `requests.BATCH` set to `batch` and a
+and files, Dovecot answering for their numbers, `linking.BATCH` set to `batch` and a
 page of the selection to two batches.
 """
 
@@ -10,7 +10,7 @@ import json
 
 import pytest
 
-from maildivvy.fanout import requests
+from maildivvy.fanout import handling, linking, requests
 from maildivvy.lib import store
 
 HASH = "{SHA512-CRYPT}$6$x$" + "x" * 86
@@ -52,7 +52,7 @@ class Bulk:
 
     def __init__(self, database, tmp_path, monkeypatch, messages, received):
         self.database = database
-        self.context = requests.Context(store_root=tmp_path / "store",
+        self.context = handling.Context(store_root=tmp_path / "store",
                                         index_root=tmp_path / "index")
         self.domain = database.value("INSERT INTO domain (label, archive_password_hash) VALUES "
                                      "('alpha', %s) RETURNING id", (HASH,))
@@ -69,11 +69,11 @@ class Bulk:
         for uid in range(1, messages + 1):
             self.ids[uid] = f"17000000{uid:02d}.M{uid}P1.host"
             (archive / "cur" / f"{self.ids[uid]}:2,").write_text(f"message {uid}")
-            database.sql("INSERT INTO message (domain_id, archive_uid, archive_base, received_at) "
-                         "VALUES (%s, %s, %s, coalesce(%s, clock_timestamp()))",
-                         (self.domain, uid, self.ids[uid], received))
+            database.sql("INSERT INTO message (domain_id, archive_base, received_at) "
+                         "VALUES (%s, %s, coalesce(%s, clock_timestamp()))",
+                         (self.domain, self.ids[uid], received))
         self.fetched = []
-        monkeypatch.setattr(requests.doveadm, "fetch", self.fetch)
+        monkeypatch.setattr(linking.doveadm, "fetch", self.fetch)
         self.conns, self.pid, self.made = [], None, 0
 
     def fetch(self, login, folder, fields, *search):
@@ -115,7 +115,7 @@ class Bulk:
 
     def each_name(self, monkeypatch, then):
         """`then(how many names this world's requests have made)` after each one."""
-        link = requests.link_name
+        link = linking.link_name
 
         def counted(row, mailbox, context, source=None):
             touched = link(row, mailbox, context, source)
@@ -123,7 +123,7 @@ class Bulk:
             then(self.made)
             return touched
 
-        monkeypatch.setattr(requests, "link_name", counted)
+        monkeypatch.setattr(linking, "link_name", counted)
 
     def dies_after(self, monkeypatch, names):
         """PostgreSQL ends the drain's own backend once it has made that many names."""
@@ -150,9 +150,9 @@ class Bulk:
 def bulk(database, tmp_path, monkeypatch):
     made = []
 
-    def make(messages, batch=2, received="2020-01-01"):
-        monkeypatch.setattr(requests, "BATCH", batch)
-        monkeypatch.setattr(requests, "PAGE", 2 * batch)
+    def make(messages, batch=2, received="2020-01-01 00:00Z"):
+        monkeypatch.setattr(linking, "BATCH", batch)
+        monkeypatch.setattr(linking, "PAGE", 2 * batch)
         made.append(Bulk(database, tmp_path, monkeypatch, messages, received))
         return made[-1]
 

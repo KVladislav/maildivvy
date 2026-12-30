@@ -138,11 +138,10 @@ def test_the_distributions_own_service_is_removed_only_while_it_is_there():
                    have_services={}, have_overrides={}) == []
 
 
-def test_a_main_cf_setting_an_earlier_version_wrote_is_removed_only_while_it_is_there():
-    # local(8) and virtual(8) are never started now, so their mailbox limits are taken away
-    absent = variables()["maildivvy_postfix_absent"]
-    assert {"mailbox_size_limit", "virtual_mailbox_limit"} <= set(absent)
+def test_no_mailbox_limit_is_set_and_a_setting_named_absent_is_removed_only_while_it_is_there():
+    # local(8) and virtual(8) are never started, so neither needs a mailbox limit
     assert not {"mailbox_size_limit", "virtual_mailbox_limit"} & set(main_cf())
+    absent = ["mailbox_size_limit"]
     held = actions(main={}, services={}, absent=absent, have_main={"mailbox_size_limit": "52428800"},
                    have_services={}, have_overrides={})
     assert held == [("remove-main", "mailbox_size_limit")]
@@ -221,6 +220,8 @@ def test_the_providers_certificate_is_verified_by_its_configured_name_against_th
     values = main_cf()
     assert values["smtp_tls_security_level"] == "secure"
     assert values["smtp_tls_secure_cert_match"] == "nexthop"
+    # asked for by that name: a shared host serves its default certificate otherwise
+    assert values["smtp_tls_servername"] == "hostname"
     # a FILE, read before the chrooted client starts; a CA directory would be looked up
     # inside the chroot, where it is not
     assert values["smtp_tls_CAfile"] == "/etc/ssl/certs/ca-certificates.crt"
@@ -458,27 +459,17 @@ def test_postfix_check_runs_before_every_restart():
     assert check < restart, names
 
 
-def test_postfix_is_taken_out_of_ssl_cert_and_restarted_and_proved_by_the_pair_465_serves():
+def test_postfix_joins_no_group_for_the_key_and_is_proved_by_the_pair_465_serves():
     steps = tasks()
     # nothing adds an account to a group, and the deploy hook is not run again
     assert not [t for t in steps if "ansible.builtin.user" in t]
     assert not [t for t in steps if t.get("ansible.builtin.command", {}).get("argv", [None])[-1:] == ["deploy"]]
     assert "test -r" not in task_text()
-    # an earlier version's membership is taken away, only when it is there
-    [leave] = [t for t in steps if t.get("ansible.builtin.command", {}).get("argv", [None])[0] == "gpasswd"]
-    assert leave["ansible.builtin.command"]["argv"] == ["gpasswd", "-d", "postfix", "ssl-cert"]
-    assert "'postfix' in" in leave["when"] and leave["changed_when"] is True
-    # and while a running process still holds the group, which it keeps from its start,
-    # Postfix is restarted: read from the processes, so a stopped run is finished by the next
-    held = next(t for t in steps if t.get("ansible.builtin.command", {}).get("argv", [None])[0] == "ps")
-    assert held["ansible.builtin.command"]["argv"] == ["ps", "-u", "postfix", "-o", "supgrp="]
-    restart = next(t for t in steps if t.get("ansible.builtin.systemd", {}).get("state") == "restarted")
-    assert f"'ssl-cert' in {held['register']}.stdout" in restart["when"]
-    assert steps.index(leave) < steps.index(held) < steps.index(restart)
     # the proof is the certificate 465 serves, compared with the published one, after the restart
     served = next(t for t in steps if t["name"] == "465 serves the published certificate")
     assert served["ansible.builtin.assert"]["that"] == ("maildivvy_postfix_served.stdout == "
                                                         "maildivvy_postfix_published.stdout")
+    restart = next(t for t in steps if t.get("ansible.builtin.systemd", {}).get("state") == "restarted")
     dial = next(t for t in steps if t.get("register") == "maildivvy_postfix_served")
     assert "s_client -connect 127.0.0.1:465" in dial["ansible.builtin.shell"]["cmd"]
     assert "pipefail" in dial["ansible.builtin.shell"]["cmd"]

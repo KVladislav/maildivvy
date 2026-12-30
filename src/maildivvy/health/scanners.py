@@ -4,9 +4,9 @@
 spam scanner ran eleven days with a section it had refused, listed under its own error
 with exit 0, every verdict wrong, while both socket probes read green. So the spam
 subsystem scores a probe message and reads the sender-pinning rule's own line for it,
-reads the enabled modules out of the daemon itself, and reads the daemon's log since its
-last start for a configuration error - the start's own line being the control that the
-window was read at all.
+reads the enabled modules out of the daemon itself, and reads the daemon's log of its last
+start for a configuration error - the start's own line being the control that the window
+was read at all.
 """
 
 import datetime
@@ -15,10 +15,10 @@ import secrets
 import time
 
 from maildivvy.health import probe, upstream
-from maildivvy.health.context import check, passed
+from maildivvy.health.context import check, no_upgrade_stops_on, passed
 from maildivvy.health.probe import Unreadable
 from maildivvy.health.report import FAIL, UNKNOWN, WARN, Check
-from maildivvy.health.settings import SCANNER, UPSTREAM
+from maildivvy.health.settings import SCANNER, SCANNER_START, UPSTREAM
 from maildivvy.lib import scan
 
 CLAMD_UNIT = "clamav-daemon.service"
@@ -30,6 +30,12 @@ CONFIG_ERRORS = re.compile(r"config schema error|unknown_field|cannot (?:open|re
                            r"(?:config|file|the configuration)|syntax error|Permission denied",
                            re.IGNORECASE)
 STARTED = "is loading configuration"
+# ⛔ THE MAIN PROCESS'S LINES ALONE. It reads the configuration and handles no message; a
+# worker logs each message's own Message-ID, so one that said `unknown_field` read as a
+# configuration error (reproduced). rspamd writes every control character of a message as
+# `\xNN`, so nothing of a stranger's can begin a line.
+MAIN_PROCESS = re.compile(r"^(?:\S+ \S+ )?#\d+\(main\)")
+STARTING = datetime.timedelta(minutes=5)   # a start says all it has to within it
 PIN_RULE = "rspamd.local.lua"
 
 
@@ -80,8 +86,12 @@ def clamd(ctx):
     return judge_clamd(probe.is_active(CLAMD_UNIT), version, verdict, ctx.now, ctx.settings)
 
 
-HELD = """SELECT e.address, e.held_since FROM external_mailbox e
-           WHERE e.held_since IS NOT NULL ORDER BY e.held_since"""
+# Of the mailboxes the fetch collects: only a run ends a hold, so one left on a
+# mailbox deactivated or unmapped since says nothing of the antivirus now.
+HELD = """SELECT e.address, run.held_since FROM external_mailbox e
+           JOIN external_mailbox_run run ON run.external_mailbox_id = e.id
+           JOIN domain d ON d.external_mailbox_id = e.id
+           WHERE run.held_since IS NOT NULL AND e.state = 'active' ORDER BY run.held_since"""
 COUNT = "SELECT count(*) FROM external_mailbox"
 
 
@@ -92,10 +102,12 @@ def judge_held(held, total):
         return passed("held mail", f"no external mailbox held ({total} read)")
     names = "; ".join(f"{address} since {since.isoformat(timespec='seconds')}" for address, since in held)
     return Check("held mail", FAIL, f"{len(held)} of {total} held",
-                 f"mail waits at the provider because the antivirus did not answer: {names}")
+                 "the antivirus has not answered: mail waits at the provider, and past the hold's "
+                 f"bound is delivered without it: {names}")
 
 
 @check("held mail")
+@no_upgrade_stops_on
 def held_mail(ctx):
     return judge_held(ctx.query(HELD), ctx.query(COUNT)[0][0])
 
@@ -125,13 +137,13 @@ def clamav_upstream(ctx):
                                      ctx.settings.upstream_refresh_hours, upstream.clamav_release)
     since = None
     if scan.older(version.engine, latest):
+        # upstream has been newer since the first release this one is behind, whichever it is at
         mark = record.get("clamav_newer") or {}
-        if mark.get("installed") == version.engine and mark.get("upstream") == latest:
+        if mark.get("installed") == version.engine:
             since = datetime.datetime.fromisoformat(mark["since"])
         else:
             since = ctx.now
-            record["clamav_newer"] = {"installed": version.engine, "upstream": latest,
-                                      "since": since.isoformat()}
+            record["clamav_newer"] = {"installed": version.engine, "since": since.isoformat()}
             try:
                 upstream.save(UPSTREAM, record)
             except OSError:
@@ -233,19 +245,26 @@ def judge_container(container):
     return passed("container", reading)
 
 
-def judge_config_log(lines, started_at):
-    """No configuration error since the daemon's last start. The start's own
-    line is the control that the window reaches back to it."""
-    if not any(STARTED in line for line in lines):
-        raise Unreadable(f"the scanner's journal since {started_at} holds no `{STARTED}` line: "
-                         "the window does not reach its start")
-    errors = [line for line in lines if CONFIG_ERRORS.search(line)]
-    reading = f"{len(lines)} lines since the start at {started_at}"
+def config_errors(lines, container):
+    """What the main process said was wrong with the configuration, from the lines of the
+    daemon's last start. The start's own line is the control that the
+    window reaches back to it, and what is said before it is another start's: one that
+    failed just before, whose error would be kept as this one's until the next."""
+    said = [line for line in lines if MAIN_PROCESS.match(line)]
+    starts = [at for at, line in enumerate(said) if STARTED in line]
+    if not starts:
+        raise Unreadable(f"the scanner's journal from its start at {container['started_at']} holds "
+                         f"no `{STARTED}` line: the journal no longer reaches back to it; `docker "
+                         f"restart {container['name']}` makes a start that can be read")
+    return [line[-200:] for line in said[starts[-1]:] if CONFIG_ERRORS.search(line)]
+
+
+def judge_config_errors(errors, started_at):
+    reading = f"the start at {started_at}"
     if errors:
         return Check("configuration log", FAIL, reading,
-                     f"{len(errors)} configuration error(s) since the start, the first: "
-                     f"{errors[0][-200:]}")
-    return passed("configuration log", reading + ", no configuration error")
+                     f"{len(errors)} configuration error(s) at the start, the first: {errors[0]}")
+    return passed("configuration log", reading + ": no configuration error")
 
 
 def docker_time(value):
@@ -275,10 +294,24 @@ def modules(ctx):
 
 @check("configuration log")
 def configuration_log(ctx):
-    started_at = running_scanner(ctx)["container"]["started_at"]
-    lines = probe.journal(docker_time(started_at) - datetime.timedelta(seconds=2),
-                          f"CONTAINER_NAME={running_scanner(ctx)['container']['name']}")
-    return judge_config_log(lines, started_at)
+    """⛔ READ OVER THE START, AND THEN KEPT. The configuration is read once, at the start; the
+    whole journal since then grew with the uptime, and once rotation dropped the start's
+    line no reading could be taken again."""
+    scanner = running_scanner(ctx)["container"]
+    started_at = scanner["started_at"]
+    kept = upstream.load(SCANNER_START)
+    if kept.get("started_at") == started_at and isinstance(kept.get("errors"), list):
+        return judge_config_errors(kept["errors"], started_at)
+    began = docker_time(started_at)
+    errors = config_errors(probe.journal(began - datetime.timedelta(seconds=2),
+                                         f"CONTAINER_NAME={scanner['name']}", until=began + STARTING),
+                           scanner)
+    if ctx.now > began + STARTING:
+        try:
+            upstream.save(SCANNER_START, {"started_at": started_at, "errors": errors})
+        except OSError:
+            pass   # only read again next run
+    return judge_config_errors(errors, started_at)
 
 
 def judge_repin(tag, newest):

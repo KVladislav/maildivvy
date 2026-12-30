@@ -6,7 +6,8 @@ Changes nothing. It reads ufw's own rule files (`/etc/ufw/user.rules`,
 `/etc/default/ufw`, and returns the `ufw` commands that add the missing rules, SSH
 first, and delete the ones the settings no longer name. A rule of a
 shape the install never writes (an application profile, a route) is refused rather
-than guessed at. The role runs the commands under the self-reverting timer.
+than guessed at, and so is a rule file that is cut short. The role runs the commands under
+the self-reverting timer.
 
 The mail ports are not this step's: step 19 opens them to anywhere on IPv4 once
 the ban is proved. Those rules, exactly as step 19 writes them, are kept - never deleted,
@@ -43,6 +44,12 @@ def parse_tuples(text):
             fields = [f for f in line[len(TUPLE):].split() if not f.startswith("comment=")]
             rules.append(tuple(fields))
     return rules
+
+
+def cut_short(text):
+    """ufw copies a rule file over the old one in place, and `COMMIT` is its last line: a run
+    killed inside that copy leaves a file without it, which loads nothing and lost rules."""
+    return text.rstrip().rpartition("\n")[2] != "COMMIT"
 
 
 def desired(admin_networks, ports):
@@ -138,7 +145,15 @@ def main():
                        "published": {"type": "list", "elements": "int", "default": []}},
         supports_check_mode=True,
     )
-    current = [rule for path in RULE_FILES for rule in parse_tuples(_read(path))]
+    files = {path: _read(path) for path in RULE_FILES}
+    broken = [path for path, text in files.items() if cut_short(text)]
+    if broken:
+        module.fail_json(msg=f"{' and '.join(broken)} cut short, as a run killed while ufw wrote it leaves it. "
+                             f"Nothing was changed. If maildivvy-firewall-revert.timer is armed, it puts the "
+                             f"rules from before that run back five minutes after the last run: wait for it. "
+                             f"If not, copy user.rules and user6.rules from /etc/ufw/maildivvy-saved/ to "
+                             f"/etc/ufw/. Then run this again")
+    current = [rule for text in files.values() for rule in parse_tuples(text)]
     kept = published_rules(current, module.params["published"])
     add, delete, errors = plan(current, desired(module.params["admin_networks"], module.params["ports"]), kept)
     if errors:

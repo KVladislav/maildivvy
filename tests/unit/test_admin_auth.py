@@ -199,7 +199,7 @@ def test_the_session_read_ends_a_session_when_its_password_changed():
     # a rotation ends the sessions it should
     assert "s.created_at >= a.password_set_at" in auth.READ
     assert "s.created_at >= (SELECT set_at FROM break_glass)" in auth.READ
-    # the break-glass branch still reads no account row
+    # no account's row decides the break-glass branch
     glass = auth.READ.split("OR EXISTS")[0]
     assert "break_glass" in glass and "FROM account" not in glass
 
@@ -308,4 +308,5 @@ def test_the_installed_secret_is_the_one_the_role_writes():
 def test_the_package_keeps_no_bytecode_where_the_deployed_tree_is_read():
     program = (ROOT / "bin" / "maildivvy-admin").read_text()
     assert "sys.dont_write_bytecode = True" in program
-    assert oct(stat.S_IMODE((ROOT / "bin" / "maildivvy-admin").stat().st_mode)) == "0o755"
+    # less the group's write bit, which a checkout under umask 0002 adds and git does not record
+    assert oct(stat.S_IMODE((ROOT / "bin" / "maildivvy-admin").stat().st_mode) & ~stat.S_IWGRP) == "0o755"
